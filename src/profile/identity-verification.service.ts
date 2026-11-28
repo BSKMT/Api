@@ -152,14 +152,25 @@ async function queryAndApplyDriverLicense(
       return null;
     }
 
-    const motoCat = lic.categories.find(
-      (c) =>
-        c.category.toUpperCase().includes("A2") ||
-        c.category.toUpperCase().includes("A1"),
+    const isMotoCategory = (category: string): boolean => {
+      const upper = category.trim().toUpperCase();
+      return upper.includes("A2") || upper.includes("A1");
+    };
+    const isActiveCategory = (status?: string): boolean =>
+      (status ?? "").trim().toUpperCase() === "ACTIVA";
+
+    const activeMotoCat = lic.categories.find(
+      (c) => isMotoCategory(c.category) && isActiveCategory(c.status),
     );
-    const chosenCat = motoCat ?? lic.categories[0];
-    const category =
-      chosenCat?.category ?? lic.categories.map((c) => c.category).join(", ");
+    const anyMotoCat = lic.categories.find((c) => isMotoCategory(c.category));
+    const activeAnyCat = lic.categories.find((c) => isActiveCategory(c.status));
+    const chosenCat =
+      activeMotoCat ?? anyMotoCat ?? activeAnyCat ?? lic.categories[0];
+    const category = (
+      chosenCat?.category ?? lic.categories.map((c) => c.category).join(", ")
+    )
+      .trim()
+      .toUpperCase();
     const expiryDate = resolveExpiryDate(chosenCat?.validUntil, lic.expiryDate);
 
     const legal = profile["documentacion-legal"] ?? {};

@@ -100,6 +100,6 @@ export class UpdateMotorcycleDto {
 
   @IsOptional()
   @IsString()
-  @MaxLength(10)
+  @MaxLength(60)
   runtDocumentType?: string;
 }

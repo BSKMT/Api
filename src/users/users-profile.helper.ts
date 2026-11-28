@@ -89,6 +89,15 @@ function handleSectionPreUpdates(
   }
 }
 
+function normalizePlateValue(val: unknown): string {
+  return typeof val === "string"
+    ? val
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, "")
+    : "";
+}
+
 function applySectionToProfile(
   profile: Record<string, unknown>,
   sectionId: string,
@@ -98,6 +107,28 @@ function applySectionToProfile(
     const existing =
       (profile[sectionId] as Record<string, unknown> | undefined) ?? {};
     profile[sectionId] = { ...existing, ...sanitizedData };
+  } else if (sectionId === "motocicleta") {
+    // ID.RA-01: Preserve server-owned RUNT verification metadata ONLY when the plate
+    // has not changed; changing the plate revokes prior RUNT verification.
+    const existing =
+      (profile[sectionId] as Record<string, unknown> | undefined) ?? {};
+    const prevPlate = normalizePlateValue(existing.placaMoto);
+    const nextPlate = normalizePlateValue(sanitizedData.placaMoto);
+    const samePlate = Boolean(prevPlate) && prevPlate === nextPlate;
+    profile[sectionId] = samePlate
+      ? {
+          ...sanitizedData,
+          ...(existing.verificadaRunt !== undefined
+            ? { verificadaRunt: existing.verificadaRunt }
+            : {}),
+          ...(existing.verificadaAt !== undefined
+            ? { verificadaAt: existing.verificadaAt }
+            : {}),
+          ...(existing.estadoRunt !== undefined
+            ? { estadoRunt: existing.estadoRunt }
+            : {}),
+        }
+      : sanitizedData;
   } else {
     profile[sectionId] = sanitizedData;
   }

@@ -3,7 +3,7 @@ import { IsOptional, IsString, Matches, MaxLength } from "class-validator";
 export class VerifyRuntDto {
   @IsOptional()
   @IsString()
-  @MaxLength(30)
+  @MaxLength(60)
   documentType?: string;
 
   @IsOptional()

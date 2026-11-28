@@ -58,6 +58,7 @@ import {
 import {
   normalizeRuntDocumentType,
   normalizeRuntDocumentNumber,
+  RUNT_VEHICLE_ALLOWED_DOC_TYPES,
 } from "../verifik/verifik-runt.helpers";
 import { isActiveLegendMember } from "../common/utils/membership-access.util";
 import { sanitizeForLog } from "../common/utils/log-redact.util";
@@ -116,6 +117,59 @@ function applyProfileFieldsToMotorcycle(
   if (rtm) moto.rtmExpiryDate = rtm;
 }
 
+const VALID_RUNT_PLATE_PATTERN = /^[A-Z0-9]{5,9}$/;
+
+const PROFILE_MOTO_TYPES = [
+  "Scooter",
+  "Cub",
+  "Naked",
+  "Sport",
+  "Touring",
+  "Adventure / Dual Sport",
+  "Cruiser",
+  "Chopper",
+  "Off-road / Cross",
+  "Enduro",
+  "Trial",
+  "Trialero",
+  "Sidecar",
+] as const;
+
+function resolveProfileMotoType(
+  record: VerifikRuntVehicleRecord,
+  existingType: unknown,
+): string {
+  if (typeof existingType === "string") {
+    const trimmed = existingType.trim();
+    const matchedExisting = PROFILE_MOTO_TYPES.find(
+      (opt) => opt.toLowerCase() === trimmed.toLowerCase(),
+    );
+    if (matchedExisting) return matchedExisting;
+  }
+  const hint = `${record.classType ?? ""} ${record.modelLine ?? ""}`
+    .trim()
+    .toLowerCase();
+  const matchedHint = PROFILE_MOTO_TYPES.find((opt) =>
+    hint.includes(opt.toLowerCase()),
+  );
+  return matchedHint ?? "Naked";
+}
+
+function mapRuntDocTypeToProfileLabel(rawType: string): string {
+  switch (normalizeRuntDocumentType(rawType)) {
+    case "CC":
+      return "Cédula de Ciudadanía";
+    case "CE":
+      return "Cédula de Extranjería";
+    case "PA":
+      return "Pasaporte";
+    case "NIT":
+      return "NIT";
+    default:
+      return "Cédula de Ciudadanía";
+  }
+}
+
 function buildVerifiedMotoProfile(
   existingMoto: Record<string, unknown>,
   record: VerifikRuntVehicleRecord,
@@ -123,6 +177,13 @@ function buildVerifiedMotoProfile(
   cleanDocType: string,
   ownershipVerified: boolean,
 ): Record<string, unknown> {
+  const fallbackDocType =
+    typeof existingMoto.tipoDocumentoPropietario === "string" &&
+    existingMoto.tipoDocumentoPropietario.trim()
+      ? existingMoto.tipoDocumentoPropietario
+      : "CC";
+  const resolvedDocType = cleanDocType || fallbackDocType;
+
   const motoProfile: Record<string, unknown> = {
     ...existingMoto,
     placaMoto: record.plate,
@@ -133,15 +194,10 @@ function buildVerifiedMotoProfile(
       ? String(record.displacementCc)
       : (existingMoto.cilindraje ?? ""),
     colorMoto: record.color ?? existingMoto.colorMoto ?? "",
-    tipoMoto:
-      record.classType ||
-      record.serviceType ||
-      existingMoto.tipoMoto ||
-      "Naked",
+    tipoMoto: resolveProfileMotoType(record, existingMoto.tipoMoto),
     documentoPropietario:
       cleanDocNumber || existingMoto.documentoPropietario || "",
-    tipoDocumentoPropietario:
-      cleanDocType || existingMoto.tipoDocumentoPropietario || "CC",
+    tipoDocumentoPropietario: mapRuntDocTypeToProfileLabel(resolvedDocType),
     verificadaRunt: ownershipVerified ? "true" : "false",
     verificadaAt: ownershipVerified ? new Date().toISOString() : undefined,
     estadoRunt: ownershipVerified ? "ACTIVO" : "PENDIENTE_PROPIETARIO",
@@ -442,7 +498,15 @@ export class GarageService {
   }
 
   async lookupVehicleByPlate(userId: string, plate: string) {
-    const cleanPlate = plate.trim().toUpperCase();
+    const cleanPlate = plate
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, "");
+    if (!VALID_RUNT_PLATE_PATTERN.test(cleanPlate)) {
+      throw new BadRequestException(
+        "La placa debe tener entre 5 y 9 caracteres alfanuméricos.",
+      );
+    }
     const user = await this.usersService.findById(userId);
     if (!user) {
       throw new NotFoundException("Usuario no encontrado");
@@ -472,7 +536,7 @@ export class GarageService {
 
     try {
       let record: VerifikRuntVehicleRecord;
-      if (cleanDoc) {
+      if (cleanDoc && RUNT_VEHICLE_ALLOWED_DOC_TYPES.has(cleanType)) {
         const docResult = await this.verifikService.verifyRuntVehicle(
           cleanType,
           cleanDoc,
@@ -482,6 +546,9 @@ export class GarageService {
           record = docResult.record;
           await this.kvCache?.set(cacheKey, record, 600, true).catch(() => {});
           return record;
+        }
+        if (docResult.reason === "unauthorized") {
+          throw new BadRequestException(docResult.message);
         }
         this.logger.warn(
           `RUNT query with plate ${sanitizeForLog(cleanPlate)} and document ${maskDocumentNumber(cleanDoc)} (${cleanType}) did not return record: ${sanitizeForLog(docResult.message)}. Falling back to plate-only query.`,
@@ -677,13 +744,13 @@ export class GarageService {
     await this.enforceRuntUserThrottle(userId);
     await this.acquireRuntInFlightLock(userId);
     try {
-      if (cleanDocNumber) {
+      if (cleanDocNumber && RUNT_VEHICLE_ALLOWED_DOC_TYPES.has(cleanDocType)) {
         const docResult = await this.verifikService.verifyRuntVehicle(
           cleanDocType,
           cleanDocNumber,
           cleanPlate,
         );
-        if (docResult.ok) {
+        if (docResult.ok || docResult.reason === "unauthorized") {
           return docResult;
         }
         this.logger.warn(
@@ -756,9 +823,14 @@ export class GarageService {
     userId: string,
     dto: { plate: string; documentNumber?: string; documentType?: string },
   ) {
-    const cleanPlate = (dto.plate || "").trim().toUpperCase();
-    if (!cleanPlate) {
-      throw new BadRequestException("La placa de la motocicleta es requerida.");
+    const cleanPlate = (dto.plate || "")
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, "");
+    if (!VALID_RUNT_PLATE_PATTERN.test(cleanPlate)) {
+      throw new BadRequestException(
+        "La placa debe tener entre 5 y 9 caracteres alfanuméricos.",
+      );
     }
 
     const user = await this.usersService.findById(userId);
