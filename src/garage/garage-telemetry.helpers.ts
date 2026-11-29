@@ -254,6 +254,7 @@ export function calculateOdometerEstimation(
 
 export function buildDocumentAlerts(
   activeMoto: TelemetryMotorcycleInput,
+  userLegalProfile?: Record<string, unknown> | null,
 ): DocumentAlertItem[] {
   const soatDays = calculateDaysRemaining(
     parseDateOrNull(activeMoto.soatExpiryDate),
@@ -261,9 +262,30 @@ export function buildDocumentAlerts(
   const rtmDays = calculateDaysRemaining(
     parseDateOrNull(activeMoto.rtmExpiryDate),
   );
+  const licenseStatus =
+    typeof userLegalProfile?.licenciaEstadoRunt === "string" &&
+    userLegalProfile.licenciaEstadoRunt.trim()
+      ? userLegalProfile.licenciaEstadoRunt.trim()
+      : null;
+  const profileLicenseExpiry =
+    typeof userLegalProfile?.licenciaVigencia === "string" &&
+    userLegalProfile.licenciaVigencia.trim()
+      ? userLegalProfile.licenciaVigencia.trim()
+      : null;
+  const resolvedLicenseExpiry =
+    licenseStatus?.toUpperCase() === "NO_REGISTRA"
+      ? null
+      : (profileLicenseExpiry ?? activeMoto.licenseExpiryDate ?? null);
   const licenseDays = calculateDaysRemaining(
-    parseDateOrNull(activeMoto.licenseExpiryDate),
+    parseDateOrNull(resolvedLicenseExpiry),
   );
+  const licenseVerified =
+    userLegalProfile?.licenciaVerificadaRunt === "true" ||
+    userLegalProfile?.licenciaVerificadaRunt === true;
+  const licenseVerifiedAt =
+    typeof userLegalProfile?.licenciaVerificadaAt === "string"
+      ? userLegalProfile.licenciaVerificadaAt
+      : null;
 
   return [
     {
@@ -294,13 +316,13 @@ export function buildDocumentAlerts(
     {
       id: "license",
       title: "Licencia de Conducción",
-      expiryDate: activeMoto.licenseExpiryDate,
+      expiryDate: resolvedLicenseExpiry,
       daysRemaining: licenseDays,
       status: getDocumentStatus(licenseDays),
       canRenewOneClick: false,
-      isRuntVerified: false,
-      runtVerifiedAt: null,
-      runtStatus: null,
+      isRuntVerified: licenseVerified,
+      runtVerifiedAt: licenseVerifiedAt,
+      runtStatus: licenseStatus,
       cdaName: null,
       insuranceCompany: null,
       policyNumber: null,

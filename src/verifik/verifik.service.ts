@@ -458,6 +458,9 @@ export class VerifikService {
     },
   ): Promise<VerifikValuationRecord> {
     const cleanPlate = sanitizePlate(plate);
+    if (!VALID_PLATE_PATTERN.test(cleanPlate)) {
+      return normalizeValuation(null, null, cleanPlate, options?.vehicleYear);
+    }
     const sibgaParams: Record<string, string> = { plate: cleanPlate };
     if (options?.documentType && options?.documentNumber) {
       const cleanDocType = normalizeRuntDocumentType(options.documentType);
@@ -551,7 +554,13 @@ export class VerifikService {
       };
     }
 
-    const cleanSurname = (primerApellido ?? "").trim();
+    const cleanSurname =
+      (primerApellido ?? "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .trim()
+        .split(/\s+/)[0]
+        ?.toUpperCase() ?? "";
     const hasSurname = cleanSurname.length >= 2;
 
     // Official Verifik docs: PA (passport) strictly requires primerApellido.
@@ -594,7 +603,12 @@ export class VerifikService {
       };
     }
 
-    if (fetchResult.response.status === 404) {
+    // Verifik returns HTTP 404 OR HTTP 200 with `data: null` when a citizen has no
+    // RUNT driver license record — classify both honestly as NO_REGISTRA (not a 5xx error).
+    if (
+      fetchResult.response.status === 404 ||
+      (fetchResult.response.ok && !fetchResult.body.data)
+    ) {
       return {
         documentNumber: cleanDocNumber,
         documentType: cleanDocType,
@@ -605,7 +619,7 @@ export class VerifikService {
       };
     }
 
-    if (!fetchResult.response.ok || !fetchResult.body.data) {
+    if (!fetchResult.response.ok) {
       return {
         documentNumber: cleanDocNumber,
         documentType: cleanDocType,
@@ -682,7 +696,7 @@ export class VerifikService {
     userDocType?: string,
     existingFallback?: Partial<VerifikRuntVehicleRecord>,
     primerApellido?: string,
-    driverDoc?: { documentType?: string; documentNumber?: string },
+    driverDoc?: { documentType?: string; documentNumber?: string } | null,
   ): Promise<VerifikFullDiagnosticRecord> {
     const { plate: initialPlate, fallbackRecord } = parseDiagnosticTarget(
       queryKeyOrOptions,
@@ -722,8 +736,16 @@ export class VerifikService {
       vehicle = buildFallbackVehicleRecord(plate, fallbackRecord);
     }
 
-    const driverDocNumber = driverDoc?.documentNumber?.trim() || userDocHolder;
-    const driverDocType = driverDoc?.documentType ?? userDocType ?? "CC";
+    // Strictly isolate the driver's license lookup from the motorcycle owner's document:
+    // whenever `driverDoc` is explicitly passed (including `null`), NEVER fall back to
+    // `userDocHolder` (which may belong to a third-party Licencia de Tránsito owner).
+    const hasExplicitDriverParam = driverDoc !== undefined;
+    const driverDocNumber = hasExplicitDriverParam
+      ? driverDoc?.documentNumber?.trim() || ""
+      : userDocHolder?.trim() || "";
+    const driverDocType = hasExplicitDriverParam
+      ? (driverDoc?.documentType ?? "CC")
+      : (userDocType ?? "CC");
 
     const [fines, taxes, valuation, sinister, license] = await Promise.all([
       this.getVehicleFines(plate).catch(() =>

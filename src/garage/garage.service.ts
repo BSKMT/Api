@@ -59,6 +59,7 @@ import {
   executeSyncMotorcycleWithVerifik,
   extractUserPrimerApellido,
   matchesVerifiedKycDocument,
+  resolveAuthenticatedDriverDocument,
   resolveUserDocumentForRunt,
   type UserDocumentSource,
 } from "./garage-runt.helpers";
@@ -644,6 +645,7 @@ export class GarageService {
       resolveUserDocumentForRunt(user, undefined, moto);
 
     try {
+      const authenticatedDriverDoc = resolveAuthenticatedDriverDocument(user);
       const diagnostic = await this.verifikService.getFullVehicleDiagnostic(
         {
           plate: moto.plate,
@@ -661,7 +663,7 @@ export class GarageService {
         docType,
         undefined,
         extractUserPrimerApellido(user),
-        user.identityVerification ?? undefined,
+        authenticatedDriverDoc,
       );
       if (this.kvCache?.isAvailable()) {
         await this.kvCache.set(cacheKey, diagnostic, 900, true).catch(() => {});

@@ -377,10 +377,30 @@ function mapDriverLicenseStatus(
   return "NO_REGISTRA";
 }
 
+function getCategoryPriorityScore(category: string): number {
+  const upper = category.trim().toUpperCase();
+  if (upper === "A2") return 0;
+  if (upper === "A1") return 1;
+  if (upper.startsWith("A")) return 2;
+  return 10;
+}
+
+function parseInfractionsFlag(rawInfractions: unknown): boolean | null {
+  if (!rawInfractions || typeof rawInfractions !== "object") return null;
+  const tieneMultas = toSafeStr(
+    (rawInfractions as Record<string, unknown>).tieneMultas,
+  ).toUpperCase();
+  if (tieneMultas === "SI" || tieneMultas === "SÍ" || tieneMultas === "YES") {
+    return true;
+  }
+  if (tieneMultas === "NO") return false;
+  return null;
+}
+
 /**
  * Normalizes official Verifik RUNT conductor responses (`/v2/co/runt/conductor`
- * and `/v3/co/runt/conductor`), which return `licenses[]` with `category`,
- * `dueDate`, `expeditionDate`, `status`, and top-level `driverStatus`/`citizenStatus`.
+ * and `/v3/co/runt/conductor`), prioritizing active motorcycle categories (`A2` > `A1`)
+ * over car/commercial categories (`B*`, `C*`) and inactive historical records.
  */
 export function normalizeDriverLicense(
   raw: unknown,
@@ -393,6 +413,12 @@ export function normalizeDriverLicense(
       documentType,
       status: "NO_REGISTRA",
       categories: [],
+      activeCategories: [],
+      primaryCategory: null,
+      licenceNumber: null,
+      authority: null,
+      restrictions: null,
+      hasInfractions: null,
       expeditionDate: null,
       expiryDate: null,
     };
@@ -408,50 +434,97 @@ export function normalizeDriverLicense(
     rawList = d.categories;
   }
 
-  const categories = rawList
+  const parsedCategories = rawList
     .map((entry) => {
       const rec = (entry && typeof entry === "object" ? entry : {}) as Record<
         string,
         unknown
       >;
-      const category = toSafeStr(rec.category ?? rec.categoria);
+      const category = toSafeStr(rec.category ?? rec.categoria).toUpperCase();
       if (!category) return null;
+      const authority =
+        toSafeStr(
+          rec.otExpide ?? rec.authorityTransit ?? rec.organismoTransito,
+        ) || null;
+      const restrictions =
+        toSafeStr(rec.restrictions ?? rec.restricciones) || null;
+      const licenceNumber =
+        toSafeStr(
+          rec.licenceNumber ?? rec.licenseNumber ?? rec.numeroLicencia,
+        ) || null;
       return {
         category,
         validUntil: normalizeRuntDate(
           rec.dueDate ?? rec.fechaVencimiento ?? rec.validUntil,
         ),
-        status: toSafeStr(rec.status ?? rec.estado),
         expeditionDate: normalizeRuntDate(
           rec.expeditionDate ?? rec.fechaExpedicion,
         ),
+        status: toSafeStr(rec.status ?? rec.estado).toUpperCase(),
+        licenceNumber,
+        authority,
+        restrictions,
       };
     })
     .filter((c): c is NonNullable<typeof c> => c !== null);
 
-  const activeLicense =
-    categories.find((c) => c.status.toUpperCase() === "ACTIVA") ??
-    categories[0];
+  const isActive = (status: string): boolean =>
+    status === "ACTIVA" || status === "ACTIVO" || status === "VIGENTE";
+
+  const activeList = parsedCategories
+    .filter((c) => isActive(c.status))
+    .sort(
+      (a, b) =>
+        getCategoryPriorityScore(a.category) -
+        getCategoryPriorityScore(b.category),
+    );
+  const nonActiveMoto = parsedCategories
+    .filter((c) => getCategoryPriorityScore(c.category) < 10)
+    .sort(
+      (a, b) =>
+        getCategoryPriorityScore(a.category) -
+        getCategoryPriorityScore(b.category),
+    );
+
+  const primaryLicense =
+    activeList[0] ?? nonActiveMoto[0] ?? parsedCategories[0] ?? null;
+
+  const activeCategories = Array.from(
+    new Set(activeList.map((c) => c.category)),
+  );
+
+  // Deduplicate historical entries in returned list (active first, then latest by category)
+  const dedupedCategories = [
+    ...activeList,
+    ...parsedCategories.filter((c) => !isActive(c.status)),
+  ].slice(0, 12);
 
   const resolvedStatus = mapDriverLicenseStatus(
-    activeLicense?.status ||
+    primaryLicense?.status ||
       toSafeStr(d.driverStatus ?? d.citizenStatus ?? d.estado),
   );
+
+  const firstRestriction =
+    primaryLicense?.restrictions ??
+    activeList.find((c) => Boolean(c.restrictions))?.restrictions ??
+    null;
 
   return {
     documentNumber: toSafeStr(d.documentNumber, documentNumber),
     documentType: toSafeStr(d.documentType, documentType),
-    status: categories.length > 0 ? resolvedStatus : "NO_REGISTRA",
-    categories: categories.map(({ category, validUntil, status }) => ({
-      category,
-      validUntil,
-      status,
-    })),
+    status: parsedCategories.length > 0 ? resolvedStatus : "NO_REGISTRA",
+    categories: dedupedCategories,
+    activeCategories,
+    primaryCategory: primaryLicense?.category ?? null,
+    licenceNumber: primaryLicense?.licenceNumber ?? null,
+    authority: primaryLicense?.authority ?? null,
+    restrictions: firstRestriction,
+    hasInfractions: parseInfractionsFlag(d.infractions),
     expeditionDate:
-      activeLicense?.expeditionDate ??
+      primaryLicense?.expeditionDate ??
       normalizeRuntDate(d.fechaExpedicion ?? d.expeditionDate),
     expiryDate:
-      activeLicense?.validUntil ??
+      primaryLicense?.validUntil ??
       normalizeRuntDate(d.fechaVencimiento ?? d.dueDate),
   };
 }

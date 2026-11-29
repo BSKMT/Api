@@ -8,6 +8,8 @@ import {
   generateOfficialNumber,
   syncPhoneIfChanged,
   resetIdentityIfDocumentChanged,
+  clearOfficialDriverLicenseFields,
+  LEGAL_API_LOCKED_FIELDS,
 } from "./users-official-number.helper";
 
 export async function executeEnsureOfficialNumber(
@@ -89,13 +91,57 @@ function handleSectionPreUpdates(
   }
 }
 
+const MOTO_RUNT_META_FIELDS = [
+  "verificadaRunt",
+  "verificadaAt",
+  "estadoRunt",
+] as const;
+
 function normalizePlateValue(val: unknown): string {
-  return typeof val === "string"
-    ? val
-        .trim()
-        .toUpperCase()
-        .replace(/[^A-Z0-9]/g, "")
-    : "";
+  if (typeof val !== "string") return "";
+  return val
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "");
+}
+
+function hasOfficialLicenseConsultation(
+  section?: Record<string, unknown> | null,
+): boolean {
+  if (!section) return false;
+  return (
+    section.licenciaVerificadaRunt === "true" ||
+    section.licenciaVerificadaRunt === true ||
+    section.licenciaEstadoRunt === "NO_REGISTRA"
+  );
+}
+
+function mergePreservedFields(
+  existing: Record<string, unknown>,
+  sanitizedData: Record<string, unknown>,
+  fields: readonly string[],
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...sanitizedData };
+  for (const field of fields) {
+    if (existing[field] !== undefined) {
+      merged[field] = existing[field];
+    }
+  }
+  return merged;
+}
+
+function mergeMotorcycleSection(
+  existing: Record<string, unknown>,
+  sanitizedData: Record<string, unknown>,
+): Record<string, unknown> {
+  // ID.RA-01: Preserve server-owned RUNT verification metadata ONLY when the plate
+  // has not changed; changing the plate revokes prior RUNT verification.
+  const prevPlate = normalizePlateValue(existing.placaMoto);
+  const nextPlate = normalizePlateValue(sanitizedData.placaMoto);
+  if (!prevPlate || prevPlate !== nextPlate) {
+    return sanitizedData;
+  }
+  return mergePreservedFields(existing, sanitizedData, MOTO_RUNT_META_FIELDS);
 }
 
 function applySectionToProfile(
@@ -103,34 +149,29 @@ function applySectionToProfile(
   sectionId: string,
   sanitizedData: Record<string, unknown>,
 ): void {
-  if (sectionId === "membresia-ecosistema") {
-    const existing =
-      (profile[sectionId] as Record<string, unknown> | undefined) ?? {};
-    profile[sectionId] = { ...existing, ...sanitizedData };
-  } else if (sectionId === "motocicleta") {
-    // ID.RA-01: Preserve server-owned RUNT verification metadata ONLY when the plate
-    // has not changed; changing the plate revokes prior RUNT verification.
-    const existing =
-      (profile[sectionId] as Record<string, unknown> | undefined) ?? {};
-    const prevPlate = normalizePlateValue(existing.placaMoto);
-    const nextPlate = normalizePlateValue(sanitizedData.placaMoto);
-    const samePlate = Boolean(prevPlate) && prevPlate === nextPlate;
-    profile[sectionId] = samePlate
-      ? {
-          ...sanitizedData,
-          ...(existing.verificadaRunt !== undefined
-            ? { verificadaRunt: existing.verificadaRunt }
-            : {}),
-          ...(existing.verificadaAt !== undefined
-            ? { verificadaAt: existing.verificadaAt }
-            : {}),
-          ...(existing.estadoRunt !== undefined
-            ? { estadoRunt: existing.estadoRunt }
-            : {}),
-        }
-      : sanitizedData;
-  } else {
-    profile[sectionId] = sanitizedData;
+  const existing =
+    (profile[sectionId] as Record<string, unknown> | undefined) ?? {};
+  switch (sectionId) {
+    case "membresia-ecosistema":
+      profile[sectionId] = { ...existing, ...sanitizedData };
+      break;
+    case "motocicleta":
+      profile[sectionId] = mergeMotorcycleSection(existing, sanitizedData);
+      break;
+    case "documentacion-legal":
+      // PR.DS-05 / PR.DS-06: All 9 RUNT license fields are strictly server-owned
+      // (stripped from client payloads in UpdateProfileSectionDto). Preserve the
+      // existing RUNT-sourced values while letting non-API fields (e.g. poseeSeguroMoto)
+      // be updated by the member.
+      profile[sectionId] = mergePreservedFields(
+        existing,
+        sanitizedData,
+        LEGAL_API_LOCKED_FIELDS,
+      );
+      break;
+    default:
+      profile[sectionId] = sanitizedData;
+      break;
   }
 }
 
@@ -219,14 +260,25 @@ export async function executeUpdateProfileSection(
     );
   }
 
+  const profile = user.profile ?? {};
+
+  if (
+    sectionId === "documentacion-legal" &&
+    !hasOfficialLicenseConsultation(profile["documentacion-legal"])
+  ) {
+    throw new BadRequestException(
+      "Debes consultar tu licencia de conducción en el RUNT antes de guardar Documentación Legal.",
+    );
+  }
+
   handleSectionPreUpdates(user, sectionId, sanitizedData);
 
-  const profile = user.profile ?? {};
   applySectionToProfile(profile, sectionId, sanitizedData);
 
+  const mergedSection = profile[sectionId] ?? sanitizedData;
   const sectionComplete = isSectionValid(
     sectionId,
-    sanitizedData,
+    mergedSection,
     Boolean(user.identityVerified),
   );
   let completedSections = [...(user.completedSections ?? [])];
@@ -274,18 +326,18 @@ export async function executeDeleteProfileSection(
     (s) => s !== sectionId,
   );
 
-  const profileCompleted = REQUIRED_PROFILE_SECTIONS.every((s) =>
-    completedSections.includes(s),
-  );
-
   user.profile = profile;
   user.completedSections = completedSections;
   if (sectionId === "datos-personales") {
     user.identityVerified = false;
     user.identityVerifiedAt = undefined;
     user.identityVerification = undefined;
+    clearOfficialDriverLicenseFields(user);
   }
-  user.profileCompleted = profileCompleted;
+  user.profileCompleted =
+    REQUIRED_PROFILE_SECTIONS.every((s) =>
+      user.completedSections.includes(s),
+    ) && Boolean(user.identityVerified);
   user.markModified("profile");
 
   return user.save();

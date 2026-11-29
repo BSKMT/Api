@@ -65,6 +65,20 @@ function parsePositiveNumber(v: unknown): number | null {
   return null;
 }
 
+function parseRoundedPositiveNumber(v: unknown): number | null {
+  if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+    return Math.round(v);
+  }
+  if (typeof v === "string") {
+    const cleaned = v.trim().replace(",", ".");
+    if (/^\d+(?:\.\d+)?$/.test(cleaned)) {
+      const parsed = Math.round(Number(cleaned));
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    }
+  }
+  return null;
+}
+
 function parseBoundedScore(v: unknown): number | null {
   let num: number;
   if (typeof v === "number") {
@@ -113,6 +127,7 @@ export function sanitizeSibgaCertificateUrl(raw: unknown): string | null {
     return null;
   }
   if (parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password || parsed.port) return null;
   const host = parsed.hostname.toLowerCase();
   if (
     host !== "web.mintransporte.gov.co" &&
@@ -227,8 +242,8 @@ function parseFasecoldaInfo(
     imported: parseSiNoBoolean(fasecoldaObj.importedShow),
     service: toMeaningfulSpecStr(fasecoldaObj.service, 40),
     cylinderCapacity: toMeaningfulSpecStr(fasecoldaObj.cylinderCapacity, 20),
-    powerHp: parsePositiveNumber(fasecoldaObj.power),
-    weightKg: parsePositiveNumber(fasecoldaObj.weight),
+    powerHp: parseRoundedPositiveNumber(fasecoldaObj.power),
+    weightKg: parseRoundedPositiveNumber(fasecoldaObj.weight),
     brakes: toMeaningfulSpecStr(fasecoldaObj.brakes, 50),
     hasAbs: parseSiNoBoolean(fasecoldaObj.absShow),
     fuel: toMeaningfulSpecStr(fasecoldaObj.fuel, 40),

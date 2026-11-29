@@ -84,6 +84,32 @@ export function syncPhoneIfChanged(
   }
 }
 
+export const LEGAL_API_LOCKED_FIELDS = [
+  "licenciaConduccionNumero",
+  "licenciaConduccionCategoria",
+  "licenciaVigencia",
+  "licenciaRestricciones",
+  "licenciaOrganismoTransito",
+  "licenciaCategoriasActivas",
+  "licenciaEstadoRunt",
+  "licenciaVerificadaRunt",
+  "licenciaVerificadaAt",
+] as const;
+
+export function clearOfficialDriverLicenseFields(user: UserDocument): void {
+  const legal = user.profile?.["documentacion-legal"];
+  if (legal && typeof legal === "object") {
+    for (const field of LEGAL_API_LOCKED_FIELDS) {
+      delete legal[field];
+    }
+  }
+  if (Array.isArray(user.completedSections)) {
+    user.completedSections = user.completedSections.filter(
+      (s) => s !== "documentacion-legal",
+    );
+  }
+}
+
 export function resetIdentityIfDocumentChanged(
   user: UserDocument,
   sanitizedData: Record<string, unknown>,
@@ -124,5 +150,6 @@ export function resetIdentityIfDocumentChanged(
     user.identityVerified = false;
     user.identityVerifiedAt = null;
     user.identityVerification = null;
+    clearOfficialDriverLicenseFields(user);
   }
 }

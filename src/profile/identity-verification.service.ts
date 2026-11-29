@@ -17,7 +17,12 @@ import {
   VerifikService,
   VerifikIdentityRecord,
   VerifikDocumentType,
+  VerifikDriverLicenseRecord,
 } from "../verifik/verifik.service";
+import {
+  normalizeRuntDocumentNumber,
+  normalizeRuntDocumentType,
+} from "../verifik/verifik-runt.helpers";
 import { maskDocument, sanitizeForLog } from "../common/utils/log-redact.util";
 import {
   SecurityAuditService,
@@ -31,6 +36,8 @@ import {
   mapOfficialGenderToLabel,
 } from "./identity-verification-matcher";
 import type {
+  DriverLicenseSummary,
+  DriverLicenseVerifyResult,
   IdentityVerificationStatus,
   IdentityVerifyResult,
 } from "./identity-verification.types";
@@ -52,6 +59,8 @@ import { VerifyIdentityDto } from "./dto/verify-identity.dto";
 
 export type {
   CheckOutcome,
+  DriverLicenseSummary,
+  DriverLicenseVerifyResult,
   IdentityCheckResult,
   IdentityVerificationStatus,
   IdentityVerifyResult,
@@ -129,6 +138,124 @@ function resolveExpiryDate(
   return toIsoDate(rawDate) ?? rawDate;
 }
 
+function applyDriverLicenseRecordToProfile(
+  lic: VerifikDriverLicenseRecord,
+  fallbackDocNumber: string,
+  profile: Record<string, Record<string, unknown>>,
+): DriverLicenseSummary | null {
+  if (lic.status === "DESCONOCIDO") {
+    return null;
+  }
+
+  const nowIso = new Date().toISOString();
+  const legal = profile["documentacion-legal"] ?? {};
+
+  if (lic.status === "NO_REGISTRA") {
+    legal.licenciaVerificadaRunt = "false";
+    legal.licenciaEstadoRunt = "NO_REGISTRA";
+    legal.licenciaVerificadaAt = nowIso;
+    legal.licenciaConduccionCategoria = "No aplica";
+    legal.licenciaConduccionNumero = "No registra en RUNT";
+    legal.licenciaVigencia = "";
+    legal.licenciaRestricciones = "Ninguna";
+    legal.licenciaOrganismoTransito = "";
+    legal.licenciaCategoriasActivas = "";
+    profile["documentacion-legal"] = legal;
+    return {
+      number: "No registra en RUNT",
+      category: "No aplica",
+      activeCategories: [],
+      expiryDate: null,
+      expeditionDate: null,
+      authority: null,
+      restrictions: "Ninguna",
+      status: "NO_REGISTRA",
+    };
+  }
+
+  const isMotoCategory = (category: string): boolean => {
+    const upper = category.trim().toUpperCase();
+    return upper === "A2" || upper === "A1" || upper.startsWith("A");
+  };
+  const isActiveCategory = (status?: string): boolean => {
+    const upper = (status ?? "").trim().toUpperCase();
+    return upper === "ACTIVA" || upper === "ACTIVO" || upper === "VIGENTE";
+  };
+
+  const activeA2 = lic.categories.find(
+    (c) =>
+      c.category.trim().toUpperCase() === "A2" && isActiveCategory(c.status),
+  );
+  const activeA1 = lic.categories.find(
+    (c) =>
+      c.category.trim().toUpperCase() === "A1" && isActiveCategory(c.status),
+  );
+  const activeMotoCat =
+    activeA2 ??
+    activeA1 ??
+    lic.categories.find(
+      (c) => isMotoCategory(c.category) && isActiveCategory(c.status),
+    );
+  const anyMotoCat = lic.categories.find((c) => isMotoCategory(c.category));
+  const activeAnyCat = lic.categories.find((c) => isActiveCategory(c.status));
+  const chosenCat =
+    activeMotoCat ?? anyMotoCat ?? activeAnyCat ?? lic.categories[0];
+
+  const category = (
+    lic.primaryCategory ??
+    chosenCat?.category ??
+    lic.categories.map((c) => c.category).join(", ")
+  )
+    .trim()
+    .toUpperCase();
+  const activeCategories =
+    lic.activeCategories && lic.activeCategories.length > 0
+      ? lic.activeCategories
+      : Array.from(
+          new Set(
+            lic.categories
+              .filter((c) => isActiveCategory(c.status))
+              .map((c) => c.category.trim().toUpperCase()),
+          ),
+        );
+  const expiryDate = resolveExpiryDate(chosenCat?.validUntil, lic.expiryDate);
+  const expeditionDate = resolveExpiryDate(
+    chosenCat?.expeditionDate,
+    lic.expeditionDate,
+  );
+  const licenseNumber =
+    chosenCat?.licenceNumber ||
+    lic.licenceNumber ||
+    lic.documentNumber ||
+    fallbackDocNumber;
+  const restrictions = chosenCat?.restrictions || lic.restrictions || "Ninguna";
+  const authority = chosenCat?.authority || lic.authority || null;
+
+  legal.licenciaConduccionNumero = licenseNumber;
+  if (category) {
+    legal.licenciaConduccionCategoria = category;
+  }
+  legal.licenciaVigencia = expiryDate ?? "";
+  legal.licenciaRestricciones = restrictions;
+  legal.licenciaOrganismoTransito = authority ?? "";
+  legal.licenciaCategoriasActivas = activeCategories.join(", ");
+  legal.licenciaEstadoRunt = lic.status;
+  legal.licenciaVerificadaRunt = "true";
+  legal.licenciaVerificadaAt = nowIso;
+  profile["documentacion-legal"] = legal;
+
+  return {
+    number: licenseNumber,
+    category,
+    activeCategories,
+    expiryDate,
+    expeditionDate,
+    authority,
+    restrictions,
+    status: lic.status,
+  };
+}
+
 async function queryAndApplyDriverLicense(
   verifikService: VerifikService,
   verifikType: string,
@@ -136,59 +263,17 @@ async function queryAndApplyDriverLicense(
   primerApellido: string | undefined,
   profile: Record<string, Record<string, unknown>>,
   logger: Logger,
-): Promise<{
-  number?: string;
-  category?: string;
-  expiryDate?: string | null;
-  status?: string;
-} | null> {
+): Promise<DriverLicenseSummary | null> {
   try {
     const lic = await verifikService.getDriverLicense(
       verifikType,
       documentNumber,
       primerApellido,
     );
-    if (!lic || lic.status === "NO_REGISTRA" || lic.status === "DESCONOCIDO") {
+    if (!lic || lic.status === "DESCONOCIDO") {
       return null;
     }
-
-    const isMotoCategory = (category: string): boolean => {
-      const upper = category.trim().toUpperCase();
-      return upper.includes("A2") || upper.includes("A1");
-    };
-    const isActiveCategory = (status?: string): boolean =>
-      (status ?? "").trim().toUpperCase() === "ACTIVA";
-
-    const activeMotoCat = lic.categories.find(
-      (c) => isMotoCategory(c.category) && isActiveCategory(c.status),
-    );
-    const anyMotoCat = lic.categories.find((c) => isMotoCategory(c.category));
-    const activeAnyCat = lic.categories.find((c) => isActiveCategory(c.status));
-    const chosenCat =
-      activeMotoCat ?? anyMotoCat ?? activeAnyCat ?? lic.categories[0];
-    const category = (
-      chosenCat?.category ?? lic.categories.map((c) => c.category).join(", ")
-    )
-      .trim()
-      .toUpperCase();
-    const expiryDate = resolveExpiryDate(chosenCat?.validUntil, lic.expiryDate);
-
-    const legal = profile["documentacion-legal"] ?? {};
-    legal.licenciaConduccionNumero = lic.documentNumber || documentNumber;
-    if (category) {
-      legal.licenciaConduccionCategoria = category;
-    }
-    if (expiryDate) {
-      legal.licenciaVigencia = expiryDate;
-    }
-    profile["documentacion-legal"] = legal;
-
-    return {
-      number: lic.documentNumber || documentNumber,
-      category,
-      expiryDate,
-      status: lic.status,
-    };
+    return applyDriverLicenseRecordToProfile(lic, documentNumber, profile);
   } catch (err) {
     logger.warn(
       `Could not retrieve driver license for doc ${maskDocument(documentNumber)}: ${sanitizeForLog((err as Error).message)}`,
@@ -229,6 +314,7 @@ function updateProfileCompletion(user: UserDocument): void {
 export class IdentityVerificationService {
   private readonly logger = new Logger(IdentityVerificationService.name);
   private readonly throttle: IdentityAttemptThrottle;
+  private readonly licenseThrottle: IdentityAttemptThrottle;
 
   constructor(
     @InjectModel(User.name) private readonly userModel: Model<UserDocument>,
@@ -238,6 +324,7 @@ export class IdentityVerificationService {
     @Optional() private readonly securityAudit?: SecurityAuditService,
   ) {
     this.throttle = new IdentityAttemptThrottle(this.kvCache);
+    this.licenseThrottle = new IdentityAttemptThrottle(this.kvCache);
   }
 
   private recordKycAudit(
@@ -246,6 +333,7 @@ export class IdentityVerificationService {
     userId: string,
     documentNumber: string,
     details?: Record<string, unknown>,
+    path = "/api/profile/identity/verify",
   ): void {
     this.securityAudit
       ?.recordEvent({
@@ -254,7 +342,7 @@ export class IdentityVerificationService {
         severity,
         clientIp: "server",
         method: "POST",
-        path: "/api/profile/identity/verify",
+        path,
         statusCode: severity === AuditSeverity.INFO ? 200 : 400,
         userId,
         details: {
@@ -529,6 +617,114 @@ export class IdentityVerificationService {
         documentNumber,
         driverLicense: driverLicenseData,
       },
+      profile: user.profile,
+      completedSections: user.completedSections,
+      profileCompleted: user.profileCompleted,
+    };
+  }
+
+  /**
+   * Queries and persists the authenticated member's own driver license from official RUNT
+   * using strictly the member's verified identity document from `Datos Personales`
+   * (NEVER a motorcycle owner's or client-supplied document).
+   */
+  async verifyDriverLicense(
+    userId: string,
+  ): Promise<DriverLicenseVerifyResult> {
+    if (!this.verifikService.isConfigured()) {
+      throw new ServiceUnavailableException(
+        "La consulta de licencia de conducción en el RUNT no está disponible en este momento.",
+      );
+    }
+
+    const user = await this.userModel.findById(userId);
+    if (!user) {
+      throw new BadRequestException("Usuario no encontrado.");
+    }
+
+    if (!user.identityVerified || !user.identityVerification?.documentNumber) {
+      throw new BadRequestException(
+        "Debes verificar primero tu documento de identidad en Datos Personales para consultar tu licencia de conducción en el RUNT.",
+      );
+    }
+
+    const docType = normalizeRuntDocumentType(
+      user.identityVerification.documentType,
+    );
+    const docNumber = normalizeRuntDocumentNumber(
+      docType,
+      user.identityVerification.documentNumber,
+    );
+    const personal = user.profile?.["datos-personales"] ?? {};
+    const rawProfileSurname =
+      typeof personal.primerApellido === "string"
+        ? personal.primerApellido.trim()
+        : "";
+    const rawKycSurname = (user.identityVerification.lastName ?? "")
+      .trim()
+      .split(/\s+/)[0];
+    const primerApellido =
+      (rawProfileSurname.length >= 2 ? rawProfileSurname : rawKycSurname) ||
+      undefined;
+
+    const throttleKey = `license:${userId}`;
+    await this.licenseThrottle.enforce(throttleKey);
+    await this.licenseThrottle.acquireInFlight(throttleKey);
+
+    let lic: VerifikDriverLicenseRecord;
+    try {
+      lic = await this.verifikService.getDriverLicense(
+        docType,
+        docNumber,
+        primerApellido,
+      );
+    } finally {
+      await this.licenseThrottle.record(throttleKey);
+      await this.licenseThrottle.releaseInFlight(throttleKey);
+    }
+
+    if (lic.status === "DESCONOCIDO") {
+      throw new ServiceUnavailableException(
+        "La consulta de licencia de conducción en el RUNT no está disponible en este momento. Intenta de nuevo en unos minutos.",
+      );
+    }
+
+    const profile = user.profile ?? {};
+    const applied = applyDriverLicenseRecordToProfile(lic, docNumber, profile);
+    user.profile = profile;
+    updateProfileCompletion(user);
+    user.markModified("profile");
+    await user.save();
+
+    if (user.betterAuthId) {
+      await this.kvCache
+        .delete(`user:ba:${user.betterAuthId}`, true)
+        .catch(() => {});
+    }
+
+    const found = lic.status !== "NO_REGISTRA";
+    this.recordKycAudit(
+      found
+        ? "DRIVER_LICENSE_VERIFICATION_SUCCESS"
+        : "DRIVER_LICENSE_NOT_REGISTERED",
+      AuditSeverity.INFO,
+      userId,
+      docNumber,
+      { docType, status: lic.status, category: applied?.category ?? null },
+      "/api/profile/driver-license/verify",
+    );
+
+    const message = found
+      ? `Licencia de conducción verificada en el RUNT (${applied?.category || "Registrada"} • Estado: ${lic.status}). Los datos oficiales quedan protegidos.`
+      : "No se encontró licencia de conducción registrada en el RUNT para tu documento de identidad.";
+
+    return {
+      ok: true,
+      found,
+      verified: found,
+      status: lic.status,
+      message,
+      license: applied,
       profile: user.profile,
       completedSections: user.completedSections,
       profileCompleted: user.profileCompleted,

@@ -233,6 +233,16 @@ export interface VerifikPicoYPlacaRecord {
   message: string;
 }
 
+export interface VerifikDriverLicenseCategory {
+  category: string;
+  validUntil?: string | null;
+  expeditionDate?: string | null;
+  status?: string;
+  licenceNumber?: string | null;
+  authority?: string | null;
+  restrictions?: string | null;
+}
+
 export interface VerifikDriverLicenseRecord {
   documentNumber: string;
   documentType: string;
@@ -243,11 +253,13 @@ export interface VerifikDriverLicenseRecord {
     | "CANCELADA"
     | "NO_REGISTRA"
     | "DESCONOCIDO";
-  categories: Array<{
-    category: string;
-    validUntil?: string | null;
-    status?: string;
-  }>;
+  categories: VerifikDriverLicenseCategory[];
+  activeCategories?: string[];
+  primaryCategory?: string | null;
+  licenceNumber?: string | null;
+  authority?: string | null;
+  restrictions?: string | null;
+  hasInfractions?: boolean | null;
   expeditionDate?: string | null;
   expiryDate?: string | null;
 }

@@ -35,6 +35,17 @@ export interface IdentityVerificationStatus {
   } | null;
 }
 
+export interface DriverLicenseSummary {
+  number?: string;
+  category?: string;
+  activeCategories?: string[];
+  expiryDate?: string | null;
+  expeditionDate?: string | null;
+  authority?: string | null;
+  restrictions?: string | null;
+  status: string;
+}
+
 export interface IdentityVerifyResult {
   verified: boolean;
   message: string;
@@ -49,13 +60,20 @@ export interface IdentityVerifyResult {
     documentStatus: string | null;
     documentType?: string;
     documentNumber?: string;
-    driverLicense?: {
-      number?: string;
-      category?: string;
-      expiryDate?: string | null;
-      status?: string;
-    } | null;
+    driverLicense?: DriverLicenseSummary | null;
   } | null;
+  profile?: Record<string, unknown>;
+  completedSections?: string[];
+  profileCompleted?: boolean;
+}
+
+export interface DriverLicenseVerifyResult {
+  ok: boolean;
+  found: boolean;
+  verified: boolean;
+  status: string;
+  message: string;
+  license: DriverLicenseSummary | null;
   profile?: Record<string, unknown>;
   completedSections?: string[];
   profileCompleted?: boolean;

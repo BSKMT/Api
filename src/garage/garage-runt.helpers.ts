@@ -41,6 +41,47 @@ export function extractUserPrimerApellido(
   return fromKyc && fromKyc.length >= 2 ? fromKyc : undefined;
 }
 
+/**
+ * Resolves EXCLUSIVELY the authenticated member's own identity document for driver-license
+ * lookups (`getDriverLicense`). NEVER falls back to `moto.runtDocumentHolder` or `dto`,
+ * because the member riding the bike may not be its registered RUNT owner.
+ */
+export function resolveAuthenticatedDriverDocument(
+  user: UserDocumentSource,
+): { documentType: string; documentNumber: string } | null {
+  const verified = user.identityVerification;
+  if (verified?.documentNumber?.trim()) {
+    const docType = normalizeRuntDocumentType(verified.documentType);
+    const docNum = normalizeRuntDocumentNumber(
+      docType,
+      verified.documentNumber,
+    );
+    if (docNum) {
+      return { documentType: docType, documentNumber: docNum };
+    }
+  }
+
+  const personal = user.profile?.["datos-personales"] as
+    Record<string, unknown> | undefined;
+  const rawNum =
+    typeof personal?.numeroDocumento === "string"
+      ? personal.numeroDocumento.trim()
+      : "";
+  if (rawNum) {
+    const rawType =
+      typeof personal?.tipoDocumento === "string"
+        ? personal.tipoDocumento
+        : "CC";
+    const docType = normalizeRuntDocumentType(rawType);
+    const docNum = normalizeRuntDocumentNumber(docType, rawNum);
+    if (docNum) {
+      return { documentType: docType, documentNumber: docNum };
+    }
+  }
+
+  return null;
+}
+
 export function resolveUserDocumentForRunt(
   user: UserDocumentSource,
   dto?: VerifyRuntDto,
@@ -373,6 +414,8 @@ export async function executeSyncMotorcycleWithVerifik(
       : null,
   };
 
+  const authenticatedDriverDoc = resolveAuthenticatedDriverDocument(user);
+
   const diagnostic = await verifikService.getFullVehicleDiagnostic(
     {
       plate: moto.plate,
@@ -382,7 +425,7 @@ export async function executeSyncMotorcycleWithVerifik(
     docType,
     existingFallback,
     extractUserPrimerApellido(user),
-    user.identityVerification ?? undefined,
+    authenticatedDriverDoc,
   );
 
   let updatedFields: string[] = [];
@@ -428,6 +471,18 @@ export async function executeSyncMotorcycleWithVerifik(
   moto.sinisterCount = diagnostic.sinister.sinisterCount;
   moto.sinisterStatus = diagnostic.sinister.status;
   moto.sinisterDetails = diagnostic.sinister.records;
+  if (diagnostic.license?.status === "NO_REGISTRA") {
+    moto.licenseExpiryDate = null;
+  } else if (
+    diagnostic.license &&
+    diagnostic.license.status !== "DESCONOCIDO" &&
+    diagnostic.license.expiryDate
+  ) {
+    const parsedLicExpiry = new Date(diagnostic.license.expiryDate);
+    if (!Number.isNaN(parsedLicExpiry.getTime())) {
+      moto.licenseExpiryDate = parsedLicExpiry;
+    }
+  }
   moto.picoYPlacaRestrictedToday = diagnostic.picoYPlaca.hasRestrictionToday;
   moto.fullDiagnosticLastSyncedAt = new Date();
 

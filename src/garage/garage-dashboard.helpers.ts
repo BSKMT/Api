@@ -129,7 +129,13 @@ export async function executeGetDashboard(
     odoData.intelligentEstimatedKm,
     maintenanceLogs,
   );
-  const documentAlerts: DocumentAlertItem[] = buildDocumentAlerts(activeMoto);
+  const userLegalProfile =
+    (user.profile?.["documentacion-legal"] as
+      Record<string, unknown> | undefined) ?? null;
+  const documentAlerts: DocumentAlertItem[] = buildDocumentAlerts(
+    activeMoto,
+    userLegalProfile,
+  );
 
   return {
     hasVehicles: true,

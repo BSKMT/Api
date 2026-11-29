@@ -25,6 +25,7 @@ import {
 import { IsIn } from "class-validator";
 import { ChannelVerificationService } from "./channel-verification.service";
 import { GarageService } from "../garage/garage.service";
+import { IdentityVerificationService } from "./identity-verification.service";
 import { VerifyProfileMotorcycleDto } from "./dto/verify-profile-motorcycle.dto";
 import { REQUIRED_PROFILE_SECTIONS } from "../users/schemas/user.schema";
 
@@ -44,6 +45,7 @@ export class ProfileController {
     private readonly usersService: UsersService,
     private readonly verificationService: ChannelVerificationService,
     private readonly garageService: GarageService,
+    private readonly identityVerificationService: IdentityVerificationService,
   ) {}
 
   @Post("motorcycle/verify")
@@ -55,6 +57,14 @@ export class ProfileController {
     return this.garageService.verifyAndSyncProfileMotorcycle(
       req.user.userId,
       dto,
+    );
+  }
+
+  @Post("driver-license/verify")
+  @Throttle({ default: { ttl: 60000, limit: 6 } })
+  async verifyDriverLicense(@Req() req: AuthenticatedRequest) {
+    return this.identityVerificationService.verifyDriverLicense(
+      req.user.userId,
     );
   }
 

@@ -17,6 +17,17 @@ const FORBIDDEN_BY_SECTION: Record<string, Set<string>> = {
   "membresia-ecosistema": new Set(["numeroMiembro", "fechaIngreso"]),
   contacto: new Set(["correoInstitucional"]),
   motocicleta: new Set(["verificadaRunt", "verificadaAt", "estadoRunt"]),
+  "documentacion-legal": new Set([
+    "licenciaConduccionNumero",
+    "licenciaConduccionCategoria",
+    "licenciaVigencia",
+    "licenciaRestricciones",
+    "licenciaVerificadaRunt",
+    "licenciaVerificadaAt",
+    "licenciaEstadoRunt",
+    "licenciaOrganismoTransito",
+    "licenciaCategoriasActivas",
+  ]),
 };
 
 export class UpdateProfileSectionDto {

@@ -7,6 +7,11 @@ import type { SecurityAuditService } from "../common/audit/security-audit.servic
 import { IdentityVerificationService } from "./identity-verification.service";
 import { extractAndValidateDocument } from "./identity-verification.helpers";
 import { resetIdentityIfDocumentChanged } from "../users/users-official-number.helper";
+import {
+  executeUpdateProfileSection,
+  executeDeleteProfileSection,
+} from "../users/users-profile.helper";
+import { buildDocumentAlerts } from "../garage/garage-telemetry.helpers";
 
 interface MockUserDoc {
   _id: string;
@@ -356,6 +361,261 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
       expect(
         user.profile["documentacion-legal"]?.licenciaConduccionCategoria,
       ).toBe("A2");
+      expect(user.profile["documentacion-legal"]?.licenciaVerificadaRunt).toBe(
+        "true",
+      );
+    });
+
+    it("verifyDriverLicense queries strictly the authenticated user KYC doc and locks official fields", async () => {
+      const licenseCalls: Array<unknown[]> = [];
+      const user = makeMockUser({
+        identityVerified: true,
+        identityVerifiedAt: new Date(),
+        identityVerification: {
+          documentType: "CC",
+          documentNumber: "1031165404",
+          lastName: "CESPEDES ROJAS",
+        },
+        profile: {
+          "datos-personales": {
+            tipoDocumento: "Cédula de Ciudadanía",
+            numeroDocumento: "1031165404",
+            primerNombre: "CARLOS",
+            primerApellido: "Céspedes",
+          },
+          motocicleta: {
+            placaMoto: "SBQ88F",
+            documentoPropietario: "80720995",
+            tipoDocumentoPropietario: "Cédula de Ciudadanía",
+          },
+        },
+      });
+
+      const userModel = {
+        findById: () => Promise.resolve(user),
+      } as unknown as Model<UserDocument>;
+
+      const verifikService = {
+        isConfigured: () => true,
+        getDriverLicense: (...args: unknown[]) => {
+          licenseCalls.push(args);
+          return Promise.resolve({
+            documentNumber: "1031165404",
+            documentType: "CC",
+            status: "ACTIVA" as const,
+            primaryCategory: "A2",
+            activeCategories: ["A2", "B1"],
+            licenceNumber: "1031165404",
+            authority: "SECRETARIA DISTRITAL DE MOVILIDAD DE BOGOTA",
+            restrictions: "CONDUCIR CON LENTES",
+            categories: [
+              {
+                category: "A2",
+                validUntil: "2031-08-20",
+                expeditionDate: "2021-08-20",
+                status: "ACTIVA",
+                licenceNumber: "1031165404",
+                authority: "SECRETARIA DISTRITAL DE MOVILIDAD DE BOGOTA",
+                restrictions: "CONDUCIR CON LENTES",
+              },
+            ],
+            expeditionDate: "2021-08-20",
+            expiryDate: "2031-08-20",
+          });
+        },
+      } as unknown as VerifikService;
+
+      const auditEvents: Array<Record<string, unknown>> = [];
+      const securityAudit = {
+        recordEvent: (evt: Record<string, unknown>) => {
+          auditEvents.push(evt);
+          return Promise.resolve();
+        },
+      } as unknown as SecurityAuditService;
+
+      const service = new IdentityVerificationService(
+        userModel,
+        verifikService,
+        makeKvCacheMock([]),
+        undefined,
+        securityAudit,
+      );
+
+      const res = await service.verifyDriverLicense(user._id);
+      expect(res.ok).toBe(true);
+      expect(res.verified).toBe(true);
+      expect(licenseCalls).toEqual([["CC", "1031165404", "Céspedes"]]);
+      expect(
+        user.profile["documentacion-legal"]?.licenciaConduccionNumero,
+      ).toBe("1031165404");
+      expect(
+        user.profile["documentacion-legal"]?.licenciaConduccionCategoria,
+      ).toBe("A2");
+      expect(user.profile["documentacion-legal"]?.licenciaVigencia).toBe(
+        "2031-08-20",
+      );
+      expect(user.profile["documentacion-legal"]?.licenciaRestricciones).toBe(
+        "CONDUCIR CON LENTES",
+      );
+      expect(user.profile["documentacion-legal"]?.licenciaVerificadaRunt).toBe(
+        "true",
+      );
+      expect(auditEvents).toHaveLength(1);
+      expect(auditEvents[0]?.eventType).toBe(
+        "DRIVER_LICENSE_VERIFICATION_SUCCESS",
+      );
+      expect(auditEvents[0]?.path).toBe("/api/profile/driver-license/verify");
+    });
+
+    it("blocks forged license writes before RUNT consultation and after DELETE /api/profile (PR.DS-05)", async () => {
+      const user = makeMockUser({
+        identityVerified: true,
+        profile: {
+          "datos-personales": {
+            tipoDocumento: "Cédula de Ciudadanía",
+            numeroDocumento: "1031165404",
+          },
+          "documentacion-legal": {},
+        },
+        completedSections: ["datos-personales"],
+      });
+      const userModel = {
+        findById: () => Promise.resolve(user),
+      } as unknown as Model<UserDocument>;
+
+      await expect(
+        executeUpdateProfileSection(
+          userModel,
+          user._id,
+          "documentacion-legal",
+          {
+            licenciaConduccionCategoria: "A2",
+            licenciaConduccionNumero: "FORGED-999",
+            licenciaVigencia: "2035-01-01",
+            poseeSeguroMoto: "Sí",
+          },
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      // Once RUNT has been consulted, client cannot overwrite any of the 9 API license
+      // fields and saving `poseeSeguroMoto` evaluates completion against merged profile.
+      user.profile["documentacion-legal"] = {
+        licenciaVerificadaRunt: "true",
+        licenciaEstadoRunt: "ACTIVA",
+        licenciaVerificadaAt: "2026-11-28T20:00:00.000Z",
+        licenciaConduccionCategoria: "A1",
+        licenciaConduccionNumero: "1031165404",
+        licenciaVigencia: "2030-05-01",
+        licenciaRestricciones: "LENTES",
+        licenciaOrganismoTransito: "SDM BOGOTA",
+        licenciaCategoriasActivas: "A1",
+      };
+
+      await executeUpdateProfileSection(
+        userModel,
+        user._id,
+        "documentacion-legal",
+        {
+          licenciaConduccionCategoria: "A2",
+          licenciaConduccionNumero: "FORGED-999",
+          licenciaVigencia: "2099-01-01",
+          licenciaRestricciones: "NINGUNA",
+          poseeSeguroMoto: "Sí",
+        },
+      );
+
+      expect(
+        user.profile["documentacion-legal"]?.licenciaConduccionCategoria,
+      ).toBe("A1");
+      expect(
+        user.profile["documentacion-legal"]?.licenciaConduccionNumero,
+      ).toBe("1031165404");
+      expect(user.profile["documentacion-legal"]?.licenciaVigencia).toBe(
+        "2030-05-01",
+      );
+      expect(user.profile["documentacion-legal"]?.licenciaRestricciones).toBe(
+        "LENTES",
+      );
+      expect(user.profile["documentacion-legal"]?.poseeSeguroMoto).toBe("Sí");
+      expect(user.completedSections).toContain("documentacion-legal");
+
+      // Deleting `documentacion-legal` resets consultation state so forged PUT is blocked again
+      await executeDeleteProfileSection(
+        userModel,
+        user._id,
+        "documentacion-legal",
+      );
+      await expect(
+        executeUpdateProfileSection(
+          userModel,
+          user._id,
+          "documentacion-legal",
+          {
+            licenciaConduccionCategoria: "A2",
+            licenciaConduccionNumero: "FORGED-999",
+            poseeSeguroMoto: "Sí",
+          },
+        ),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it("clears all 9 RUNT license fields when datos-personales is deleted and prevents NO_REGISTRA stale alert fallback (ID.AM-07 / PR.DS-06)", async () => {
+      const user = makeMockUser({
+        identityVerified: true,
+        completedSections: ["datos-personales", "documentacion-legal"],
+        profile: {
+          "datos-personales": {
+            tipoDocumento: "Cédula de Ciudadanía",
+            numeroDocumento: "1031165404",
+          },
+          "documentacion-legal": {
+            licenciaVerificadaRunt: "true",
+            licenciaEstadoRunt: "ACTIVA",
+            licenciaVerificadaAt: "2026-11-28T20:00:00.000Z",
+            licenciaConduccionCategoria: "A2",
+            licenciaConduccionNumero: "1031165404",
+            licenciaVigencia: "2031-08-20",
+            licenciaRestricciones: "Ninguna",
+            licenciaOrganismoTransito: "SDM",
+            licenciaCategoriasActivas: "A2",
+            poseeSeguroMoto: "Sí",
+          },
+        },
+      });
+      const userModel = {
+        findById: () => Promise.resolve(user),
+      } as unknown as Model<UserDocument>;
+
+      await executeDeleteProfileSection(
+        userModel,
+        user._id,
+        "datos-personales",
+      );
+
+      expect(user.identityVerified).toBe(false);
+      expect(
+        user.profile["documentacion-legal"]?.licenciaConduccionNumero,
+      ).toBeUndefined();
+      expect(
+        user.profile["documentacion-legal"]?.licenciaVerificadaRunt,
+      ).toBeUndefined();
+      expect(user.profile["documentacion-legal"]?.poseeSeguroMoto).toBe("Sí");
+      expect(user.completedSections).not.toContain("documentacion-legal");
+
+      // Garage license alert must NEVER fall back to stale moto.licenseExpiryDate
+      // (which could belong to a third-party owner) when pilot's RUNT status is NO_REGISTRA.
+      const alerts = buildDocumentAlerts(
+        { licenseExpiryDate: "2030-11-10T00:00:00.000Z" },
+        {
+          licenciaEstadoRunt: "NO_REGISTRA",
+          licenciaVerificadaRunt: "false",
+          licenciaVigencia: "",
+        },
+      );
+      const licAlert = alerts.find((a) => a.id === "license");
+      expect(licAlert?.expiryDate).toBeNull();
+      expect(licAlert?.daysRemaining).toBeNull();
+      expect(licAlert?.runtStatus).toBe("NO_REGISTRA");
     });
   });
 });
