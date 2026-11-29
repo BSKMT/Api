@@ -45,6 +45,123 @@ function getManagedAudienceIds(audiences: BirdAudienceConfig): string[] {
   ];
 }
 
+interface BirdBatchEntryPayload {
+  email: string;
+  phone_number?: string;
+  first_name?: string;
+  last_name?: string;
+  external_id?: string;
+  data: BirdContactCustomData;
+}
+
+interface BirdBatchEntryOutcome {
+  contact_id?: string;
+  status: "created" | "updated" | "failed";
+  error?: {
+    code?: string;
+    message?: string;
+    param?: string;
+    type?: string;
+  };
+}
+
+function isIdentifierConflictError(error?: {
+  code?: string;
+  message?: string;
+  param?: string;
+}): boolean {
+  const code = (error?.code ?? "").toLowerCase();
+  const msg = (error?.message ?? "").toLowerCase();
+  const param = (error?.param ?? "").toLowerCase();
+  return (
+    code.includes("conflict") ||
+    code.includes("duplicate") ||
+    code.includes("already_exists") ||
+    msg.includes("already exists") ||
+    msg.includes("multiple contacts") ||
+    msg.includes("external_id") ||
+    param === "external_id" ||
+    param === "phone_number" ||
+    param === "email"
+  );
+}
+
+function isPhoneConflictError(error?: {
+  code?: string;
+  message?: string;
+  param?: string;
+}): boolean {
+  const msg = (error?.message ?? "").toLowerCase();
+  const param = (error?.param ?? "").toLowerCase();
+  return param === "phone_number" || msg.includes("phone");
+}
+
+async function upsertSingleContactWithRecovery(
+  client: BirdClientInstance,
+  targetAudienceId: string,
+  entry: BirdBatchEntryPayload,
+  logger: Logger,
+): Promise<BirdBatchEntryOutcome> {
+  // Omit `match_on` per Bird Contacts Batch API spec so Bird matches across ALL
+  // supplied identifiers (`external_id`, `email`, `phone_number`). This cleanly
+  // updates the existing contact when a user changes email or when a legacy
+  // email-only contact receives its MongoDB `external_id`.
+  const primaryResponse = await client.contacts.batch({
+    data_mode: "merge",
+    audience_ids: [targetAudienceId],
+    contacts: [entry],
+  });
+  let outcome: BirdBatchEntryOutcome | undefined = primaryResponse?.data?.[0];
+  if (!outcome) {
+    throw new Error("Respuesta vacía de Bird Contacts Batch API");
+  }
+
+  if (
+    outcome.status !== "failed" ||
+    !entry.external_id ||
+    !isIdentifierConflictError(outcome.error)
+  ) {
+    return outcome;
+  }
+
+  // Fallback 1: authoritative match on immutable BSKMT `external_id`
+  const byExternalResponse = await client.contacts.batch({
+    match_on: "external_id",
+    data_mode: "merge",
+    audience_ids: [targetAudienceId],
+    contacts: [entry],
+  });
+  outcome = byExternalResponse?.data?.[0] ?? outcome;
+
+  if (
+    outcome.status === "failed" &&
+    entry.phone_number &&
+    isPhoneConflictError(outcome.error)
+  ) {
+    // Fallback 2: preserve authoritative email/name/role/audiences when phone collides
+    // with another Bird workspace contact
+    logger.warn(
+      `[BirdContactService] Conflicto de teléfono para ${maskEmail(entry.email)}; reintentando sync por external_id sin phone_number.`,
+    );
+    const entryWithoutPhone: BirdBatchEntryPayload = {
+      email: entry.email,
+      first_name: entry.first_name,
+      last_name: entry.last_name,
+      external_id: entry.external_id,
+      data: entry.data,
+    };
+    const withoutPhoneResponse = await client.contacts.batch({
+      match_on: "external_id",
+      data_mode: "merge",
+      audience_ids: [targetAudienceId],
+      contacts: [entryWithoutPhone],
+    });
+    outcome = withoutPhoneResponse?.data?.[0] ?? outcome;
+  }
+
+  return outcome;
+}
+
 export async function executeSyncContactHelper(
   client: BirdClientInstance,
   audiences: BirdAudienceConfig,
@@ -95,28 +212,21 @@ export async function executeSyncContactHelper(
     document_number: params.documentNumber || "",
   };
 
-  const batchPayload = {
-    match_on: "email" as const,
-    data_mode: "merge" as const,
-    audience_ids: [targetAudienceId],
-    contacts: [
-      {
-        email,
-        phone_number: phone_number || undefined,
-        first_name: params.primerNombre?.trim() || undefined,
-        last_name: params.primerApellido?.trim() || undefined,
-        external_id: params.externalId || undefined,
-        data: customData,
-      },
-    ],
+  const contactEntry: BirdBatchEntryPayload = {
+    email,
+    phone_number: phone_number || undefined,
+    first_name: params.primerNombre?.trim() || undefined,
+    last_name: params.primerApellido?.trim() || undefined,
+    external_id: params.externalId || undefined,
+    data: customData,
   };
 
-  const response = await client.contacts.batch(batchPayload);
-  const entryResult = response?.data?.[0];
-
-  if (!entryResult) {
-    throw new Error("Respuesta vacía de Bird Contacts Batch API");
-  }
+  const entryResult = await upsertSingleContactWithRecovery(
+    client,
+    targetAudienceId,
+    contactEntry,
+    logger,
+  );
 
   if (entryResult.status === "failed") {
     const errorMsg =
@@ -246,6 +356,7 @@ async function processAudienceBatchChunk(
     externalId: string,
     contactId: string,
   ) => Promise<void>,
+  logger: Logger,
 ): Promise<{
   synced: number;
   failed: number;
@@ -256,20 +367,43 @@ async function processAudienceBatchChunk(
   const errors: Array<{ email: string; error: string }> = [];
 
   try {
+    // Omit `match_on` so Bird resolves each contact across all supplied identifiers
+    // (`external_id`, `email`, `phone_number`) instead of failing when email changed.
     const response = await client.contacts.batch({
-      match_on: "email",
       data_mode: "merge",
       audience_ids: [audienceId],
       contacts: chunk.map((c) => c.entry),
     });
 
     const results = response?.data ?? [];
+    const resolvedOutcomes = await Promise.all(
+      chunk.map(
+        (candidate, idx): Promise<BirdBatchEntryOutcome | undefined> => {
+          const initial: BirdBatchEntryOutcome | undefined = results[idx];
+          if (
+            initial?.status === "failed" &&
+            candidate.externalId &&
+            isIdentifierConflictError(initial.error)
+          ) {
+            return upsertSingleContactWithRecovery(
+              client,
+              audienceId,
+              candidate.entry,
+              logger,
+            ).catch(() => initial);
+          }
+          return Promise.resolve(initial);
+        },
+      ),
+    );
+
     const syncedContactIds: string[] = [];
     const persistPromises: Promise<void>[] = [];
 
     for (let i = 0; i < chunk.length; i++) {
       const candidate = chunk[i];
-      const entryRes = results[i];
+      const entryRes = resolvedOutcomes[i];
+
       if (!entryRes || entryRes.status === "failed" || !entryRes.contact_id) {
         failed++;
         errors.push({
@@ -372,6 +506,7 @@ export async function executeSyncAllUsersBatchHelper(
       job.removeAudienceIds,
       job.chunk,
       persistBirdContactId,
+      logger,
     );
     acc.push(chunkRes);
     return acc;

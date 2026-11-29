@@ -49,6 +49,18 @@ const ALLOWED_DURING_DELETION = new Set([
 ]);
 
 /**
+ * Unforgeable module-private symbol marking requests already authenticated by
+ * SessionGuard in the current request lifecycle (prevents duplicate Better Auth
+ * session lookups and duplicate Cloudflare KV reads when controllers also declare
+ * `@UseGuards(SessionGuard)` alongside the global `APP_GUARD`).
+ */
+const SESSION_GUARD_VERIFIED = Symbol("bskmt.sessionGuardVerified");
+
+type VerifiedSessionRequest = Request & {
+  [SESSION_GUARD_VERIFIED]?: boolean;
+};
+
+/**
  * SessionGuard — replaces the old JwtAuthGuard.
  *
  * On every request it calls `auth.api.getSession()` with the raw request
@@ -128,8 +140,9 @@ export class SessionGuard {
 
     if (isPublic) return true;
 
-    const request = context.switchToHttp().getRequest<Request>();
+    const request = context.switchToHttp().getRequest<VerifiedSessionRequest>();
     if (request.method === "OPTIONS") return true;
+    if (request[SESSION_GUARD_VERIFIED] === true) return true;
 
     const auth: AuthInstance = await getAuth();
     const fromNodeHeaders = await loadFromNodeHeaders();
@@ -188,6 +201,7 @@ export class SessionGuard {
       sessionToken: session.session?.token,
       sessionId: session.session?.id,
     };
+    request[SESSION_GUARD_VERIFIED] = true;
 
     return true;
   }
