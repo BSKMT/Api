@@ -658,16 +658,14 @@ export class VerifikService {
       if (plateResult.ok) {
         return { vehicleResult: plateResult, resolvedPlate };
       }
-      if (!vehicleResult) {
-        vehicleResult =
-          plateResult.reason === "forbidden"
-            ? {
-                ok: false,
-                reason: "forbidden",
-                message: RUNT_OWNER_DOC_REQUIRED_MESSAGE,
-              }
-            : plateResult;
-      }
+      vehicleResult ??=
+        plateResult.reason === "forbidden"
+          ? {
+              ok: false,
+              reason: "forbidden",
+              message: RUNT_OWNER_DOC_REQUIRED_MESSAGE,
+            }
+          : plateResult;
     }
 
     return { vehicleResult, resolvedPlate };

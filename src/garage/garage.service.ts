@@ -232,7 +232,7 @@ function buildVerifiedMotoProfile(
 ): Record<string, unknown> {
   const fallbackDocType =
     typeof existingMoto.tipoDocumentoPropietario === "string" &&
-      existingMoto.tipoDocumentoPropietario.trim()
+    existingMoto.tipoDocumentoPropietario.trim()
       ? existingMoto.tipoDocumentoPropietario
       : "CC";
   const resolvedDocType = cleanDocType || fallbackDocType;
@@ -305,7 +305,7 @@ export class GarageService {
     private readonly usersService: UsersService,
     private readonly verifikService: VerifikService,
     private readonly kvCache: KvCacheService,
-  ) { }
+  ) {}
 
   private async enforceRuntUserThrottle(userId: string): Promise<void> {
     const now = Date.now();
@@ -514,7 +514,7 @@ export class GarageService {
       }
       await this.kvCache
         .set(`lock:runt:${userId}`, true, 30, true)
-        .catch(() => { });
+        .catch(() => {});
     }
     this.runtInFlight.add(userId);
   }
@@ -522,7 +522,7 @@ export class GarageService {
   private async releaseRuntInFlightLock(userId: string): Promise<void> {
     this.runtInFlight.delete(userId);
     if (this.kvCache?.isAvailable()) {
-      await this.kvCache.delete(`lock:runt:${userId}`, true).catch(() => { });
+      await this.kvCache.delete(`lock:runt:${userId}`, true).catch(() => {});
     }
   }
 
@@ -612,7 +612,7 @@ export class GarageService {
       throw new BadRequestException(res.message);
     }
     if (this.kvCache?.isAvailable()) {
-      await this.kvCache.set(cacheKey, res.record, 600, true).catch(() => { });
+      await this.kvCache.set(cacheKey, res.record, 600, true).catch(() => {});
     }
     return res.record;
   }
@@ -664,7 +664,7 @@ export class GarageService {
         user.identityVerification ?? undefined,
       );
       if (this.kvCache?.isAvailable()) {
-        await this.kvCache.set(cacheKey, diagnostic, 900, true).catch(() => { });
+        await this.kvCache.set(cacheKey, diagnostic, 900, true).catch(() => {});
       }
       return diagnostic;
     } finally {
@@ -701,7 +701,7 @@ export class GarageService {
       if (this.kvCache?.isAvailable()) {
         await this.kvCache
           .delete(`diag:verifik:${userId}:${moto.plate}`, true)
-          .catch(() => { });
+          .catch(() => {});
       }
       return result;
     } finally {
@@ -938,7 +938,7 @@ export class GarageService {
     if (!vehicleResult.ok) {
       throw new BadRequestException(
         vehicleResult.message ||
-        "No se encontraron registros de la motocicleta en el RUNT oficial.",
+          "No se encontraron registros de la motocicleta en el RUNT oficial.",
       );
     }
 
