@@ -2,6 +2,7 @@ import type {
   VerifikValuationAlternative,
   VerifikValuationConfidence,
   VerifikValuationDetails,
+  VerifikValuationFasecoldaInfo,
   VerifikValuationMatchedInfo,
   VerifikValuationModelValue,
   VerifikValuationRecord,
@@ -10,6 +11,18 @@ import type {
 
 const MAX_MODEL_VALUES = 30;
 const MAX_ALTERNATIVES = 5;
+const MAX_PENALTIES = 3;
+const IGNORED_SPEC_VALUES = new Set([
+  "0",
+  "NO APLICA",
+  "NO DISPONIBLE",
+  "N/A",
+  "NA",
+  "NINGUNO",
+  "NINGUNA",
+  "SIN DATO",
+  "NULL",
+]);
 
 function toBoundedStr(val: unknown, maxLen = 120): string | null {
   if (typeof val === "string") {
@@ -18,6 +31,26 @@ function toBoundedStr(val: unknown, maxLen = 120): string | null {
   }
   if (typeof val === "number" && Number.isFinite(val)) {
     return String(val);
+  }
+  return null;
+}
+
+function toMeaningfulSpecStr(val: unknown, maxLen = 80): string | null {
+  const str = toBoundedStr(val, maxLen);
+  if (!str) return null;
+  if (IGNORED_SPEC_VALUES.has(str.toUpperCase())) return null;
+  return str;
+}
+
+function parseSiNoBoolean(val: unknown): boolean | null {
+  if (typeof val === "boolean") return val;
+  const str = toBoundedStr(val, 24)?.toUpperCase();
+  if (!str) return null;
+  if (str === "SI" || str === "SÍ" || str === "YES" || str === "TRUE") {
+    return true;
+  }
+  if (str === "NO" || str === "FALSE") {
+    return false;
   }
   return null;
 }
@@ -33,9 +66,16 @@ function parsePositiveNumber(v: unknown): number | null {
 }
 
 function parseBoundedScore(v: unknown): number | null {
-  if (typeof v !== "number" || !Number.isFinite(v)) return null;
-  if (v < 0 || v > 1) return null;
-  return Math.round(v * 10000) / 10000;
+  let num: number;
+  if (typeof v === "number") {
+    num = v;
+  } else if (typeof v === "string" && v.trim()) {
+    num = Number(v.trim().replace(",", "."));
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(num) || num < 0 || num > 1) return null;
+  return Math.round(num * 10000) / 10000;
 }
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -107,21 +147,109 @@ function parseFasecoldaValuesByModel(
   raw: unknown,
 ): VerifikValuationModelValue[] {
   if (!Array.isArray(raw)) return [];
-  const items: VerifikValuationModelValue[] = [];
+  const byModel = new Map<number, VerifikValuationModelValue>();
   for (const entry of raw) {
     const rec = asRecord(entry);
     if (!rec) continue;
     const model = parsePositiveNumber(rec.modelo ?? rec.model);
     const rawVal = parsePositiveNumber(rec.valor ?? rec.value);
     if (model !== null && rawVal !== null) {
-      items.push({
+      const condition = toMeaningfulSpecStr(rec.estado, 20);
+      const item: VerifikValuationModelValue = {
         model,
         commercialValue: scaleFasecoldaThousandsToCop(rawVal),
-      });
+        ...(condition ? { condition } : {}),
+      };
+      const existing = byModel.get(model);
+      // Prefer "USADO" entry if both USADO and NUEVO appear for the same year
+      if (!existing || condition?.toUpperCase() === "USADO") {
+        byModel.set(model, item);
+      }
     }
   }
+  const items = Array.from(byModel.values());
   items.sort((a, b) => b.model - a.model);
   return items.slice(0, MAX_MODEL_VALUES);
+}
+
+function parseFasecoldaPenalties(rawDetails: unknown): string[] {
+  const rec = asRecord(rawDetails);
+  if (!rec || !Array.isArray(rec.penalties)) return [];
+  const out: string[] = [];
+  for (const entry of rec.penalties) {
+    if (out.length >= MAX_PENALTIES) break;
+    const str = toBoundedStr(entry, 240);
+    if (str) out.push(str);
+  }
+  return out;
+}
+
+function parseFasecoldaInfo(
+  fasecoldaObj: Record<string, unknown>,
+): VerifikValuationFasecoldaInfo | null {
+  if (Object.keys(fasecoldaObj).length === 0) return null;
+
+  const lineParts = [
+    toMeaningfulSpecStr(fasecoldaObj.line1, 50),
+    toMeaningfulSpecStr(fasecoldaObj.line2, 50),
+    toMeaningfulSpecStr(fasecoldaObj.line3, 50),
+  ].filter((part): part is string => Boolean(part));
+  const referenceName = lineParts.length > 0 ? lineParts.join(" ") : null;
+
+  const rawBcpp = parsePositiveNumber(fasecoldaObj.bcpp);
+  const bcppValue =
+    rawBcpp !== null ? scaleFasecoldaThousandsToCop(rawBcpp) : null;
+  const penalties = parseFasecoldaPenalties(fasecoldaObj.matchDetails);
+
+  // Strictly motorcycle-relevant catalog attributes (excludes car-only catalog noise
+  // such as `airbags`, `doors`, `sunroofShow`, `electricGlasses`, `reverseCameraShow`).
+  const info: VerifikValuationFasecoldaInfo = {
+    code: toMeaningfulSpecStr(
+      fasecoldaObj.code ?? fasecoldaObj.codigoFasecolda,
+      30,
+    ),
+    homoloCode: toMeaningfulSpecStr(fasecoldaObj.homoloCode, 30),
+    referenceName,
+    brand: toMeaningfulSpecStr(
+      fasecoldaObj.marke ?? fasecoldaObj.brand ?? fasecoldaObj.marca,
+      60,
+    ),
+    typology: toMeaningfulSpecStr(fasecoldaObj.typology, 80),
+    category: toMeaningfulSpecStr(fasecoldaObj.category, 40),
+    vehicleClass: toMeaningfulSpecStr(
+      fasecoldaObj.class ?? fasecoldaObj.vehicleClass,
+      50,
+    ),
+    bcppValue,
+    matchConfidence: parseBoundedScore(fasecoldaObj.matchConfidence),
+    matchSource: toMeaningfulSpecStr(fasecoldaObj.matchSource, 40),
+    country: toMeaningfulSpecStr(fasecoldaObj.country, 40),
+    imported: parseSiNoBoolean(fasecoldaObj.importedShow),
+    service: toMeaningfulSpecStr(fasecoldaObj.service, 40),
+    cylinderCapacity: toMeaningfulSpecStr(fasecoldaObj.cylinderCapacity, 20),
+    powerHp: parsePositiveNumber(fasecoldaObj.power),
+    weightKg: parsePositiveNumber(fasecoldaObj.weight),
+    brakes: toMeaningfulSpecStr(fasecoldaObj.brakes, 50),
+    hasAbs: parseSiNoBoolean(fasecoldaObj.absShow),
+    fuel: toMeaningfulSpecStr(fasecoldaObj.fuel, 40),
+    fuelSystem: toMeaningfulSpecStr(
+      fasecoldaObj.foodSystem ?? fasecoldaObj.fuelSystem,
+      50,
+    ),
+    gearboxType: toMeaningfulSpecStr(fasecoldaObj.typeBox, 40),
+    transmission: toMeaningfulSpecStr(fasecoldaObj.transmission, 40),
+    traction: toMeaningfulSpecStr(fasecoldaObj.traction, 40),
+    rearSuspension: toMeaningfulSpecStr(fasecoldaObj.rearSuspension, 50),
+    headlightsType: toMeaningfulSpecStr(fasecoldaObj.typeHeadlights, 40),
+    tachometer: toMeaningfulSpecStr(fasecoldaObj.tachometer, 40),
+    passengers: toMeaningfulSpecStr(fasecoldaObj.capacityPassengers, 10),
+    ...(penalties.length > 0 ? { penalties } : {}),
+  };
+
+  const hasContent = Object.values(info).some((v) =>
+    Array.isArray(v) ? v.length > 0 : v !== null && v !== undefined,
+  );
+  return hasContent ? info : null;
 }
 
 function parseMatchedInfo(raw: unknown): {
@@ -219,9 +347,9 @@ function extractFasecoldaValue(
       vehicleYear ?? parsePositiveNumber(fasecoldaObj.year) ?? null;
     const matched = targetYear
       ? valueModels.find((entry) => {
-        const rec = asRecord(entry);
-        return rec ? parsePositiveNumber(rec.modelo) === targetYear : false;
-      })
+          const rec = asRecord(entry);
+          return rec ? parsePositiveNumber(rec.modelo) === targetYear : false;
+        })
       : null;
     const chosen = asRecord(matched ?? valueModels[0]);
     const modelVal = parsePositiveNumber(chosen?.valor);
@@ -271,6 +399,7 @@ function buildValuationDetails(
     parsePositiveNumber(sibgaObj.period ?? valBlock?.period) ?? null;
   const modelYear =
     parsePositiveNumber(sibgaObj.model ?? valBlock?.model) ??
+    parsePositiveNumber(fasecoldaObj.year) ??
     vehicleYear ??
     null;
   const { avalId, matched } = parseMatchedInfo(sibgaObj.matched);
@@ -282,6 +411,7 @@ function buildValuationDetails(
   const alternatives = parseAlternatives(sibgaObj.alternatives);
   const certificateUrl = sanitizeSibgaCertificateUrl(sibgaObj.certificateUrl);
   const runtSource = parseRuntSource(sibgaObj.runtSource);
+  const fasecolda = parseFasecoldaInfo(fasecoldaObj);
   const needsReview = sibgaObj.needsReview === true;
   const reviewReason = toBoundedStr(sibgaObj.reviewReason, 200);
 
@@ -304,6 +434,7 @@ function buildValuationDetails(
     confidence ||
     certificateUrl ||
     runtSource ||
+    fasecolda ||
     valuesByModel.length > 0 ||
     fasecoldaValuesByModel.length > 0 ||
     alternatives.length > 0,
@@ -326,6 +457,7 @@ function buildValuationDetails(
     alternatives,
     certificateUrl,
     runtSource,
+    fasecolda,
   };
 }
 

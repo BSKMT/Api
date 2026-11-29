@@ -457,6 +457,95 @@ describe("Verifik API v2/v3 Contract & Security Suite", () => {
       );
     });
 
+    it("extracts rich motorcycle-only Fasecolda catalog specs, BCPP 0km value, and matchConfidence while filtering car noise", () => {
+      const val = normalizeValuation(
+        {
+          absShow: "NO",
+          airbags: "50",
+          airconditioningShow: "NO",
+          bcpp: "9500",
+          brakes: "DISCO/TAMBOR",
+          capacityPassengers: "2",
+          category: "MOTOS",
+          class: "MOTOCICLETA",
+          code: "03457051",
+          country: "COL",
+          cylinderCapacity: "163",
+          doors: "0",
+          foodSystem: "CARBURACION ",
+          fuel: "GASOLINA",
+          homoloCode: "03417184",
+          importedShow: "NO",
+          line1: "CB",
+          line2: "160F STD",
+          line3: "MT 160CC",
+          marke: "HONDA",
+          matchConfidence: "0.91",
+          matchSource: "cross_source_match",
+          matchDetails: {
+            penalties: ["-0.09 on line/trim text: extra catalog token (MT)"],
+          },
+          power: "15",
+          rearSuspension: "SENCILLA",
+          reverseCameraShow: "NO DISPONIBLE",
+          service: "PARTICULAR",
+          tachometer: "DIGITAL",
+          traction: "TRASERA",
+          transmission: "2X1",
+          typeAddress: "NO APLICA",
+          typeBox: "MECANICA",
+          typeHeadlights: "HALOGENO",
+          typology: "TURISMO (BÁSICAS-NAKED-CUSTOM)",
+          weight: "128",
+          year: "2022",
+          valueModel: [
+            { estado: "USADO", modelo: "2022", valor: "6500" },
+            { estado: "USADO", modelo: "2021", valor: "6200" },
+            { estado: "USADO", modelo: "2020", valor: "5900" },
+          ],
+        },
+        null,
+        "SBQ88F",
+        2022,
+      );
+
+      expect(val.fasecoldaCode).toBe("03457051");
+      expect(val.fasecoldaValue).toBe(6_500_000);
+      expect(val.details?.modelYear).toBe(2022);
+      expect(val.details?.fasecoldaValuesByModel).toEqual([
+        { model: 2022, commercialValue: 6_500_000, condition: "USADO" },
+        { model: 2021, commercialValue: 6_200_000, condition: "USADO" },
+        { model: 2020, commercialValue: 5_900_000, condition: "USADO" },
+      ]);
+
+      const f = val.details?.fasecolda;
+      expect(f).toBeDefined();
+      expect(f?.code).toBe("03457051");
+      expect(f?.homoloCode).toBe("03417184");
+      expect(f?.referenceName).toBe("CB 160F STD MT 160CC");
+      expect(f?.brand).toBe("HONDA");
+      expect(f?.typology).toBe("TURISMO (BÁSICAS-NAKED-CUSTOM)");
+      expect(f?.bcppValue).toBe(9_500_000);
+      expect(f?.matchConfidence).toBe(0.91);
+      expect(f?.powerHp).toBe(15);
+      expect(f?.weightKg).toBe(128);
+      expect(f?.brakes).toBe("DISCO/TAMBOR");
+      expect(f?.hasAbs).toBe(false);
+      expect(f?.fuelSystem).toBe("CARBURACION");
+      expect(f?.gearboxType).toBe("MECANICA");
+      expect(f?.transmission).toBe("2X1");
+      expect(f?.traction).toBe("TRASERA");
+      expect(f?.rearSuspension).toBe("SENCILLA");
+      expect(f?.headlightsType).toBe("HALOGENO");
+      expect(f?.tachometer).toBe("DIGITAL");
+      expect(f?.imported).toBe(false);
+      expect(f?.country).toBe("COL");
+      expect(f?.penalties).toHaveLength(1);
+      // Car-only noise fields must never leak
+      expect("airbags" in (f as Record<string, unknown>)).toBe(false);
+      expect("doors" in (f as Record<string, unknown>)).toBe(false);
+    });
+
     it("enforces HTTPS mintransporte.gov.co allowlist on SIBGA certificateUrl", () => {
       expect(
         sanitizeSibgaCertificateUrl(

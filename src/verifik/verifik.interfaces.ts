@@ -24,10 +24,10 @@ export interface VerifikIdentityRecord {
 export type VerifikLookupResult =
   | { ok: true; record: VerifikIdentityRecord }
   | {
-    ok: false;
-    reason: VerifikFailureReason;
-    message: string;
-  };
+      ok: false;
+      reason: VerifikFailureReason;
+      message: string;
+    };
 
 export interface VerifikSoatRecord {
   status: string | null;
@@ -63,16 +63,16 @@ export interface VerifikRuntVehicleRecord {
 
 export type VerifikRuntLookupResult =
   | {
-    ok: true;
-    record: VerifikRuntVehicleRecord;
-    /** True ONLY when Verifik matched both documentNumber + plate on an owner-bound endpoint. */
-    ownershipVerified: boolean;
-  }
+      ok: true;
+      record: VerifikRuntVehicleRecord;
+      /** True ONLY when Verifik matched both documentNumber + plate on an owner-bound endpoint. */
+      ownershipVerified: boolean;
+    }
   | {
-    ok: false;
-    reason: VerifikFailureReason;
-    message: string;
-  };
+      ok: false;
+      reason: VerifikFailureReason;
+      message: string;
+    };
 
 export interface VerifikFinesItem {
   id?: string;
@@ -107,6 +107,38 @@ export interface VerifikTaxesRecord {
 export interface VerifikValuationModelValue {
   model: number;
   commercialValue: number;
+  condition?: string | null;
+}
+
+export interface VerifikValuationFasecoldaInfo {
+  code?: string | null;
+  homoloCode?: string | null;
+  referenceName?: string | null;
+  brand?: string | null;
+  typology?: string | null;
+  category?: string | null;
+  vehicleClass?: string | null;
+  bcppValue?: number | null;
+  matchConfidence?: number | null;
+  matchSource?: string | null;
+  country?: string | null;
+  imported?: boolean | null;
+  service?: string | null;
+  cylinderCapacity?: string | null;
+  powerHp?: number | null;
+  weightKg?: number | null;
+  brakes?: string | null;
+  hasAbs?: boolean | null;
+  fuel?: string | null;
+  fuelSystem?: string | null;
+  gearboxType?: string | null;
+  transmission?: string | null;
+  traction?: string | null;
+  rearSuspension?: string | null;
+  headlightsType?: string | null;
+  tachometer?: string | null;
+  passengers?: string | null;
+  penalties?: string[];
 }
 
 export interface VerifikValuationAlternative {
@@ -161,6 +193,7 @@ export interface VerifikValuationDetails {
   alternatives?: VerifikValuationAlternative[];
   certificateUrl?: string | null;
   runtSource?: VerifikValuationRuntSource | null;
+  fasecolda?: VerifikValuationFasecoldaInfo | null;
 }
 
 export interface VerifikValuationRecord {
@@ -204,12 +237,12 @@ export interface VerifikDriverLicenseRecord {
   documentNumber: string;
   documentType: string;
   status:
-  | "ACTIVA"
-  | "VENCIDA"
-  | "SUSPENDIDA"
-  | "CANCELADA"
-  | "NO_REGISTRA"
-  | "DESCONOCIDO";
+    | "ACTIVA"
+    | "VENCIDA"
+    | "SUSPENDIDA"
+    | "CANCELADA"
+    | "NO_REGISTRA"
+    | "DESCONOCIDO";
   categories: Array<{
     category: string;
     validUntil?: string | null;
@@ -237,10 +270,10 @@ export interface VerifikFullDiagnosticRecord {
 export type VerifikGenericLookupResult<T> =
   | { ok: true; record: T }
   | {
-    ok: false;
-    reason: VerifikFailureReason;
-    message: string;
-  };
+      ok: false;
+      reason: VerifikFailureReason;
+      message: string;
+    };
 
 export type VerifikDocumentType =
   "CC" | "CE" | "PA" | "CD" | "NIT" | "TI" | "RC" | "PPT" | "PEP";
