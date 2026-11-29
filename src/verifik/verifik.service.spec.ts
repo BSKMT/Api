@@ -145,6 +145,20 @@ describe("Verifik API v2/v3 Contract & Security Suite", () => {
       if (!unauthRes.ok) {
         expect(unauthRes.reason).toBe("unauthorized");
       }
+
+      installFetchMock(() =>
+        makeJsonResponse(403, { message: "plan does not include endpoint" }),
+      );
+      const forbiddenRes = await executeVerifikFetch(
+        makeConfigService(),
+        logger,
+        "/v2/co/runt/vehicle-by-plate-only",
+        { plate: "SBQ88F" },
+      );
+      expect(forbiddenRes.ok).toBe(false);
+      if (!forbiddenRes.ok) {
+        expect(forbiddenRes.reason).toBe("forbidden");
+      }
     });
 
     it("rejects oversized upstream responses above 1 MiB", async () => {
@@ -579,6 +593,53 @@ describe("Verifik API v2/v3 Contract & Security Suite", () => {
         expect(paramRes.reason).toBe("invalid_input");
         expect(paramRes.message).not.toContain("internal_secret");
       }
+    });
+
+    it("preserves primary 404 RUNT message when plate-only fallback returns 403 and uses driverDoc for conductor license", async () => {
+      const svc = new VerifikService(makeConfigService());
+      installFetchMock((url) => {
+        if (url.includes("/v2/co/runt/vehicle-by-plate-only")) {
+          return makeJsonResponse(403, { message: "Forbidden endpoint" });
+        }
+        if (url.includes("/v2/co/runt/vehicle-by-plate")) {
+          return makeJsonResponse(404, {
+            code: "NotFound",
+            message: "Record not found",
+          });
+        }
+        if (url.includes("/v3/co/runt/conductor")) {
+          return makeJsonResponse(200, {
+            data: {
+              licenses: [
+                { category: "A2", dueDate: "10/10/2030", status: "ACTIVA" },
+              ],
+            },
+          });
+        }
+        return makeJsonResponse(404, { message: "Not found" });
+      });
+
+      const diag = await svc.getFullVehicleDiagnostic(
+        "SBQ88F",
+        "900123456",
+        "NIT",
+        undefined,
+        "PEREZ",
+        { documentType: "CC", documentNumber: "1031165404" },
+      );
+
+      expect(diag.runtUnavailable).toBe(true);
+      expect(diag.runtMessage).toContain("Licencia de Tránsito");
+      expect(diag.runtMessage).not.toContain("no está disponible");
+      expect(diag.license?.status).toBe("ACTIVA");
+      expect(
+        fetchCalls.some(
+          (c) =>
+            c.url.includes("/v3/co/runt/conductor") &&
+            c.url.includes("documentType=CC") &&
+            c.url.includes("documentNumber=1031165404"),
+        ),
+      ).toBe(true);
     });
   });
 });

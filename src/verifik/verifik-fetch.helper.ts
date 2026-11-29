@@ -2,12 +2,18 @@ import { Logger } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import type { EnvironmentConfig } from "../config/config.interface";
 import { sanitizeForLog } from "../common/utils/log-redact.util";
-import type { VerifikRawResponse } from "./verifik.interfaces";
+import type {
+  VerifikFailureReason,
+  VerifikRawResponse,
+} from "./verifik.interfaces";
+
+export type { VerifikFailureReason } from "./verifik.interfaces";
 
 export const MAX_VERIFIK_RESPONSE_BYTES = 1_048_576; // 1 MiB cap against memory DoS
 
-export type VerifikFailureReason =
-  "unavailable" | "unauthorized" | "not_found" | "invalid_input";
+export function isVerifikAuthFailure(reason: VerifikFailureReason): boolean {
+  return reason === "unauthorized" || reason === "forbidden";
+}
 
 export function normalizeVerifikBearerToken(
   rawToken: string | undefined,
@@ -179,14 +185,14 @@ function classifyVerifikHttpFailure(
   }
 
   if (response.status === 401 || response.status === 403) {
-    const hint =
-      response.status === 401
-        ? "check VERIFIK_API_TOKEN (Verifik JWT expires every 30 days)"
-        : "check Verifik plan permissions or account credits";
+    const isUnauthorized = response.status === 401;
+    const hint = isUnauthorized
+      ? "check VERIFIK_API_TOKEN (Verifik JWT expires every 30 days)"
+      : "check Verifik plan permissions or account credits";
     logger.error(`Verifik responded ${response.status} for ${path} — ${hint}`);
     return {
       ok: false,
-      reason: "unauthorized",
+      reason: isUnauthorized ? "unauthorized" : "forbidden",
       message: "El servicio de verificación no está disponible.",
     };
   }

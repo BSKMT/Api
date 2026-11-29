@@ -139,6 +139,10 @@ export class GarageController {
     return await this.garageService.lookupVehicleByPlate(
       req.user.userId,
       dto.plate,
+      {
+        documentType: dto.documentType,
+        documentNumber: dto.documentNumber,
+      },
     );
   }
 

@@ -145,7 +145,35 @@ describe("VerifyProfileMotorcycle & Profile Verifik Integration Suite", () => {
       };
     }
 
-    it("normalizes documentType, enforces H-02 KYC binding, stores profile labels, and maps generic RUNT classType", async () => {
+    const sampleRuntRecord = {
+      plate: "SBQ88F",
+      brand: "HONDA",
+      modelLine: "CB160F",
+      year: 2022,
+      displacementCc: 162,
+      color: "NEGRO",
+      serviceType: "PARTICULAR",
+      classType: "MOTOCICLETA",
+      engineNumber: "ENG123",
+      vinOrChassis: "VIN123",
+      soat: {
+        status: "VIGENTE",
+        policyNumber: "POL1",
+        insuranceCompany: "SURA",
+        startDate: "2026-05-22",
+        expiryDate: "2027-05-22",
+      },
+      rtm: {
+        status: "VIGENTE",
+        certificateNumber: "RTM1",
+        cdaName: "CDA NORTE",
+        expeditionDate: "2026-06-05",
+        expiryDate: "2027-06-05",
+      },
+      verifikId: "vfk-moto-1",
+    };
+
+    it("defaults to authenticated user KYC document when dto.documentNumber is omitted and marks ownershipVerified=true", async () => {
       const verifyRuntCalls: Array<unknown[]> = [];
       const { service, getSavedMotoProfile, getSavedGarageMoto } =
         buildGarageService({
@@ -169,33 +197,7 @@ describe("VerifyProfileMotorcycle & Profile Verifik Integration Suite", () => {
               return Promise.resolve({
                 ok: true as const,
                 ownershipVerified: true,
-                record: {
-                  plate: "SBQ88F",
-                  brand: "HONDA",
-                  modelLine: "CB160F",
-                  year: 2022,
-                  displacementCc: 162,
-                  color: "NEGRO",
-                  serviceType: "PARTICULAR",
-                  classType: "MOTOCICLETA",
-                  engineNumber: "ENG123",
-                  vinOrChassis: "VIN123",
-                  soat: {
-                    status: "VIGENTE",
-                    policyNumber: "POL1",
-                    insuranceCompany: "SURA",
-                    startDate: "2026-05-22",
-                    expiryDate: "2027-05-22",
-                  },
-                  rtm: {
-                    status: "VIGENTE",
-                    certificateNumber: "RTM1",
-                    cdaName: "CDA NORTE",
-                    expeditionDate: "2026-06-05",
-                    expiryDate: "2027-06-05",
-                  },
-                  verifikId: "vfk-moto-1",
-                },
+                record: sampleRuntRecord,
               });
             },
           },
@@ -204,27 +206,267 @@ describe("VerifyProfileMotorcycle & Profile Verifik Integration Suite", () => {
       const res = await service.verifyAndSyncProfileMotorcycle("u1", {
         plate: "sbq-88f",
         documentType: "Cédula de Ciudadanía",
-        documentNumber: "9999999999",
       });
 
       expect(res.ok).toBe(true);
+      expect(res.runtVerified).toBe(true);
       expect(res.ownershipVerified).toBe(true);
-      // H-02: Must query Verifik with authenticated user's KYC doc, not dto.documentNumber
       expect(verifyRuntCalls).toEqual([["CC", "1031165404", "SBQ88F"]]);
 
       const savedProfile = getSavedMotoProfile();
       expect(savedProfile?.tipoDocumentoPropietario).toBe(
         "Cédula de Ciudadanía",
       );
-      // Preserves valid user motorcycle style instead of overwriting with "MOTOCICLETA"
       expect(savedProfile?.tipoMoto).toBe("Adventure / Dual Sport");
       expect(savedProfile?.verificadaRunt).toBe("true");
+      expect(savedProfile?.estadoRunt).toBe("ACTIVO");
       expect(savedProfile?.soatVigencia).toBe("2027-05-22");
       expect(savedProfile?.tecnomecanicaVigencia).toBe("2027-06-05");
 
       const garageMoto = getSavedGarageMoto();
       expect(garageMoto?.runtDocumentType).toBe("CC");
+      expect(garageMoto?.runtDocumentHolder).toBe("1031165404");
       expect(garageMoto?.isRuntVerified).toBe(true);
+    });
+
+    it("queries Verifik with explicit Licencia de Tránsito owner document and keeps ownershipVerified=false when different from KYC (H-03)", async () => {
+      const verifyRuntCalls: Array<unknown[]> = [];
+      const plateOnlyCalls: string[] = [];
+      const { service, getSavedMotoProfile, getSavedGarageMoto } =
+        buildGarageService({
+          user: {
+            _id: "u-third-party",
+            identityVerified: true,
+            identityVerification: {
+              documentType: "CC",
+              documentNumber: "1031165404",
+            },
+            profile: {
+              motocicleta: {
+                tipoMoto: "Naked",
+              },
+            },
+          },
+          verifik: {
+            verifyRuntVehicle: (...args: unknown[]) => {
+              verifyRuntCalls.push(args);
+              return Promise.resolve({
+                ok: true as const,
+                ownershipVerified: true,
+                record: sampleRuntRecord,
+              });
+            },
+            verifyRuntVehicleByPlate: (plate: string) => {
+              plateOnlyCalls.push(plate);
+              return Promise.resolve({
+                ok: false as const,
+                reason: "forbidden" as const,
+                message: "El servicio de verificación no está disponible.",
+              });
+            },
+          },
+        });
+
+      const res = await service.verifyAndSyncProfileMotorcycle(
+        "u-third-party",
+        {
+          plate: "SBQ88F",
+          documentType: "Cédula de Ciudadanía",
+          documentNumber: "52.123.456",
+        },
+      );
+
+      expect(res.ok).toBe(true);
+      expect(res.runtVerified).toBe(true);
+      // H-03: Third-party Licencia de Tránsito must NEVER assert KYC ownership match
+      expect(res.ownershipVerified).toBe(false);
+      // Queries /v2/co/runt/vehicle-by-plate directly with the Licencia de Tránsito owner doc
+      expect(verifyRuntCalls).toEqual([["CC", "52123456", "SBQ88F"]]);
+      // Zero fallback calls to forbidden /v2/co/runt/vehicle-by-plate-only
+      expect(plateOnlyCalls).toHaveLength(0);
+
+      const savedProfile = getSavedMotoProfile();
+      expect(savedProfile?.documentoPropietario).toBe("52123456");
+      expect(savedProfile?.tipoDocumentoPropietario).toBe(
+        "Cédula de Ciudadanía",
+      );
+      expect(savedProfile?.verificadaRunt).toBe("true");
+      expect(savedProfile?.estadoRunt).toBe("TITULAR_TERCERO");
+
+      const garageMoto = getSavedGarageMoto();
+      expect(garageMoto?.isRuntVerified).toBe(true);
+      expect(garageMoto?.runtDocumentHolder).toBe("52123456");
+      expect(garageMoto?.runtDocumentType).toBe("CC");
+    });
+
+    it("preserves primary 404 NotFound error instead of overwriting with 403 forbidden from plate-only fallback", async () => {
+      const { service } = buildGarageService({
+        user: {
+          _id: "u-404-403",
+          identityVerified: true,
+          identityVerification: {
+            documentType: "CC",
+            documentNumber: "1031165404",
+          },
+          profile: {},
+        },
+        verifik: {
+          verifyRuntVehicle: () =>
+            Promise.resolve({
+              ok: false as const,
+              reason: "not_found" as const,
+              message:
+                "No encontramos registros en el RUNT para la placa y el documento consultados. Verifica que la placa y el documento del propietario coincidan exactamente con la Licencia de Tránsito.",
+            }),
+          verifyRuntVehicleByPlate: () =>
+            Promise.resolve({
+              ok: false as const,
+              reason: "forbidden" as const,
+              message: "El servicio de verificación no está disponible.",
+            }),
+        },
+      });
+
+      await expect(
+        service.verifyAndSyncProfileMotorcycle("u-404-403", {
+          plate: "SBQ88F",
+          documentType: "CC",
+          documentNumber: "1031165404",
+        }),
+      ).rejects.toThrow("Licencia de Tránsito");
+    });
+
+    it("guides PPT KYC users to enter Licencia de Tránsito owner doc when plate-only returns 403", async () => {
+      const { service } = buildGarageService({
+        user: {
+          _id: "u-ppt-403",
+          identityVerified: true,
+          identityVerification: {
+            documentType: "PPT",
+            documentNumber: "2081381",
+          },
+          profile: {},
+        },
+        verifik: {
+          verifyRuntVehicleByPlate: () =>
+            Promise.resolve({
+              ok: false as const,
+              reason: "forbidden" as const,
+              message: "El servicio de verificación no está disponible.",
+            }),
+        },
+      });
+
+      await expect(
+        service.verifyAndSyncProfileMotorcycle("u-ppt-403", {
+          plate: "XYZ99G",
+        }),
+      ).rejects.toThrow("CC, CE, PA o NIT");
+    });
+
+    it("allows lookupVehicleByPlate with optional Licencia de Tránsito owner doc and preserves 404 over 403", async () => {
+      const verifyRuntCalls: Array<unknown[]> = [];
+      const { service } = buildGarageService({
+        user: {
+          _id: "u-lookup",
+          identityVerified: true,
+          identityVerification: {
+            documentType: "CC",
+            documentNumber: "1031165404",
+          },
+          profile: {},
+        },
+        verifik: {
+          verifyRuntVehicle: (...args: unknown[]) => {
+            verifyRuntCalls.push(args);
+            return Promise.resolve({
+              ok: true as const,
+              ownershipVerified: true,
+              record: sampleRuntRecord,
+            });
+          },
+        },
+      });
+
+      const rec = await service.lookupVehicleByPlate("u-lookup", "SBQ88F", {
+        documentType: "NIT",
+        documentNumber: "900.123.456",
+      });
+      expect(rec.plate).toBe("SBQ88F");
+      expect(verifyRuntCalls).toEqual([["NIT", "900123456", "SBQ88F"]]);
+
+      const { service: fallbackSvc } = buildGarageService({
+        user: {
+          _id: "u-lookup-404",
+          identityVerified: true,
+          identityVerification: {
+            documentType: "CC",
+            documentNumber: "1031165404",
+          },
+          profile: {},
+        },
+        verifik: {
+          verifyRuntVehicle: () =>
+            Promise.resolve({
+              ok: false as const,
+              reason: "not_found" as const,
+              message:
+                "No encontramos registros en el RUNT para la placa y el documento consultados. Verifica que la placa y el documento del propietario coincidan exactamente con la Licencia de Tránsito.",
+            }),
+          verifyRuntVehicleByPlate: () =>
+            Promise.resolve({
+              ok: false as const,
+              reason: "forbidden" as const,
+              message: "El servicio de verificación no está disponible.",
+            }),
+        },
+      });
+      await expect(
+        fallbackSvc.lookupVehicleByPlate("u-lookup-404", "SBQ88F"),
+      ).rejects.toThrow("Licencia de Tránsito");
+    });
+
+    it("rejects explicit unsupported owner docType or short docNumber before calling Verifik", async () => {
+      const verifyRuntCalls: Array<unknown[]> = [];
+      const { service } = buildGarageService({
+        user: {
+          _id: "u-bad-owner",
+          identityVerified: true,
+          identityVerification: {
+            documentType: "CC",
+            documentNumber: "1031165404",
+          },
+          profile: {},
+        },
+        verifik: {
+          verifyRuntVehicle: (...args: unknown[]) => {
+            verifyRuntCalls.push(args);
+            return Promise.resolve({
+              ok: false as const,
+              reason: "invalid_input" as const,
+              message: "Invalid",
+            });
+          },
+        },
+      });
+
+      await expect(
+        service.verifyAndSyncProfileMotorcycle("u-bad-owner", {
+          plate: "SBQ88F",
+          documentType: "PPT",
+          documentNumber: "1234567",
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.verifyAndSyncProfileMotorcycle("u-bad-owner", {
+          plate: "SBQ88F",
+          documentType: "CC",
+          documentNumber: "12",
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      expect(verifyRuntCalls).toHaveLength(0);
     });
 
     it("falls back directly to plate-only when user KYC document is PPT (unsupported by RUNT vehicle endpoints)", async () => {

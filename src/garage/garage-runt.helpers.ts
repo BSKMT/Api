@@ -1,11 +1,13 @@
 import { BadRequestException, Logger } from "@nestjs/common";
 import { GarageMotorcycleDocument } from "./schemas/garage-motorcycle.schema";
 import type { VerifyRuntDto } from "./dto/verify-runt.dto";
-import type {
-  VerifikService,
-  VerifikRuntVehicleRecord,
-  VerifikRuntLookupResult,
+import {
+  RUNT_OWNER_DOC_REQUIRED_MESSAGE,
+  type VerifikService,
+  type VerifikRuntVehicleRecord,
+  type VerifikRuntLookupResult,
 } from "../verifik/verifik.service";
+import { isVerifikAuthFailure } from "../verifik/verifik-fetch.helper";
 import {
   normalizeRuntDocumentType,
   normalizeRuntDocumentNumber,
@@ -101,6 +103,26 @@ export function resolveUserDocumentForRunt(
   };
 }
 
+export function matchesVerifiedKycDocument(
+  user: UserDocumentSource,
+  documentType: string,
+  documentNumber: string,
+): boolean {
+  const kycRaw = user.identityVerification?.documentNumber?.trim();
+  if (!kycRaw || !documentNumber) {
+    return false;
+  }
+  const kycType = normalizeRuntDocumentType(
+    user.identityVerification?.documentType,
+  );
+  const kycNumber = normalizeRuntDocumentNumber(kycType, kycRaw);
+  const queryType = normalizeRuntDocumentType(documentType);
+  const queryNumber = normalizeRuntDocumentNumber(queryType, documentNumber);
+  return (
+    Boolean(kycNumber) && queryType === kycType && queryNumber === kycNumber
+  );
+}
+
 export function syncRuntSoat(
   moto: GarageMotorcycleDocument,
   soat: VerifikRuntVehicleRecord["soat"],
@@ -175,7 +197,8 @@ export function applyRuntSync(
   moto: GarageMotorcycleDocument,
   runtRecord: VerifikRuntVehicleRecord,
   documentNumber: string,
-  ownershipVerified: boolean,
+  runtDocumentMatched: boolean,
+  documentType?: string,
 ): { updatedFields: string[]; discrepancies: string[] } {
   const updatedFields: string[] = [];
   const discrepancies: string[] = [];
@@ -195,12 +218,15 @@ export function applyRuntSync(
     updatedFields.push("displacementCc");
   }
 
-  // H-03: Only mark motorcycle as RUNT ownership-verified when document+plate matched.
-  if (ownershipVerified) {
+  // H-03: Only mark motorcycle as RUNT verified when document+plate matched (never plate-only).
+  if (runtDocumentMatched) {
     moto.isRuntVerified = true;
     moto.runtVerifiedAt = new Date();
     if (documentNumber) {
       moto.runtDocumentHolder = documentNumber;
+    }
+    if (documentType) {
+      moto.runtDocumentType = normalizeRuntDocumentType(documentType);
     }
   }
 
@@ -240,10 +266,12 @@ export async function executeVerifyMotorcycleWithRunt(
     runtResult = await verifikService.verifyRuntVehicleByPlate(moto.plate);
   }
 
-  // If primary document lookup failed, fallback to plate-only lookup
+  // If primary document lookup failed with not_found/unavailable, attempt plate-only fallback
+  // without overwriting the primary error if plate-only is forbidden on the account plan.
   if (
     !runtResult.ok &&
-    runtResult.reason !== "unauthorized" &&
+    !isVerifikAuthFailure(runtResult.reason) &&
+    runtResult.reason !== "invalid_input" &&
     canQueryOwnerBound
   ) {
     const plateResult = await verifikService.verifyRuntVehicleByPlate(
@@ -255,34 +283,42 @@ export async function executeVerifyMotorcycleWithRunt(
   }
 
   if (!runtResult.ok) {
+    const errorMessage =
+      !canQueryOwnerBound && runtResult.reason === "forbidden"
+        ? RUNT_OWNER_DOC_REQUIRED_MESSAGE
+        : runtResult.message;
     logger.warn(
-      `Verifik RUNT lookup failed for moto ${sanitizeForLog(moto.plate)} (user ${userId}): ${sanitizeForLog(runtResult.message)}`,
+      `Verifik RUNT lookup failed for moto ${sanitizeForLog(moto.plate)} (user ${userId}): ${sanitizeForLog(errorMessage)}`,
     );
     throw new BadRequestException(
-      `Error al consultar el RUNT oficial: ${runtResult.message}`,
+      `Error al consultar el RUNT oficial: ${errorMessage}`,
     );
   }
 
   const runtRecord = runtResult.record;
-  const ownershipVerified = runtResult.ownershipVerified === true;
+  const runtMatchedWithDoc = runtResult.ownershipVerified === true;
+  const ownershipVerified =
+    runtMatchedWithDoc &&
+    matchesVerifiedKycDocument(user, documentType, documentNumber);
   const syncResult = applyRuntSync(
     moto,
     runtRecord,
     documentNumber,
-    ownershipVerified,
+    runtMatchedWithDoc,
+    documentType,
   );
   await moto.save();
 
   logger.log(
-    `Motorcycle ${sanitizeForLog(moto.plate)} RUNT sync complete (ownershipVerified=${ownershipVerified})`,
+    `Motorcycle ${sanitizeForLog(moto.plate)} RUNT sync complete (runtVerified=${runtMatchedWithDoc}, ownershipVerified=${ownershipVerified})`,
   );
 
   return {
     success: true,
-    verified: ownershipVerified,
+    verified: runtMatchedWithDoc,
     ownershipVerified,
     plate: moto.plate,
-    verifiedAt: ownershipVerified ? moto.runtVerifiedAt : null,
+    verifiedAt: runtMatchedWithDoc ? moto.runtVerifiedAt : null,
     runtRecord,
     updatedFields: syncResult.updatedFields,
     discrepancies: syncResult.discrepancies,
@@ -346,6 +382,7 @@ export async function executeSyncMotorcycleWithVerifik(
     docType,
     existingFallback,
     extractUserPrimerApellido(user),
+    user.identityVerification ?? undefined,
   );
 
   let updatedFields: string[] = [];
@@ -357,6 +394,7 @@ export async function executeSyncMotorcycleWithVerifik(
       diagnostic.vehicle,
       docNum || moto.runtDocumentHolder || "",
       Boolean(diagnostic.ownershipVerified),
+      docType,
     );
     updatedFields = syncRes.updatedFields;
     discrepancies = syncRes.discrepancies;

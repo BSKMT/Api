@@ -25,6 +25,7 @@ import { normalizeIdentity } from "./verifik-identity.helpers";
 import {
   executeVerifikFetch,
   extractVerifikRawError,
+  isVerifikAuthFailure,
   isVerifikOutOfService409,
 } from "./verifik-fetch.helper";
 import {
@@ -42,6 +43,12 @@ interface DiagnosticTargetParams {
 }
 
 const VALID_PLATE_PATTERN = /^[A-Z0-9]{5,9}$/;
+
+export const RUNT_NOT_FOUND_MESSAGE =
+  "No encontramos registros en el RUNT para la placa y el documento consultados. Verifica que la placa y el documento del propietario coincidan exactamente con la Licencia de Tránsito.";
+
+export const RUNT_OWNER_DOC_REQUIRED_MESSAGE =
+  "Para consultar esta motocicleta en el RUNT debes ingresar el tipo (CC, CE, PA o NIT) y número de documento del propietario que figura en la Licencia de Tránsito.";
 
 function sanitizePlate(plate: string): string {
   return (plate || "")
@@ -635,7 +642,11 @@ export class VerifikService {
           userDocHolder,
           plate,
         );
-        if (docResult.ok) {
+        if (
+          docResult.ok ||
+          isVerifikAuthFailure(docResult.reason) ||
+          docResult.reason === "invalid_input"
+        ) {
           return { vehicleResult: docResult, resolvedPlate };
         }
         vehicleResult = docResult;
@@ -647,7 +658,16 @@ export class VerifikService {
       if (plateResult.ok) {
         return { vehicleResult: plateResult, resolvedPlate };
       }
-      vehicleResult ??= plateResult;
+      if (!vehicleResult) {
+        vehicleResult =
+          plateResult.reason === "forbidden"
+            ? {
+                ok: false,
+                reason: "forbidden",
+                message: RUNT_OWNER_DOC_REQUIRED_MESSAGE,
+              }
+            : plateResult;
+      }
     }
 
     return { vehicleResult, resolvedPlate };
@@ -664,6 +684,7 @@ export class VerifikService {
     userDocType?: string,
     existingFallback?: Partial<VerifikRuntVehicleRecord>,
     primerApellido?: string,
+    driverDoc?: { documentType?: string; documentNumber?: string },
   ): Promise<VerifikFullDiagnosticRecord> {
     const { plate: initialPlate, fallbackRecord } = parseDiagnosticTarget(
       queryKeyOrOptions,
@@ -703,6 +724,9 @@ export class VerifikService {
       vehicle = buildFallbackVehicleRecord(plate, fallbackRecord);
     }
 
+    const driverDocNumber = driverDoc?.documentNumber?.trim() || userDocHolder;
+    const driverDocType = driverDoc?.documentType ?? userDocType ?? "CC";
+
     const [fines, taxes, valuation, sinister, license] = await Promise.all([
       this.getVehicleFines(plate).catch(() =>
         buildUnavailableFinesRecord(
@@ -726,10 +750,10 @@ export class VerifikService {
           "No fue posible consultar siniestros Fasecolda en este momento.",
         ),
       ),
-      userDocHolder
+      driverDocNumber
         ? this.getDriverLicense(
-            userDocType ?? "CC",
-            userDocHolder,
+            driverDocType,
+            driverDocNumber,
             primerApellido,
           ).catch(() => null)
         : Promise.resolve(null),
@@ -857,8 +881,7 @@ export class VerifikService {
       return {
         ok: false,
         reason: "not_found",
-        message:
-          "No encontramos registros en el RUNT para la placa y documento consultados.",
+        message: RUNT_NOT_FOUND_MESSAGE,
       };
     }
 

@@ -37,7 +37,11 @@ import { UpdateOdometerDto } from "./dto/update-odometer.dto";
 import { CreateMaintenanceDto } from "./dto/create-maintenance.dto";
 import { AlliedServiceOrderDto } from "./dto/allied-service-order.dto";
 import { VerifyRuntDto } from "./dto/verify-runt.dto";
-import { VerifikService } from "../verifik/verifik.service";
+import {
+  RUNT_OWNER_DOC_REQUIRED_MESSAGE,
+  VerifikService,
+} from "../verifik/verifik.service";
+import { isVerifikAuthFailure } from "../verifik/verifik-fetch.helper";
 import { KvCacheService } from "../kv/kv-cache.service";
 import { ALLIED_WORKSHOPS } from "./garage.constants";
 import { executeGetDashboard } from "./garage-dashboard.helpers";
@@ -54,6 +58,9 @@ import {
   executeVerifyMotorcycleWithRunt,
   executeSyncMotorcycleWithVerifik,
   extractUserPrimerApellido,
+  matchesVerifiedKycDocument,
+  resolveUserDocumentForRunt,
+  type UserDocumentSource,
 } from "./garage-runt.helpers";
 import {
   normalizeRuntDocumentType,
@@ -170,19 +177,74 @@ function mapRuntDocTypeToProfileLabel(rawType: string): string {
   }
 }
 
+function resolveOwnerQueryDocument(
+  user: UserDocumentSource,
+  dto?: { documentType?: string; documentNumber?: string },
+): {
+  cleanDocType: string;
+  cleanDocNumber: string;
+  hasExplicitOwnerDoc: boolean;
+  matchesUserKyc: boolean;
+} {
+  const kycDocType = normalizeRuntDocumentType(
+    user.identityVerification?.documentType,
+  );
+  const kycDocNumber = normalizeRuntDocumentNumber(
+    kycDocType,
+    user.identityVerification?.documentNumber,
+  );
+
+  if (dto?.documentNumber?.trim()) {
+    const cleanDocType = normalizeRuntDocumentType(
+      dto.documentType?.trim() || kycDocType,
+    );
+    const cleanDocNumber = normalizeRuntDocumentNumber(
+      cleanDocType,
+      dto.documentNumber,
+    );
+    return {
+      cleanDocType,
+      cleanDocNumber,
+      hasExplicitOwnerDoc: true,
+      matchesUserKyc: matchesVerifiedKycDocument(
+        user,
+        cleanDocType,
+        cleanDocNumber,
+      ),
+    };
+  }
+
+  return {
+    cleanDocType: kycDocType,
+    cleanDocNumber: kycDocNumber,
+    hasExplicitOwnerDoc: false,
+    matchesUserKyc: Boolean(kycDocNumber),
+  };
+}
+
 function buildVerifiedMotoProfile(
   existingMoto: Record<string, unknown>,
   record: VerifikRuntVehicleRecord,
   cleanDocNumber: string,
   cleanDocType: string,
+  runtVerified: boolean,
   ownershipVerified: boolean,
 ): Record<string, unknown> {
   const fallbackDocType =
     typeof existingMoto.tipoDocumentoPropietario === "string" &&
-    existingMoto.tipoDocumentoPropietario.trim()
+      existingMoto.tipoDocumentoPropietario.trim()
       ? existingMoto.tipoDocumentoPropietario
       : "CC";
   const resolvedDocType = cleanDocType || fallbackDocType;
+
+  let estadoRunt: string;
+  if (ownershipVerified) {
+    estadoRunt = "ACTIVO";
+  } else if (runtVerified) {
+    estadoRunt = "TITULAR_TERCERO";
+  } else {
+    estadoRunt = "PENDIENTE_PROPIETARIO";
+  }
 
   const motoProfile: Record<string, unknown> = {
     ...existingMoto,
@@ -196,11 +258,13 @@ function buildVerifiedMotoProfile(
     colorMoto: record.color ?? existingMoto.colorMoto ?? "",
     tipoMoto: resolveProfileMotoType(record, existingMoto.tipoMoto),
     documentoPropietario:
-      cleanDocNumber || existingMoto.documentoPropietario || "",
+      (runtVerified ? cleanDocNumber : "") ||
+      existingMoto.documentoPropietario ||
+      "",
     tipoDocumentoPropietario: mapRuntDocTypeToProfileLabel(resolvedDocType),
-    verificadaRunt: ownershipVerified ? "true" : "false",
-    verificadaAt: ownershipVerified ? new Date().toISOString() : undefined,
-    estadoRunt: ownershipVerified ? "ACTIVO" : "PENDIENTE_PROPIETARIO",
+    verificadaRunt: runtVerified ? "true" : "false",
+    verificadaAt: runtVerified ? new Date().toISOString() : undefined,
+    estadoRunt,
   };
 
   if (record.soat?.expiryDate) {
@@ -241,7 +305,7 @@ export class GarageService {
     private readonly usersService: UsersService,
     private readonly verifikService: VerifikService,
     private readonly kvCache: KvCacheService,
-  ) {}
+  ) { }
 
   private async enforceRuntUserThrottle(userId: string): Promise<void> {
     const now = Date.now();
@@ -450,7 +514,7 @@ export class GarageService {
       }
       await this.kvCache
         .set(`lock:runt:${userId}`, true, 30, true)
-        .catch(() => {});
+        .catch(() => { });
     }
     this.runtInFlight.add(userId);
   }
@@ -458,7 +522,7 @@ export class GarageService {
   private async releaseRuntInFlightLock(userId: string): Promise<void> {
     this.runtInFlight.delete(userId);
     if (this.kvCache?.isAvailable()) {
-      await this.kvCache.delete(`lock:runt:${userId}`, true).catch(() => {});
+      await this.kvCache.delete(`lock:runt:${userId}`, true).catch(() => { });
     }
   }
 
@@ -497,7 +561,11 @@ export class GarageService {
     }
   }
 
-  async lookupVehicleByPlate(userId: string, plate: string) {
+  async lookupVehicleByPlate(
+    userId: string,
+    plate: string,
+    ownerDoc?: { documentType?: string; documentNumber?: string },
+  ) {
     const cleanPlate = plate
       .trim()
       .toUpperCase()
@@ -512,6 +580,18 @@ export class GarageService {
       throw new NotFoundException("Usuario no encontrado");
     }
 
+    const { cleanDocType, cleanDocNumber, hasExplicitOwnerDoc } =
+      resolveOwnerQueryDocument(user, ownerDoc);
+    if (
+      hasExplicitOwnerDoc &&
+      (!RUNT_VEHICLE_ALLOWED_DOC_TYPES.has(cleanDocType) ||
+        cleanDocNumber.length < 4)
+    ) {
+      throw new BadRequestException(
+        "El documento del propietario para el RUNT debe ser CC, CE, PA o NIT con al menos 4 caracteres válidos.",
+      );
+    }
+
     const cacheKey = `runt:plate:${userId}:${cleanPlate}`;
     if (this.kvCache?.isAvailable()) {
       const cached = await this.kvCache
@@ -522,51 +602,19 @@ export class GarageService {
       }
     }
 
-    await this.enforceRuntUserThrottle(userId);
-    await this.acquireRuntInFlightLock(userId);
-
-    // H-02: Restrict document lookup strictly to the authenticated user's own verified KYC document.
-    const cleanType = normalizeRuntDocumentType(
-      user.identityVerification?.documentType,
+    const res = await this.resolveRuntLookup(
+      userId,
+      cleanPlate,
+      cleanDocNumber,
+      cleanDocType,
     );
-    const cleanDoc = normalizeRuntDocumentNumber(
-      cleanType,
-      user.identityVerification?.documentNumber,
-    );
-
-    try {
-      let record: VerifikRuntVehicleRecord;
-      if (cleanDoc && RUNT_VEHICLE_ALLOWED_DOC_TYPES.has(cleanType)) {
-        const docResult = await this.verifikService.verifyRuntVehicle(
-          cleanType,
-          cleanDoc,
-          cleanPlate,
-        );
-        if (docResult.ok) {
-          record = docResult.record;
-          await this.kvCache?.set(cacheKey, record, 600, true).catch(() => {});
-          return record;
-        }
-        if (docResult.reason === "unauthorized") {
-          throw new BadRequestException(docResult.message);
-        }
-        this.logger.warn(
-          `RUNT query with plate ${sanitizeForLog(cleanPlate)} and document ${maskDocumentNumber(cleanDoc)} (${cleanType}) did not return record: ${sanitizeForLog(docResult.message)}. Falling back to plate-only query.`,
-        );
-      }
-
-      const res =
-        await this.verifikService.verifyRuntVehicleByPlate(cleanPlate);
-      if (!res.ok) {
-        throw new BadRequestException(res.message);
-      }
-      record = res.record;
-      await this.kvCache?.set(cacheKey, record, 600, true).catch(() => {});
-      return record;
-    } finally {
-      await this.recordRuntUserAttempt(userId);
-      await this.releaseRuntInFlightLock(userId);
+    if (!res.ok) {
+      throw new BadRequestException(res.message);
     }
+    if (this.kvCache?.isAvailable()) {
+      await this.kvCache.set(cacheKey, res.record, 600, true).catch(() => { });
+    }
+    return res.record;
   }
 
   async getMotorcycleDiagnostic(userId: string, motorcycleId: string) {
@@ -592,20 +640,8 @@ export class GarageService {
     await this.enforceRuntUserThrottle(userId);
     await this.acquireRuntInFlightLock(userId);
 
-    const personal = user.profile?.["datos-personales"] as
-      Record<string, unknown> | undefined;
-    const docHolder =
-      user.identityVerification?.documentNumber ||
-      moto.runtDocumentHolder ||
-      (typeof personal?.numeroDocumento === "string"
-        ? personal.numeroDocumento
-        : undefined);
-    const docType =
-      user.identityVerification?.documentType ||
-      moto.runtDocumentType ||
-      (typeof personal?.tipoDocumento === "string"
-        ? personal.tipoDocumento
-        : "CC");
+    const { documentType: docType, documentNumber: docHolder } =
+      resolveUserDocumentForRunt(user, undefined, moto);
 
     try {
       const diagnostic = await this.verifikService.getFullVehicleDiagnostic(
@@ -621,12 +657,15 @@ export class GarageService {
             vinOrChassis: moto.vinOrEngineNumber ?? undefined,
           },
         },
-        docHolder,
+        docHolder || undefined,
         docType,
         undefined,
         extractUserPrimerApellido(user),
+        user.identityVerification ?? undefined,
       );
-      await this.kvCache?.set(cacheKey, diagnostic, 900, true).catch(() => {});
+      if (this.kvCache?.isAvailable()) {
+        await this.kvCache.set(cacheKey, diagnostic, 900, true).catch(() => { });
+      }
       return diagnostic;
     } finally {
       await this.recordRuntUserAttempt(userId);
@@ -662,7 +701,7 @@ export class GarageService {
       if (this.kvCache?.isAvailable()) {
         await this.kvCache
           .delete(`diag:verifik:${userId}:${moto.plate}`, true)
-          .catch(() => {});
+          .catch(() => { });
       }
       return result;
     } finally {
@@ -744,20 +783,46 @@ export class GarageService {
     await this.enforceRuntUserThrottle(userId);
     await this.acquireRuntInFlightLock(userId);
     try {
-      if (cleanDocNumber && RUNT_VEHICLE_ALLOWED_DOC_TYPES.has(cleanDocType)) {
+      let primaryFailure: VerifikRuntLookupResult | null = null;
+      const canQueryOwnerBound =
+        Boolean(cleanDocNumber) &&
+        RUNT_VEHICLE_ALLOWED_DOC_TYPES.has(cleanDocType);
+
+      if (canQueryOwnerBound) {
         const docResult = await this.verifikService.verifyRuntVehicle(
           cleanDocType,
           cleanDocNumber,
           cleanPlate,
         );
-        if (docResult.ok || docResult.reason === "unauthorized") {
+        if (
+          docResult.ok ||
+          isVerifikAuthFailure(docResult.reason) ||
+          docResult.reason === "invalid_input"
+        ) {
           return docResult;
         }
+        primaryFailure = docResult;
         this.logger.warn(
           `RUNT query with plate ${sanitizeForLog(cleanPlate)} and document ${maskDocumentNumber(cleanDocNumber)} (${cleanDocType}) did not return vehicle: ${sanitizeForLog(docResult.message)}. Falling back to plate-only query.`,
         );
       }
-      return await this.verifikService.verifyRuntVehicleByPlate(cleanPlate);
+
+      const plateResult =
+        await this.verifikService.verifyRuntVehicleByPlate(cleanPlate);
+      if (plateResult.ok) {
+        return plateResult;
+      }
+      if (primaryFailure) {
+        return primaryFailure;
+      }
+      if (plateResult.reason === "forbidden") {
+        return {
+          ok: false,
+          reason: "forbidden",
+          message: RUNT_OWNER_DOC_REQUIRED_MESSAGE,
+        };
+      }
+      return plateResult;
     } finally {
       await this.recordRuntUserAttempt(userId);
       await this.releaseRuntInFlightLock(userId);
@@ -770,7 +835,7 @@ export class GarageService {
     motoProfile: Record<string, unknown>,
     cleanDocNumber: string,
     cleanDocType: string,
-    ownershipVerified: boolean,
+    runtVerified: boolean,
   ): Promise<GarageMotorcycleDocument> {
     await this.motorcycleModel.updateMany(
       { userId, plate: { $ne: record.plate }, isPrimary: true },
@@ -792,8 +857,8 @@ export class GarageService {
     }
 
     applyProfileFieldsToMotorcycle(moto, motoProfile);
-    // H-03: Only assert RUNT ownership verification when document+plate matched.
-    if (ownershipVerified) {
+    // H-03: Only mark motorcycle as RUNT verified when document+plate matched (never plate-only).
+    if (runtVerified) {
       moto.isRuntVerified = true;
       moto.runtVerifiedAt = new Date();
     } else {
@@ -806,10 +871,10 @@ export class GarageService {
     if (record.rtm?.status) {
       moto.runtRtmStatus = record.rtm.status;
     }
-    if (cleanDocNumber) {
+    if (runtVerified && cleanDocNumber) {
       moto.runtDocumentHolder = cleanDocNumber;
     }
-    if (cleanDocType) {
+    if (runtVerified && cleanDocType) {
       moto.runtDocumentType = cleanDocType;
     }
     if (record.rtm?.cdaName) {
@@ -843,14 +908,25 @@ export class GarageService {
       );
     }
 
-    // H-02: Bind document lookup to the authenticated user's verified KYC document.
-    const cleanDocType = normalizeRuntDocumentType(
-      user.identityVerification?.documentType ?? dto.documentType,
-    );
-    const cleanDocNumber = normalizeRuntDocumentNumber(
+    // Use the Licencia de Tránsito owner document when provided by the KYC-verified user,
+    // defaulting to the user's own verified KYC document; ownershipVerified stays strictly
+    // bound to a verified KYC match (H-03).
+    const {
       cleanDocType,
-      user.identityVerification?.documentNumber ?? dto.documentNumber,
-    );
+      cleanDocNumber,
+      hasExplicitOwnerDoc,
+      matchesUserKyc,
+    } = resolveOwnerQueryDocument(user, dto);
+
+    if (
+      hasExplicitOwnerDoc &&
+      (!RUNT_VEHICLE_ALLOWED_DOC_TYPES.has(cleanDocType) ||
+        cleanDocNumber.length < 4)
+    ) {
+      throw new BadRequestException(
+        "El documento del propietario para el RUNT debe ser CC, CE, PA o NIT con al menos 4 caracteres válidos.",
+      );
+    }
 
     const vehicleResult = await this.resolveRuntLookup(
       userId,
@@ -862,12 +938,13 @@ export class GarageService {
     if (!vehicleResult.ok) {
       throw new BadRequestException(
         vehicleResult.message ||
-          "No se encontraron registros de la motocicleta en el RUNT oficial.",
+        "No se encontraron registros de la motocicleta en el RUNT oficial.",
       );
     }
 
     const record = vehicleResult.record;
-    const ownershipVerified = vehicleResult.ownershipVerified === true;
+    const runtVerified = vehicleResult.ownershipVerified === true;
+    const ownershipVerified = runtVerified && matchesUserKyc;
     const profile = user.profile ?? {};
     const existingMoto =
       (profile["motocicleta"] as Record<string, unknown> | undefined) ?? {};
@@ -877,6 +954,7 @@ export class GarageService {
       record,
       cleanDocNumber,
       cleanDocType,
+      runtVerified,
       ownershipVerified,
     );
 
@@ -892,15 +970,23 @@ export class GarageService {
       motoProfile,
       cleanDocNumber,
       cleanDocType,
-      ownershipVerified,
+      runtVerified,
     );
+
+    let message: string;
+    if (ownershipVerified) {
+      message = `¡Motocicleta verificada y sincronizada exitosamente con RUNT! ${record.brand ?? ""} ${record.modelLine ?? ""} (Placa: ${record.plate}). Titularidad confirmada con tu documento KYC y registrada como tu motocicleta principal en el Garaje.`;
+    } else if (runtVerified) {
+      message = `¡Motocicleta verificada y sincronizada con RUNT! ${record.brand ?? ""} ${record.modelLine ?? ""} (Placa: ${record.plate}). Validada con el documento de la Licencia de Tránsito (titular distinto a tu documento KYC).`;
+    } else {
+      message = `Motocicleta consultada en RUNT (${record.brand ?? ""} ${record.modelLine ?? ""}, Placa: ${record.plate}). No se confirmó coincidencia de titularidad con tu documento verificado.`;
+    }
 
     return {
       ok: true,
+      runtVerified,
       ownershipVerified,
-      message: ownershipVerified
-        ? `¡Motocicleta verificada y sincronizada exitosamente con RUNT! ${record.brand ?? ""} ${record.modelLine ?? ""} (Placa: ${record.plate}). Registrada como tu motocicleta principal en el Garaje.`
-        : `Motocicleta consultada en RUNT (${record.brand ?? ""} ${record.modelLine ?? ""}, Placa: ${record.plate}). No se confirmó coincidencia de titularidad con tu documento verificado.`,
+      message,
       profile: savedUser.profile,
       completedSections: savedUser.completedSections,
       profileCompleted: savedUser.profileCompleted,

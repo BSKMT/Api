@@ -1,3 +1,6 @@
+export type VerifikFailureReason =
+  "unavailable" | "unauthorized" | "forbidden" | "not_found" | "invalid_input";
+
 export interface VerifikIdentityRecord {
   documentType: string;
   documentNumber: string;
@@ -22,7 +25,7 @@ export type VerifikLookupResult =
   | { ok: true; record: VerifikIdentityRecord }
   | {
       ok: false;
-      reason: "not_found" | "invalid_input" | "unauthorized" | "unavailable";
+      reason: VerifikFailureReason;
       message: string;
     };
 
@@ -67,7 +70,7 @@ export type VerifikRuntLookupResult =
     }
   | {
       ok: false;
-      reason: "not_found" | "invalid_input" | "unauthorized" | "unavailable";
+      reason: VerifikFailureReason;
       message: string;
     };
 
@@ -175,7 +178,7 @@ export type VerifikGenericLookupResult<T> =
   | { ok: true; record: T }
   | {
       ok: false;
-      reason: "not_found" | "invalid_input" | "unauthorized" | "unavailable";
+      reason: VerifikFailureReason;
       message: string;
     };
 
