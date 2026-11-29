@@ -103,6 +103,9 @@ export class GarageMotorcycle {
   @Prop({ type: Number, default: null })
   sibgaValuation!: number | null;
 
+  @Prop({ type: Object, default: null })
+  valuationDetails!: Record<string, unknown> | null;
+
   @Prop({ type: Number, default: 0 })
   finesCount!: number;
 

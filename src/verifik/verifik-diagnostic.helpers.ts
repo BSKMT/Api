@@ -2,12 +2,16 @@ import type {
   VerifikFinesRecord,
   VerifikFinesItem,
   VerifikTaxesRecord,
-  VerifikValuationRecord,
   VerifikSinisterRecord,
   VerifikPicoYPlacaRecord,
   VerifikDriverLicenseRecord,
 } from "./verifik.interfaces";
 import { normalizeRuntDate } from "./verifik-runt.helpers";
+
+export {
+  normalizeValuation,
+  sanitizeSibgaCertificateUrl,
+} from "./verifik-valuation.helpers";
 
 export function toSafeStr(val: unknown, fallback = ""): string {
   if (typeof val === "string") return val.trim();
@@ -24,16 +28,6 @@ function parseCopAmount(amountRaw: unknown): number {
     return digits ? Number(digits) || 0 : 0;
   }
   return 0;
-}
-
-function parsePositiveNumber(v: unknown): number | null {
-  if (typeof v === "number" && Number.isFinite(v) && v > 0) return v;
-  if (typeof v === "string") {
-    const digits = v.replace(/\D/g, "");
-    const parsed = digits ? Number(digits) : Number.NaN;
-    return !Number.isNaN(parsed) && parsed > 0 ? parsed : null;
-  }
-  return null;
 }
 
 /**
@@ -302,123 +296,6 @@ export function normalizeTaxes(
     totalAmount,
     lastPaymentDate: typeof obj.ultimoPago === "string" ? obj.ultimoPago : null,
     message,
-  };
-}
-
-function scaleFasecoldaThousandsToCop(val: number): number {
-  // Official Verifik Fasecolda docs: `valueModel[].valor` and `bcpp` are in
-  // thousands of COP (e.g. `34500` => $34,500,000 COP). Values already >= 1,000,000
-  // are treated as full COP.
-  return val < 1_000_000 ? val * 1000 : val;
-}
-
-function extractFasecoldaValue(
-  fasecoldaObj: Record<string, unknown>,
-  vehicleYear?: number | null,
-): number | null {
-  const valueModels: unknown[] | null = Array.isArray(fasecoldaObj.valueModel)
-    ? (fasecoldaObj.valueModel as unknown[])
-    : null;
-  if (valueModels && valueModels.length > 0) {
-    const targetYear =
-      vehicleYear ?? parsePositiveNumber(fasecoldaObj.year) ?? null;
-    const matched = targetYear
-      ? valueModels.find(
-          (entry) =>
-            entry &&
-            typeof entry === "object" &&
-            parsePositiveNumber((entry as Record<string, unknown>).modelo) ===
-              targetYear,
-        )
-      : null;
-    const chosen = (matched ?? valueModels[0]) as Record<string, unknown>;
-    const modelVal = parsePositiveNumber(chosen?.valor);
-    if (modelVal !== null) {
-      return scaleFasecoldaThousandsToCop(modelVal);
-    }
-  }
-
-  const bcppVal = parsePositiveNumber(fasecoldaObj.bcpp);
-  if (bcppVal !== null) {
-    return scaleFasecoldaThousandsToCop(bcppVal);
-  }
-
-  return (
-    parsePositiveNumber(fasecoldaObj.valor) ??
-    parsePositiveNumber(fasecoldaObj.valorComercial) ??
-    parsePositiveNumber(fasecoldaObj.value) ??
-    parsePositiveNumber(fasecoldaObj.precio)
-  );
-}
-
-function extractSibgaValue(sibgaObj: Record<string, unknown>): number | null {
-  if (
-    sibgaObj.valuation &&
-    typeof sibgaObj.valuation === "object" &&
-    !Array.isArray(sibgaObj.valuation)
-  ) {
-    const commercial = parsePositiveNumber(
-      (sibgaObj.valuation as Record<string, unknown>).commercialValue,
-    );
-    if (commercial !== null) return commercial;
-  }
-  return (
-    parsePositiveNumber(sibgaObj.avaluo) ??
-    parsePositiveNumber(sibgaObj.valorAvaluo) ??
-    parsePositiveNumber(sibgaObj.valuation) ??
-    parsePositiveNumber(sibgaObj.baseGravable)
-  );
-}
-
-export function normalizeValuation(
-  rawFasecolda: unknown,
-  rawSibga: unknown,
-  plate: string,
-  vehicleYear?: number | null,
-): VerifikValuationRecord {
-  const fasecoldaObj =
-    rawFasecolda && typeof rawFasecolda === "object"
-      ? (rawFasecolda as Record<string, unknown>)
-      : {};
-  const sibgaObj =
-    rawSibga && typeof rawSibga === "object"
-      ? (rawSibga as Record<string, unknown>)
-      : {};
-
-  const fValue = extractFasecoldaValue(fasecoldaObj, vehicleYear);
-  const sValue = extractSibgaValue(sibgaObj);
-
-  const bestVal = fValue ?? sValue ?? 0;
-  const marketMin = bestVal > 0 ? Math.round(bestVal * 0.93) : null;
-  const marketMax = bestVal > 0 ? Math.round(bestVal * 1.07) : null;
-
-  const codeCandidate =
-    fasecoldaObj.code ??
-    fasecoldaObj.homoloCode ??
-    fasecoldaObj.codigoFasecolda;
-  const fasecoldaCode =
-    typeof codeCandidate === "string" && codeCandidate.trim()
-      ? codeCandidate.trim()
-      : null;
-
-  let status: VerifikValuationRecord["status"] = "DESCONOCIDO";
-  if (fValue !== null && sValue !== null) {
-    status = "VERIFICADO";
-  } else if (fValue !== null || sValue !== null || fasecoldaCode !== null) {
-    status = "PARCIAL";
-  }
-
-  return {
-    plate,
-    fasecoldaCode,
-    fasecoldaValue: fValue,
-    sibgaValuation: sValue,
-    marketMin,
-    marketMax,
-    currency: "COP",
-    lastUpdatedYear:
-      parsePositiveNumber(sibgaObj.period) ?? new Date().getFullYear(),
-    status,
   };
 }
 

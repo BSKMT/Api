@@ -24,10 +24,10 @@ export interface VerifikIdentityRecord {
 export type VerifikLookupResult =
   | { ok: true; record: VerifikIdentityRecord }
   | {
-      ok: false;
-      reason: VerifikFailureReason;
-      message: string;
-    };
+    ok: false;
+    reason: VerifikFailureReason;
+    message: string;
+  };
 
 export interface VerifikSoatRecord {
   status: string | null;
@@ -63,16 +63,16 @@ export interface VerifikRuntVehicleRecord {
 
 export type VerifikRuntLookupResult =
   | {
-      ok: true;
-      record: VerifikRuntVehicleRecord;
-      /** True ONLY when Verifik matched both documentNumber + plate on an owner-bound endpoint. */
-      ownershipVerified: boolean;
-    }
+    ok: true;
+    record: VerifikRuntVehicleRecord;
+    /** True ONLY when Verifik matched both documentNumber + plate on an owner-bound endpoint. */
+    ownershipVerified: boolean;
+  }
   | {
-      ok: false;
-      reason: VerifikFailureReason;
-      message: string;
-    };
+    ok: false;
+    reason: VerifikFailureReason;
+    message: string;
+  };
 
 export interface VerifikFinesItem {
   id?: string;
@@ -104,6 +104,65 @@ export interface VerifikTaxesRecord {
   message?: string;
 }
 
+export interface VerifikValuationModelValue {
+  model: number;
+  commercialValue: number;
+}
+
+export interface VerifikValuationAlternative {
+  brand: string;
+  line: string;
+  vehicleClass?: string | null;
+  score: number;
+}
+
+export interface VerifikValuationMatchedInfo {
+  vehicleType?: string | null;
+  vehicleClass?: string | null;
+  brand?: string | null;
+  line?: string | null;
+  cylinderCapacity?: string | null;
+  score?: number | null;
+}
+
+export interface VerifikValuationConfidence {
+  overall?: string | null;
+  brandScore?: number | null;
+  lineScore?: number | null;
+  vehicleClassScore?: number | null;
+}
+
+export interface VerifikValuationRuntSource {
+  brand?: string | null;
+  line?: string | null;
+  model?: string | null;
+  displacementCc?: string | null;
+  vehicleClass?: string | null;
+  bodyType?: string | null;
+  fuelType?: string | null;
+  serviceType?: string | null;
+  seatedPassengers?: string | null;
+  loadCapacity?: string | null;
+}
+
+export interface VerifikValuationDetails {
+  source?: string | null;
+  period?: number | null;
+  modelYear?: number | null;
+  avalId?: string | null;
+  marketMin?: number | null;
+  marketMax?: number | null;
+  matched?: VerifikValuationMatchedInfo | null;
+  confidence?: VerifikValuationConfidence | null;
+  needsReview?: boolean;
+  reviewReason?: string | null;
+  valuesByModel?: VerifikValuationModelValue[];
+  fasecoldaValuesByModel?: VerifikValuationModelValue[];
+  alternatives?: VerifikValuationAlternative[];
+  certificateUrl?: string | null;
+  runtSource?: VerifikValuationRuntSource | null;
+}
+
 export interface VerifikValuationRecord {
   plate?: string;
   fasecoldaCode?: string | null;
@@ -114,6 +173,7 @@ export interface VerifikValuationRecord {
   currency: string;
   lastUpdatedYear?: number | null;
   status?: "VERIFICADO" | "PARCIAL" | "DESCONOCIDO";
+  details?: VerifikValuationDetails | null;
 }
 
 export interface VerifikSinisterRecord {
@@ -144,12 +204,12 @@ export interface VerifikDriverLicenseRecord {
   documentNumber: string;
   documentType: string;
   status:
-    | "ACTIVA"
-    | "VENCIDA"
-    | "SUSPENDIDA"
-    | "CANCELADA"
-    | "NO_REGISTRA"
-    | "DESCONOCIDO";
+  | "ACTIVA"
+  | "VENCIDA"
+  | "SUSPENDIDA"
+  | "CANCELADA"
+  | "NO_REGISTRA"
+  | "DESCONOCIDO";
   categories: Array<{
     category: string;
     validUntil?: string | null;
@@ -177,10 +237,10 @@ export interface VerifikFullDiagnosticRecord {
 export type VerifikGenericLookupResult<T> =
   | { ok: true; record: T }
   | {
-      ok: false;
-      reason: VerifikFailureReason;
-      message: string;
-    };
+    ok: false;
+    reason: VerifikFailureReason;
+    message: string;
+  };
 
 export type VerifikDocumentType =
   "CC" | "CE" | "PA" | "CD" | "NIT" | "TI" | "RC" | "PPT" | "PEP";

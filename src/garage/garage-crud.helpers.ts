@@ -35,6 +35,7 @@ export function applyBasicSpecsUpdates(
       moto.fasecoldaCode = null;
       moto.fasecoldaValue = null;
       moto.sibgaValuation = null;
+      moto.valuationDetails = null;
       moto.finesCount = 0;
       moto.finesTotalAmount = 0;
       moto.finesStatus = null;

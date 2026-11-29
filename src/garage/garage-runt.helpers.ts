@@ -409,6 +409,12 @@ export async function executeSyncMotorcycleWithVerifik(
     diagnostic.valuation.fasecoldaValue ?? moto.fasecoldaValue;
   moto.sibgaValuation =
     diagnostic.valuation.sibgaValuation ?? moto.sibgaValuation;
+  if (diagnostic.valuation.details) {
+    moto.valuationDetails = diagnostic.valuation.details as unknown as Record<
+      string,
+      unknown
+    >;
+  }
   moto.finesCount = diagnostic.fines.totalFines;
   moto.finesTotalAmount = diagnostic.fines.totalAmount;
   moto.finesStatus = diagnostic.fines.status ?? null;
