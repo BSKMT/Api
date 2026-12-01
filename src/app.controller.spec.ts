@@ -3,6 +3,13 @@ import { Test, TestingModule } from "@nestjs/testing";
 import { getConnectionToken } from "@nestjs/mongoose";
 import { ConfigService } from "@nestjs/config";
 import { AppController } from "./app.controller";
+import {
+  ANDROID_APP_PACKAGE_NAME,
+  ANDROID_DEBUG_KEYSTORE_SHA256,
+  ANDROID_PLAY_CLASSICAL_SHA256,
+  ANDROID_PLAY_POST_QUANTUM_SHA256,
+  ANDROID_UPLOAD_KEYSTORE_SHA256,
+} from "./auth/better-auth-config.helpers";
 import type { Response } from "express";
 
 describe("AppController (NIST CSF 2.0 PR.PS-06, RC.RP-05)", () => {
@@ -86,6 +93,51 @@ describe("AppController (NIST CSF 2.0 PR.PS-06, RC.RP-05)", () => {
           domain: ".bskmt.com",
           secure: true,
         }),
+      );
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  it("publica Digital Asset Links oficiales (Play clásica, poscuántica y upload) sin clave debug en producción", () => {
+    const prevEnv = process.env.NODE_ENV;
+    const prevExtra = process.env.ASSETLINKS_EXTRA_SHA256;
+    process.env.NODE_ENV = "production";
+    process.env.ASSETLINKS_EXTRA_SHA256 =
+      "invalid-hash, 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+    try {
+      const statements = controller.getAssetLinks();
+      expect(statements).toHaveLength(1);
+      expect(statements[0].relation).toEqual([
+        "delegate_permission/common.handle_all_urls",
+        "delegate_permission/common.get_login_creds",
+      ]);
+      expect(statements[0].target.namespace).toBe("android_app");
+      expect(statements[0].target.package_name).toBe(ANDROID_APP_PACKAGE_NAME);
+
+      const fps = statements[0].target.sha256_cert_fingerprints;
+      expect(fps).toContain(ANDROID_PLAY_CLASSICAL_SHA256);
+      expect(fps).toContain(ANDROID_PLAY_POST_QUANTUM_SHA256);
+      expect(fps).toContain(ANDROID_UPLOAD_KEYSTORE_SHA256);
+      expect(fps).toContain(
+        "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00",
+      );
+      expect(fps).not.toContain(ANDROID_DEBUG_KEYSTORE_SHA256);
+      expect(fps).not.toContain("invalid-hash");
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+      if (prevExtra === undefined) delete process.env.ASSETLINKS_EXTRA_SHA256;
+      else process.env.ASSETLINKS_EXTRA_SHA256 = prevExtra;
+    }
+  });
+
+  it("incluye la huella debug en Digital Asset Links únicamente fuera de producción", () => {
+    const prevEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "development";
+    try {
+      const [statement] = controller.getAssetLinks();
+      expect(statement.target.sha256_cert_fingerprints).toContain(
+        ANDROID_DEBUG_KEYSTORE_SHA256,
       );
     } finally {
       process.env.NODE_ENV = prevEnv;

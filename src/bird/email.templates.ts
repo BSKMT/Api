@@ -66,6 +66,13 @@ const SHELL = (title: string, body: string): string => `<!DOCTYPE html>
           </tr>
           <tr>
             <td style="padding:0 32px 24px;">
+              <p style="margin:0 0 12px;font-size:12px;line-height:1.5;text-align:center;">
+                <a href="https://bskmt.com" style="color:#dc2626;text-decoration:none;font-weight:600;">Portal Web</a>
+                &nbsp;&bull;&nbsp;
+                <a href="https://dash.bskmt.com" style="color:#dc2626;text-decoration:none;font-weight:600;">Panel de Miembro</a>
+                &nbsp;&bull;&nbsp;
+                <a href="https://play.google.com/store/apps/details?id=com.bskmt.app" style="color:#059669;text-decoration:none;font-weight:600;">App Oficial en Google Play</a>
+              </p>
               <p style="margin:0;font-size:11px;line-height:1.6;color:#64748b;text-align:center;border-top:1px solid #e2e8f0;padding-top:16px;">
                 <strong>Organizaci&oacute;n Motear S.A.S.</strong> &bull; NIT 901.444.877-6<br />
                 Domicilio Principal: Bogot&aacute; D.C., Colombia &bull; C&aacute;mara de Comercio de Bogot&aacute;<br />

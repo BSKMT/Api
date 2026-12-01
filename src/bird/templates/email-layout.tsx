@@ -141,6 +141,15 @@ export const EmailLayout: React.FC<EmailLayoutProps> = ({
                 </Column>
                 <Column style={navColStyle}>
                   <Link
+                    href="https://play.google.com/store/apps/details?id=com.bskmt.app"
+                    style={footerNavLinkStyle}
+                    className="bsk-footer-link"
+                  >
+                    App Google Play
+                  </Link>
+                </Column>
+                <Column style={navColStyle}>
+                  <Link
                     href="https://bskmt.com/terminos-y-condiciones"
                     style={footerNavLinkStyle}
                     className="bsk-footer-link"

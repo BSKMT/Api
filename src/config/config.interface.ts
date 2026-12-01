@@ -156,6 +156,7 @@ export interface EnvironmentConfig {
   GOOGLE_CLIENT_SECRET?: string;
   PASSKEY_RP_ID?: string;
   PASSKEY_EXTRA_ORIGINS?: string;
+  ASSETLINKS_EXTRA_SHA256?: string;
 
   /** Bird WhatsApp template override */
   BIRD_WHATSAPP_TEMPLATE_SLUG?: string;

@@ -11,7 +11,12 @@ import {
   safeDecodeCookieValue,
 } from "./better-auth-cookie.helper";
 import {
+  ANDROID_APP_CERT_FINGERPRINTS,
   ANDROID_APP_PASSKEY_ORIGIN,
+  ANDROID_APP_PASSKEY_ORIGINS,
+  ANDROID_DEBUG_PASSKEY_ORIGIN,
+  ANDROID_PLAY_POST_QUANTUM_PASSKEY_ORIGIN,
+  ANDROID_UPLOAD_PASSKEY_ORIGIN,
   getPasskeyOrigins,
   getTrustedOrigins,
 } from "./better-auth-config.helpers";
@@ -102,7 +107,7 @@ describe("Better Auth Security & Quality Remediation Suite", () => {
       else process.env.PASSKEY_EXTRA_ORIGINS = prevExtra;
     });
 
-    it("includes Android app origin and www.bskmt.com and validates PASSKEY_EXTRA_ORIGINS in prod", () => {
+    it("includes official Play/Upload Android origins without debug origin in prod and validates PASSKEY_EXTRA_ORIGINS", () => {
       process.env.NODE_ENV = "production";
       process.env.PASSKEY_EXTRA_ORIGINS =
         "https://staging.bskmt.com, http://evil.example.com, android:apk-key-hash:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -110,6 +115,11 @@ describe("Better Auth Security & Quality Remediation Suite", () => {
       const passkeyOrigins = getPasskeyOrigins();
       expect(passkeyOrigins).toContain("https://www.bskmt.com");
       expect(passkeyOrigins).toContain(ANDROID_APP_PASSKEY_ORIGIN);
+      expect(passkeyOrigins).toContain(
+        ANDROID_PLAY_POST_QUANTUM_PASSKEY_ORIGIN,
+      );
+      expect(passkeyOrigins).toContain(ANDROID_UPLOAD_PASSKEY_ORIGIN);
+      expect(passkeyOrigins).not.toContain(ANDROID_DEBUG_PASSKEY_ORIGIN);
       expect(passkeyOrigins).toContain("https://staging.bskmt.com");
       expect(passkeyOrigins).toContain(
         "android:apk-key-hash:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -119,6 +129,17 @@ describe("Better Auth Security & Quality Remediation Suite", () => {
       const trusted = getTrustedOrigins();
       expect(trusted).toContain("https://www.bskmt.com");
       expect(trusted).not.toContain("http://localhost:3000");
+    });
+
+    it("keeps cryptographic 1:1 correspondence between assetlinks SHA-256 fingerprints and Android passkey origins, and allows debug origin in dev", () => {
+      const derivedOrigins = ANDROID_APP_CERT_FINGERPRINTS.map(
+        (fp) =>
+          `android:apk-key-hash:${Buffer.from(fp.replaceAll(":", ""), "hex").toString("base64url")}`,
+      );
+      expect(derivedOrigins).toEqual([...ANDROID_APP_PASSKEY_ORIGINS]);
+
+      process.env.NODE_ENV = "development";
+      expect(getPasskeyOrigins()).toContain(ANDROID_DEBUG_PASSKEY_ORIGIN);
     });
   });
 

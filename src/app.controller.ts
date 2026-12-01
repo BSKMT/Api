@@ -6,6 +6,10 @@ import { SkipThrottle } from "@nestjs/throttler";
 import type { Response } from "express";
 import { Public } from "./common/decorators";
 import { issueCsrfCookie } from "./common/csrf/csrf-cookie.helper";
+import {
+  ANDROID_APP_PACKAGE_NAME,
+  getAndroidAssetLinksFingerprints,
+} from "./auth/better-auth-config.helpers";
 import type { EnvironmentConfig } from "./config/config.interface";
 
 @Controller()
@@ -68,7 +72,12 @@ export class AppController {
   }
 
   @Public()
+  @SkipThrottle()
   @Get(".well-known/assetlinks.json")
+  @Header("Content-Type", "application/json; charset=utf-8")
+  @Header("Access-Control-Allow-Origin", "*")
+  @Header("Cross-Origin-Resource-Policy", "cross-origin")
+  @Header("Cache-Control", "public, max-age=3600, must-revalidate")
   getAssetLinks() {
     return [
       {
@@ -78,10 +87,8 @@ export class AppController {
         ],
         target: {
           namespace: "android_app",
-          package_name: "com.bskmt.app",
-          sha256_cert_fingerprints: [
-            "5D:88:48:70:09:20:85:33:3F:28:1A:1A:0E:F2:27:47:E1:AA:73:D2:EA:B5:60:4C:2F:5D:7D:0C:B0:51:05:4B",
-          ],
+          package_name: ANDROID_APP_PACKAGE_NAME,
+          sha256_cert_fingerprints: getAndroidAssetLinksFingerprints(),
         },
       },
     ];
