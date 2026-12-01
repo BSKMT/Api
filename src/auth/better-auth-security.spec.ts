@@ -15,6 +15,7 @@ import {
   ANDROID_APP_PASSKEY_ORIGIN,
   ANDROID_APP_PASSKEY_ORIGINS,
   ANDROID_DEBUG_PASSKEY_ORIGIN,
+  ANDROID_PLAY_INTERNAL_SHARING_PASSKEY_ORIGIN,
   ANDROID_PLAY_POST_QUANTUM_PASSKEY_ORIGIN,
   ANDROID_UPLOAD_PASSKEY_ORIGIN,
   getPasskeyOrigins,
@@ -119,6 +120,9 @@ describe("Better Auth Security & Quality Remediation Suite", () => {
         ANDROID_PLAY_POST_QUANTUM_PASSKEY_ORIGIN,
       );
       expect(passkeyOrigins).toContain(ANDROID_UPLOAD_PASSKEY_ORIGIN);
+      expect(passkeyOrigins).toContain(
+        ANDROID_PLAY_INTERNAL_SHARING_PASSKEY_ORIGIN,
+      );
       expect(passkeyOrigins).not.toContain(ANDROID_DEBUG_PASSKEY_ORIGIN);
       expect(passkeyOrigins).toContain("https://staging.bskmt.com");
       expect(passkeyOrigins).toContain(
