@@ -229,11 +229,18 @@ export function createBetterAuthHooks(
             if (
               path.includes("/sign-in/social") ||
               path.includes("/callback") ||
-              path.includes("/passkey/verify-authentication")
+              path.includes("/passkey/")
             ) {
               authLogger.warn(
-                `[databaseHooks] Bloqueando bypass 4FA en ${path} para userId=${session.userId}: abortando creación de sesión.`,
+                `[databaseHooks] Bloqueando bypass 3FA/4FA en ${path} para userId=${session.userId}: abortando creación de sesión.`,
               );
+              if (APIErrorCtor) {
+                throw new APIErrorCtor("FORBIDDEN", {
+                  code: "STAFF_PASSKEY_FORBIDDEN",
+                  message:
+                    "Por política de seguridad, las cuentas de staff o administración deben iniciar sesión con correo, contraseña y código OTP.",
+                });
+              }
               return false;
             }
             return {

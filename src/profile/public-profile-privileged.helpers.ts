@@ -222,6 +222,13 @@ function buildAdminSection(
   };
 }
 
+const PRIVILEGED_STAFF_PORTALS = new Set<string>([
+  "fascia",
+  "console",
+  "superadmin",
+]);
+const PRIVILEGED_CONSOLE_PORTALS = new Set<string>(["console", "superadmin"]);
+
 export function buildPrivilegedSection(
   targetUser: unknown,
   requester: {
@@ -229,9 +236,17 @@ export function buildPrivilegedSection(
     role: string;
     subrol?: string | null;
     adminPermissions?: string[];
+    authPortal?: string;
   },
   isSerialized = false,
 ): OperationalSection | null {
+  if (
+    !requester.authPortal ||
+    !PRIVILEGED_STAFF_PORTALS.has(requester.authPortal)
+  ) {
+    return null;
+  }
+  const hasConsolePortal = PRIVILEGED_CONSOLE_PORTALS.has(requester.authPortal);
   const reqRole = (requester.role || "").toLowerCase();
   const reqSubrol = (requester.subrol || "").toLowerCase();
   const adminPermissions = Array.isArray(requester.adminPermissions)
@@ -240,7 +255,7 @@ export function buildPrivilegedSection(
 
   const rawTarget = (targetUser ?? {}) as Record<string, unknown>;
 
-  if (reqRole === "superadmin" || reqRole === "gerente") {
+  if (hasConsolePortal && (reqRole === "superadmin" || reqRole === "gerente")) {
     const u = extractUserData(rawTarget, {
       includeSalud: true,
       includeLegal: true,
@@ -250,7 +265,7 @@ export function buildPrivilegedSection(
 
   // H-06: Require explicit "users" or "*" permission (or a verified QR scan with operational permission)
   // before exposing administrative operational sections.
-  if (reqRole === "admin") {
+  if (hasConsolePortal && reqRole === "admin") {
     const hasUsersPerm =
       adminPermissions.includes("*") || adminPermissions.includes("users");
     const hasArphaPerm =

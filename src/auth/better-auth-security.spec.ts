@@ -31,6 +31,15 @@ import {
 } from "./login-otp-portals.helper";
 import { GestionGuard } from "../common/guards/gestion.guard";
 import { SuperAdminGuard } from "../common/guards/superadmin.guard";
+import {
+  isAdminOrSuperAdmin,
+  isStaffUser,
+} from "../cloudinary/cloudinary.utils";
+import {
+  canBypassSerializedToken,
+  isStaffRole,
+} from "../profile/public-profile-access.helpers";
+import { buildPrivilegedSection } from "../profile/public-profile-privileged.helpers";
 import { Reflector } from "@nestjs/core";
 import { ForbiddenException, type ExecutionContext } from "@nestjs/common";
 import { applyVerifiedCloudflareIp } from "../bootstrap/security";
@@ -261,6 +270,104 @@ describe("Better Auth Security & Quality Remediation Suite", () => {
         },
       );
       expect(staffPasskeyResult).toBe(false);
+    });
+
+    it("throws structured FORBIDDEN APIError for staff on any /passkey/* session creation while allowing standard member passkeys", async () => {
+      const findOne = jest
+        .fn()
+        .mockResolvedValueOnce({ role: "superadmin", subrol: null })
+        .mockResolvedValueOnce({ role: "gestor", subrol: "gestor_eventos" })
+        .mockResolvedValueOnce({ role: "user", subrol: null });
+
+      const mockDb = {
+        collection: jest.fn(() => ({ findOne })),
+      } as unknown as Db;
+      const logger = {
+        log: jest.fn(),
+        warn: jest.fn(),
+        error: jest.fn(),
+      } as unknown as Logger;
+
+      const hooks = createBetterAuthHooks(
+        mockDb,
+        logger,
+        undefined,
+        MockApiError,
+      );
+      const baseSession: BetterAuthSession = {
+        id: "s2",
+        token: "tok2",
+        expiresAt: new Date(),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        userId: "ba2",
+      };
+
+      await expect(
+        hooks.session.create.before(baseSession, {
+          path: "/passkey/verify-authentication",
+        }),
+      ).rejects.toThrow(MockApiError);
+
+      await expect(
+        hooks.session.create.before(baseSession, {
+          path: "/passkey/verify-registration",
+        }),
+      ).rejects.toThrow(MockApiError);
+
+      const standardMemberPasskey = await hooks.session.create.before(
+        baseSession,
+        {
+          path: "/passkey/verify-authentication",
+        },
+      );
+      expect(standardMemberPasskey).toEqual({
+        data: expect.objectContaining({
+          authPortal: "standard",
+        }) as BetterAuthSession,
+      });
+    });
+
+    it("enforces fail-closed authPortal isolation on Cloudinary and Public Profile staff privileges (PR.AA-01/PR.AA-02)", () => {
+      expect(isStaffUser("superadmin", null, "standard")).toBe(false);
+      expect(isStaffUser("superadmin", null, undefined)).toBe(false);
+      expect(isStaffUser("gestor", "gestor_eventos", "fascia")).toBe(true);
+      expect(isAdminOrSuperAdmin("superadmin", "standard")).toBe(false);
+      expect(isAdminOrSuperAdmin("superadmin", "fascia")).toBe(false);
+      expect(isAdminOrSuperAdmin("superadmin", "console")).toBe(true);
+      expect(isAdminOrSuperAdmin("superadmin", "superadmin")).toBe(true);
+
+      const standardSuperadmin = {
+        userId: "sa1",
+        email: "sa@bskmt.com",
+        role: "superadmin",
+        subrol: null,
+        betterAuthId: "ba-sa1",
+        authPortal: "standard",
+      };
+      expect(isStaffRole(standardSuperadmin)).toBe(false);
+      expect(canBypassSerializedToken(standardSuperadmin)).toBe(false);
+      expect(
+        buildPrivilegedSection(
+          { email: "member@gmail.com" },
+          standardSuperadmin,
+          true,
+        ),
+      ).toBeNull();
+
+      const consoleSuperadmin = {
+        ...standardSuperadmin,
+        authPortal: "console",
+      };
+      expect(isStaffRole(consoleSuperadmin)).toBe(true);
+      expect(canBypassSerializedToken(consoleSuperadmin)).toBe(true);
+      expect(
+        buildPrivilegedSection(
+          { email: "member@gmail.com" },
+          consoleSuperadmin,
+          true,
+        ),
+      ).not.toBeNull();
     });
   });
 

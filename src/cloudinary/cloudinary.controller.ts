@@ -166,9 +166,9 @@ export class CloudinaryController {
     @Body("publicId") publicIdBody: string | undefined,
     @Req() req: AuthenticatedRequest,
   ) {
-    if (!isStaffUser(req.user?.role, req.user?.subrol)) {
+    if (!isStaffUser(req.user?.role, req.user?.subrol, req.user?.authPortal)) {
       throw new ForbiddenException(
-        "No tienes permisos suficientes para eliminar archivos de Cloudinary. Operación restringida a Administradores.",
+        "No tienes permisos suficientes para eliminar archivos de Cloudinary. Operación restringida a sesiones administrativas/operativas (3FA/4FA).",
       );
     }
 
@@ -198,6 +198,7 @@ export class CloudinaryController {
     const userRole = req.user?.role;
     const isAdmin = isAdminOrSuperAdmin(
       typeof userRole === "string" ? userRole : undefined,
+      req.user?.authPortal,
     );
     const adminOnlyPrefixes = [
       "bskmt/documents/",

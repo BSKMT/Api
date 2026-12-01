@@ -14,8 +14,12 @@ export interface AuthenticatedRequest extends Request {
     userId?: string;
     role?: string;
     subrol?: string | null;
+    authPortal?: string;
   };
 }
+
+const STAFF_PORTALS = new Set<string>(["fascia", "console", "superadmin"]);
+const CONSOLE_PORTALS = new Set<string>(["console", "superadmin"]);
 
 export const RESTRICTED_CATALOG_FOLDERS: readonly CloudinaryFolder[] = [
   "products",
@@ -49,13 +53,23 @@ export const STAFF_ROLES: readonly string[] = [
 
 export const STAFF_SUBROLES: readonly string[] = Object.values(UserSubrole);
 
-export function isAdminOrSuperAdmin(role?: string): boolean {
-  if (!role) return false;
+export function isAdminOrSuperAdmin(
+  role?: string,
+  authPortal?: string,
+): boolean {
+  if (!role || !authPortal || !CONSOLE_PORTALS.has(authPortal)) return false;
   const normalized = role.toLowerCase().trim();
   return normalized === "admin" || normalized === "superadmin";
 }
 
-export function isStaffUser(role?: string, subrol?: string | null): boolean {
+export function isStaffUser(
+  role?: string,
+  subrol?: string | null,
+  authPortal?: string,
+): boolean {
+  if (!authPortal || !STAFF_PORTALS.has(authPortal)) {
+    return false;
+  }
   if (role) {
     const normalized = role.toLowerCase().trim();
     if (STAFF_ROLES.includes(normalized)) return true;
@@ -134,11 +148,11 @@ export function validateFileMagicBytes(
 
 export function assertFolderAccess(
   folder: CloudinaryFolder,
-  user?: { role?: string; subrol?: string | null },
+  user?: { role?: string; subrol?: string | null; authPortal?: string },
 ): void {
   if (
     RESTRICTED_CATALOG_FOLDERS.includes(folder) &&
-    !isStaffUser(user?.role, user?.subrol)
+    !isStaffUser(user?.role, user?.subrol, user?.authPortal)
   ) {
     throw new ForbiddenException(
       `No tienes permisos para subir archivos a la carpeta '${folder}'. Las subidas de usuarios estándar se restringen a 'avatars' y 'garage'.`,
@@ -177,7 +191,7 @@ export function buildTagsAndMetadata(
 
 export function validateSignatureParams(
   rawParams: Record<string, unknown>,
-  user?: { role?: string; subrol?: string | null },
+  user?: { role?: string; subrol?: string | null; authPortal?: string },
 ): Record<string, unknown> {
   const filtered: Record<string, unknown> = {};
 

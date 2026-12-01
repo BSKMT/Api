@@ -27,9 +27,23 @@ export interface AuthenticatedRequestUser {
   subrol?: string | null;
   adminPermissions?: string[];
   betterAuthId: string;
+  authPortal?: string;
 }
 
+const STAFF_ALLOWED_PORTALS = new Set<string>([
+  "fascia",
+  "console",
+  "superadmin",
+]);
+const CONSOLE_ALLOWED_PORTALS = new Set<string>(["console", "superadmin"]);
+
 export function isStaffRole(requester: AuthenticatedRequestUser): boolean {
+  if (
+    !requester.authPortal ||
+    !STAFF_ALLOWED_PORTALS.has(requester.authPortal)
+  ) {
+    return false;
+  }
   const requesterRole = (requester.role || "").toLowerCase();
   return (
     requesterRole === "superadmin" ||
@@ -68,6 +82,12 @@ export async function validateRequesterAccess(
 export function canBypassSerializedToken(
   requester: AuthenticatedRequestUser,
 ): boolean {
+  if (
+    !requester.authPortal ||
+    !CONSOLE_ALLOWED_PORTALS.has(requester.authPortal)
+  ) {
+    return false;
+  }
   const requesterRole = (requester.role || "").toLowerCase();
   if (requesterRole === "superadmin") {
     return true;
