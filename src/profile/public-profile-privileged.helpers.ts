@@ -171,6 +171,7 @@ function buildAdminSection(
   u: UserProfileData,
   targetUser: Record<string, unknown>,
   adminPermissions: string[],
+  roleLabel = "Administrador de Consola BSK",
 ): OperationalSection {
   const hasArphaPerm =
     adminPermissions.includes("*") ||
@@ -179,7 +180,7 @@ function buildAdminSection(
 
   return {
     scope: "admin",
-    roleLabel: "Administrador de Consola BSK",
+    roleLabel,
     data: {
       identidad: {
         nombreCompleto: u.fullName,
@@ -280,6 +281,59 @@ export function buildPrivilegedSection(
       includeLegal: false,
     });
     return buildAdminSection(u, rawTarget, adminPermissions);
+  }
+
+  // PR.AA-05: Admin/superadmin sessions on 3FA Fascia ("Modo Campo") retain operational
+  // QR-scan visibility (strictly requiring a physical serialized QR token and excluding
+  // 4FA Console residential/legal/full-medical audit sections).
+  if (
+    requester.authPortal === "fascia" &&
+    isSerialized &&
+    (reqRole === "superadmin" || reqRole === "gerente" || reqRole === "admin")
+  ) {
+    if (reqRole === "superadmin" || reqRole === "gerente") {
+      const u = extractUserData(rawTarget, {
+        includeSalud: true,
+        includeLegal: false,
+      });
+      return buildAdminSection(
+        u,
+        rawTarget,
+        ["*"],
+        "Gerencia en Campo (Modo Fascia 3FA)",
+      );
+    }
+
+    const FASCIA_OPS_PERMS = new Set([
+      "*",
+      "users",
+      "arpha",
+      "events",
+      "courses",
+      "store",
+      "membership",
+      "support",
+    ]);
+    const hasAnyOpsPerm = adminPermissions.some((p) =>
+      FASCIA_OPS_PERMS.has(p.toLowerCase()),
+    );
+    if (hasAnyOpsPerm) {
+      const hasArphaPerm =
+        adminPermissions.includes("*") ||
+        adminPermissions.includes("arpha") ||
+        adminPermissions.includes("events");
+      const u = extractUserData(rawTarget, {
+        includeSalud: hasArphaPerm,
+        includeLegal: false,
+      });
+      return buildAdminSection(
+        u,
+        rawTarget,
+        adminPermissions,
+        "Administrador en Campo (Modo Fascia 3FA)",
+      );
+    }
+    // If admin has no explicit adminPermissions, fall through to subrol check (or fail closed)
   }
 
   // H-06: Gestor staff MUST present a scanned serialized QR token before decrypting

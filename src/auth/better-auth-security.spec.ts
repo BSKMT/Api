@@ -366,8 +366,62 @@ describe("Better Auth Security & Quality Remediation Suite", () => {
           { email: "member@gmail.com" },
           consoleSuperadmin,
           true,
+        )?.scope,
+      ).toBe("superadmin");
+
+      const fasciaSuperadmin = {
+        ...standardSuperadmin,
+        authPortal: "fascia",
+      };
+      expect(isStaffRole(fasciaSuperadmin)).toBe(true);
+      expect(canBypassSerializedToken(fasciaSuperadmin)).toBe(false);
+      // 3FA Fascia requires a physical serialized QR scan and stays scoped below 4FA 360° audit
+      expect(
+        buildPrivilegedSection(
+          { email: "member@gmail.com" },
+          fasciaSuperadmin,
+          false,
         ),
-      ).not.toBeNull();
+      ).toBeNull();
+      const fasciaFieldSection = buildPrivilegedSection(
+        { email: "member@gmail.com" },
+        fasciaSuperadmin,
+        true,
+      );
+      expect(fasciaFieldSection).not.toBeNull();
+      expect(fasciaFieldSection?.scope).toBe("admin");
+      expect(fasciaFieldSection?.roleLabel).toContain("Modo Fascia 3FA");
+      expect(fasciaFieldSection?.data).not.toHaveProperty(
+        "contactoYResidencia",
+      );
+      expect(fasciaFieldSection?.data).not.toHaveProperty("documentacionLegal");
+
+      const fasciaAdminEmpty = {
+        userId: "a0",
+        role: "admin",
+        subrol: null,
+        adminPermissions: [],
+        authPortal: "fascia",
+      };
+      expect(
+        buildPrivilegedSection(
+          { email: "member@gmail.com" },
+          fasciaAdminEmpty,
+          true,
+        ),
+      ).toBeNull();
+
+      const fasciaAdminEvents = {
+        ...fasciaAdminEmpty,
+        adminPermissions: ["events"],
+      };
+      expect(
+        buildPrivilegedSection(
+          { email: "member@gmail.com" },
+          fasciaAdminEvents,
+          true,
+        )?.roleLabel,
+      ).toContain("Modo Fascia 3FA");
     });
   });
 
