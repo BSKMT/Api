@@ -167,16 +167,21 @@ function buildSuperadminSection(
   };
 }
 
+function hasArphaPermission(adminPermissions: string[]): boolean {
+  return (
+    adminPermissions.includes("*") ||
+    adminPermissions.includes("arpha") ||
+    adminPermissions.includes("events")
+  );
+}
+
 function buildAdminSection(
   u: UserProfileData,
   targetUser: Record<string, unknown>,
   adminPermissions: string[],
   roleLabel = "Administrador de Consola BSK",
 ): OperationalSection {
-  const hasArphaPerm =
-    adminPermissions.includes("*") ||
-    adminPermissions.includes("arpha") ||
-    adminPermissions.includes("events");
+  const hasArphaPerm = hasArphaPermission(adminPermissions);
 
   return {
     scope: "admin",
@@ -229,6 +234,116 @@ const PRIVILEGED_STAFF_PORTALS = new Set<string>([
   "superadmin",
 ]);
 const PRIVILEGED_CONSOLE_PORTALS = new Set<string>(["console", "superadmin"]);
+const PRIVILEGED_CONSOLE_ROLES = new Set<string>([
+  "superadmin",
+  "gerente",
+  "admin",
+]);
+const FASCIA_OPS_PERMS = new Set<string>([
+  "*",
+  "users",
+  "arpha",
+  "events",
+  "courses",
+  "store",
+  "membership",
+  "support",
+]);
+
+function buildConsolePrivilegedSection(
+  rawTarget: Record<string, unknown>,
+  reqRole: string,
+  adminPermissions: string[],
+  isSerialized: boolean,
+): OperationalSection | null {
+  if (reqRole === "superadmin" || reqRole === "gerente") {
+    const u = extractUserData(rawTarget, {
+      includeSalud: true,
+      includeLegal: true,
+    });
+    return buildSuperadminSection(u, rawTarget);
+  }
+
+  // H-06: Require explicit "users" or "*" permission (or a verified QR scan with operational permission)
+  // before exposing administrative operational sections.
+  const hasUsersPerm =
+    adminPermissions.includes("*") || adminPermissions.includes("users");
+  const hasArphaPerm = hasArphaPermission(adminPermissions);
+  if (!hasUsersPerm && !(isSerialized && hasArphaPerm)) {
+    return null;
+  }
+  const u = extractUserData(rawTarget, {
+    includeSalud: hasArphaPerm,
+    includeLegal: false,
+  });
+  return buildAdminSection(u, rawTarget, adminPermissions);
+}
+
+function buildFasciaAdminSection(
+  rawTarget: Record<string, unknown>,
+  reqRole: string,
+  adminPermissions: string[],
+): OperationalSection | null {
+  if (reqRole === "superadmin" || reqRole === "gerente") {
+    const u = extractUserData(rawTarget, {
+      includeSalud: true,
+      includeLegal: false,
+    });
+    return buildAdminSection(
+      u,
+      rawTarget,
+      ["*"],
+      "Gerencia en Campo (Modo Fascia 3FA)",
+    );
+  }
+
+  if (reqRole !== "admin") {
+    return null;
+  }
+
+  const hasAnyOpsPerm = adminPermissions.some((p) =>
+    FASCIA_OPS_PERMS.has(p.toLowerCase()),
+  );
+  if (!hasAnyOpsPerm) {
+    return null;
+  }
+
+  const u = extractUserData(rawTarget, {
+    includeSalud: hasArphaPermission(adminPermissions),
+    includeLegal: false,
+  });
+  return buildAdminSection(
+    u,
+    rawTarget,
+    adminPermissions,
+    "Administrador en Campo (Modo Fascia 3FA)",
+  );
+}
+
+function buildGestorSectionIfSerialized(
+  rawTarget: Record<string, unknown>,
+  reqRole: string,
+  reqSubrol: string,
+  isSerialized: boolean,
+): OperationalSection | null {
+  // H-06: Gestor staff MUST present a scanned serialized QR token before decrypting
+  // medical records or exposing home/dispatch addresses.
+  if (!isSerialized || (reqRole !== "gestor" && !reqSubrol)) {
+    return null;
+  }
+  const needsSalud = reqSubrol.includes("arpha");
+  const needsLegal =
+    reqSubrol.includes("evento") ||
+    reqSubrol === "gestor_campo" ||
+    reqSubrol.includes("curso") ||
+    reqRole === "event-manager" ||
+    reqRole === "road-captain";
+  const u = extractUserData(rawTarget, {
+    includeSalud: needsSalud,
+    includeLegal: needsLegal,
+  });
+  return buildGestorOperationalSection(u, rawTarget, reqRole, reqSubrol);
+}
 
 export function buildPrivilegedSection(
   targetUser: unknown,
@@ -248,114 +363,40 @@ export function buildPrivilegedSection(
     return null;
   }
   const hasConsolePortal = PRIVILEGED_CONSOLE_PORTALS.has(requester.authPortal);
-  const reqRole = (requester.role || "").toLowerCase();
-  const reqSubrol = (requester.subrol || "").toLowerCase();
+  const reqRole = (requester.role ?? "").toLowerCase();
+  const reqSubrol = (requester.subrol ?? "").toLowerCase();
   const adminPermissions = Array.isArray(requester.adminPermissions)
     ? requester.adminPermissions
     : [];
-
   const rawTarget = (targetUser ?? {}) as Record<string, unknown>;
 
-  if (hasConsolePortal && (reqRole === "superadmin" || reqRole === "gerente")) {
-    const u = extractUserData(rawTarget, {
-      includeSalud: true,
-      includeLegal: true,
-    });
-    return buildSuperadminSection(u, rawTarget);
-  }
-
-  // H-06: Require explicit "users" or "*" permission (or a verified QR scan with operational permission)
-  // before exposing administrative operational sections.
-  if (hasConsolePortal && reqRole === "admin") {
-    const hasUsersPerm =
-      adminPermissions.includes("*") || adminPermissions.includes("users");
-    const hasArphaPerm =
-      adminPermissions.includes("*") ||
-      adminPermissions.includes("arpha") ||
-      adminPermissions.includes("events");
-    if (!hasUsersPerm && !(isSerialized && hasArphaPerm)) {
-      return null;
-    }
-    const u = extractUserData(rawTarget, {
-      includeSalud: hasArphaPerm,
-      includeLegal: false,
-    });
-    return buildAdminSection(u, rawTarget, adminPermissions);
+  if (hasConsolePortal && PRIVILEGED_CONSOLE_ROLES.has(reqRole)) {
+    return buildConsolePrivilegedSection(
+      rawTarget,
+      reqRole,
+      adminPermissions,
+      isSerialized,
+    );
   }
 
   // PR.AA-05: Admin/superadmin sessions on 3FA Fascia ("Modo Campo") retain operational
   // QR-scan visibility (strictly requiring a physical serialized QR token and excluding
   // 4FA Console residential/legal/full-medical audit sections).
-  if (
-    requester.authPortal === "fascia" &&
-    isSerialized &&
-    (reqRole === "superadmin" || reqRole === "gerente" || reqRole === "admin")
-  ) {
-    if (reqRole === "superadmin" || reqRole === "gerente") {
-      const u = extractUserData(rawTarget, {
-        includeSalud: true,
-        includeLegal: false,
-      });
-      return buildAdminSection(
-        u,
-        rawTarget,
-        ["*"],
-        "Gerencia en Campo (Modo Fascia 3FA)",
-      );
-    }
-
-    const FASCIA_OPS_PERMS = new Set([
-      "*",
-      "users",
-      "arpha",
-      "events",
-      "courses",
-      "store",
-      "membership",
-      "support",
-    ]);
-    const hasAnyOpsPerm = adminPermissions.some((p) =>
-      FASCIA_OPS_PERMS.has(p.toLowerCase()),
+  if (requester.authPortal === "fascia" && isSerialized) {
+    const fasciaAdminSection = buildFasciaAdminSection(
+      rawTarget,
+      reqRole,
+      adminPermissions,
     );
-    if (hasAnyOpsPerm) {
-      const hasArphaPerm =
-        adminPermissions.includes("*") ||
-        adminPermissions.includes("arpha") ||
-        adminPermissions.includes("events");
-      const u = extractUserData(rawTarget, {
-        includeSalud: hasArphaPerm,
-        includeLegal: false,
-      });
-      return buildAdminSection(
-        u,
-        rawTarget,
-        adminPermissions,
-        "Administrador en Campo (Modo Fascia 3FA)",
-      );
+    if (fasciaAdminSection) {
+      return fasciaAdminSection;
     }
-    // If admin has no explicit adminPermissions, fall through to subrol check (or fail closed)
   }
 
-  // H-06: Gestor staff MUST present a scanned serialized QR token before decrypting
-  // medical records or exposing home/dispatch addresses.
-  const isGestor = reqRole === "gestor" || Boolean(reqSubrol);
-  if (isGestor) {
-    if (!isSerialized) {
-      return null;
-    }
-    const needsSalud = reqSubrol.includes("arpha");
-    const needsLegal =
-      reqSubrol.includes("evento") ||
-      reqSubrol === "gestor_campo" ||
-      reqSubrol.includes("curso") ||
-      reqRole === "event-manager" ||
-      reqRole === "road-captain";
-    const u = extractUserData(rawTarget, {
-      includeSalud: needsSalud,
-      includeLegal: needsLegal,
-    });
-    return buildGestorOperationalSection(u, rawTarget, reqRole, reqSubrol);
-  }
-
-  return null;
+  return buildGestorSectionIfSerialized(
+    rawTarget,
+    reqRole,
+    reqSubrol,
+    isSerialized,
+  );
 }
