@@ -88,10 +88,11 @@ export function evaluateBirthDateCheck(
   officialDob: string | null,
 ): CheckOutcome {
   if (!officialDob) return "not_provided";
-  if (!declaredDob) return "auto_filled";
-  return toIsoDate(declaredDob) === toIsoDate(officialDob)
-    ? "match"
-    : "mismatch";
+  if (!declaredDob) return "mismatch";
+  const declaredIso = toIsoDate(declaredDob);
+  const officialIso = toIsoDate(officialDob);
+  if (!declaredIso || !officialIso) return "mismatch";
+  return declaredIso === officialIso ? "match" : "mismatch";
 }
 
 export function evaluateGenderCheck(
@@ -185,24 +186,8 @@ export function collectFailures(
   return failures;
 }
 
-export function buildFailureMessage(failures: string[]): string {
-  const parts: string[] = [];
-  if (failures.includes("names")) {
-    parts.push("los nombres no coinciden con el registro oficial");
-  }
-  if (failures.includes("birthDate")) {
-    parts.push("la fecha de nacimiento no coincide con el registro oficial");
-  }
-  if (failures.includes("gender")) {
-    parts.push("el genero no coincide con el registro oficial");
-  }
-  if (failures.includes("documentStatus")) {
-    parts.push("tu documento no se encuentra vigente ante Migracion Colombia");
-  }
-  if (failures.includes("notAlive")) {
-    parts.push("el registro oficial no permite completar la verificacion");
-  }
-  return `No pudimos confirmar tu identidad porque ${parts.join(" y ")}. Corrige los datos en tu perfil e intenta de nuevo.`;
+export function buildFailureMessage(_failures: string[]): string {
+  return "No pudimos confirmar tu identidad porque los datos registrados en tu perfil no coinciden con el registro oficial. Verifica tu nombre completo, fecha de nacimiento, género y documento e intenta de nuevo.";
 }
 
 /**

@@ -14,13 +14,17 @@ import {
   parseBoldWebhookEvent,
   findWebhookTransactionDetailed,
   markPaymentWebhookSeen,
-  recordWebhookEvent,
   mapBoldStatus,
   isAmountMismatch,
-  applyWebhookStatusUpdate,
 } from "./payments-webhook.helpers";
 import { syncWithBoldHelper } from "./payments-sync.helpers";
-import { parseBoldWebhookJson, recordBoldVoidedAudit } from "./bold.helpers";
+import {
+  buildBoldWebhookDedupFilter,
+  buildBoldWebhookEventRecord,
+  getAllowedPredecessorBoldStatuses,
+  parseBoldWebhookJson,
+  recordBoldVoidedAudit,
+} from "./bold.helpers";
 
 export interface PaymentStatusDeps {
   transactionModel: Model<TransactionDocument>;
@@ -28,7 +32,7 @@ export interface PaymentStatusDeps {
   kvCache: KvCacheService;
   logger: Logger;
   auditService?: SecurityAuditService;
-  linkPaymentByPurpose: (transaction: TransactionDocument) => Promise<void>;
+  linkPaymentByPurpose: (transaction: TransactionDocument) => Promise<boolean>;
   processAlegraInvoicing: (transaction: TransactionDocument) => Promise<void>;
   delegateMembershipWebhook?: (
     event: Record<string, unknown>,
@@ -112,18 +116,60 @@ async function applyPostStatusChangeEffects(
     return;
   }
 
-  if (!transaction.benefitGranted) {
-    const claim = await deps.transactionModel.updateOne(
-      { _id: transaction._id, benefitGranted: false },
-      { $set: { benefitGranted: true } },
-    );
-    if (claim.modifiedCount === 0) {
-      return;
-    }
-    transaction.benefitGranted = true;
+  if (transaction.benefitGranted) {
+    return;
   }
-  await deps.linkPaymentByPurpose(transaction);
+
+  const claim = await deps.transactionModel.updateOne(
+    { _id: transaction._id, benefitGranted: false },
+    { $set: { benefitGranted: true } },
+  );
+  if (claim.modifiedCount === 0) {
+    return;
+  }
+  transaction.benefitGranted = true;
+
+  const linked = await deps.linkPaymentByPurpose(transaction);
+  if (!linked) {
+    return;
+  }
   await deps.processAlegraInvoicing(transaction);
+}
+
+async function appendAuditWebhookEvent(
+  transactionModel: Model<TransactionDocument>,
+  transaction: TransactionDocument,
+  parsed: ParsedBoldWebhookEvent,
+  webhookEvent: ReturnType<typeof buildBoldWebhookEventRecord>,
+  dedupFilter: Record<string, unknown>,
+): Promise<void> {
+  const update: Record<string, unknown> = {
+    $push: { webhookEvents: webhookEvent },
+  };
+  if (parsed.paymentId && !transaction.boldPaymentId) {
+    update.$set = { boldPaymentId: parsed.paymentId };
+  }
+  await transactionModel.findOneAndUpdate(
+    { _id: transaction._id, ...dedupFilter },
+    update,
+    { new: true },
+  );
+}
+
+function buildWebhookTransitionSetFields(
+  transaction: TransactionDocument,
+  parsed: ParsedBoldWebhookEvent,
+  statusFromEvent: string,
+): Record<string, unknown> {
+  const setFields: Record<string, unknown> = { status: statusFromEvent };
+  if (parsed.paymentId && !transaction.boldPaymentId) {
+    setFields.boldPaymentId = parsed.paymentId;
+  }
+  if (statusFromEvent === "APPROVED") {
+    if (parsed.paymentMethod) setFields.paymentMethod = parsed.paymentMethod;
+    if (parsed.payerEmail) setFields.payerEmail = parsed.payerEmail;
+  }
+  return setFields;
 }
 
 export async function handleWebhookHelper(
@@ -161,44 +207,93 @@ export async function handleWebhookHelper(
   }
 
   const transaction = lookup.transaction;
-  recordWebhookEvent(transaction, event, parsed);
-
+  const webhookEvent = buildBoldWebhookEventRecord(event, parsed);
+  const dedupFilter = buildBoldWebhookDedupFilter(parsed);
   const statusFromEvent = mapBoldStatus(parsed.eventType);
+
   if (isAmountMismatch(deps.logger, transaction, parsed, statusFromEvent)) {
-    await transaction.save();
+    await appendAuditWebhookEvent(
+      deps.transactionModel,
+      transaction,
+      parsed,
+      webhookEvent,
+      dedupFilter,
+    );
     await markPaymentWebhookSeen(deps.kvCache, parsed);
     return;
   }
 
-  const previousStatus = transaction.status;
-  const didChange = applyWebhookStatusUpdate(
-    deps.logger,
+  const allowedPredecessors = statusFromEvent
+    ? getAllowedPredecessorBoldStatuses(statusFromEvent)
+    : [];
+
+  if (!statusFromEvent || allowedPredecessors.length === 0) {
+    await appendAuditWebhookEvent(
+      deps.transactionModel,
+      transaction,
+      parsed,
+      webhookEvent,
+      dedupFilter,
+    );
+    await markPaymentWebhookSeen(deps.kvCache, parsed);
+    deps.logger.log(
+      `Audit-only or unhandled webhook event type: ${parsed.eventType} for ref ${maskReference(parsed.referenceId ?? transaction.reference)}`,
+    );
+    return;
+  }
+
+  const setFields = buildWebhookTransitionSetFields(
     transaction,
     parsed,
     statusFromEvent,
   );
-  await transaction.save();
+
+  const prior = await deps.transactionModel.findOneAndUpdate(
+    {
+      _id: transaction._id,
+      status: { $in: allowedPredecessors },
+      ...dedupFilter,
+    },
+    {
+      $set: setFields,
+      $push: { webhookEvents: webhookEvent },
+    },
+    { new: false },
+  );
+
+  if (!prior) {
+    await appendAuditWebhookEvent(
+      deps.transactionModel,
+      transaction,
+      parsed,
+      webhookEvent,
+      dedupFilter,
+    );
+    await markPaymentWebhookSeen(deps.kvCache, parsed);
+    deps.logger.warn(
+      `Atomic transition skipped (duplicate or invalid predecessor) for ${statusFromEvent} on ref ${maskReference(parsed.referenceId ?? transaction.reference)}`,
+    );
+    return;
+  }
+
+  Object.assign(transaction, setFields);
+
   // L-05: Mark webhook seen in KV only AFTER DB persistence succeeds.
   await markPaymentWebhookSeen(deps.kvCache, parsed);
-
-  if (didChange) {
-    await deps.kvCache
-      .delete(`pay:status:${transaction.userId}:${transaction.reference}`, true)
-      .catch(() => {});
-  }
+  await deps.kvCache
+    .delete(`pay:status:${transaction.userId}:${transaction.reference}`, true)
+    .catch(() => {});
 
   deps.logger.log(
     `Webhook processed: ${parsed.eventType} for ref ${maskReference(parsed.referenceId ?? transaction.reference)}`,
   );
 
-  if (didChange) {
-    await applyPostStatusChangeEffects(
-      deps,
-      transaction,
-      previousStatus,
-      statusFromEvent,
-    );
-  }
+  await applyPostStatusChangeEffects(
+    deps,
+    transaction,
+    prior.status,
+    statusFromEvent,
+  );
 }
 
 export async function getTransactionStatusHelper(

@@ -1,9 +1,20 @@
-import { BadRequestException, Logger, NotFoundException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ConflictException,
+  Logger,
+  NotFoundException,
+} from "@nestjs/common";
 import { Model } from "mongoose";
 import { OrderDocument, OrderStatus } from "./schemas/order.schema";
 import { ProductDocument } from "./schemas/product.schema";
+import type { TransactionDocument } from "../payments/schemas/transaction.schema";
+import type { KvCacheService } from "../kv/kv-cache.service";
 import { CreateOrderDto } from "./dto/create-order.dto";
-import { maskAmount, maskUserId } from "../common/utils/log-redact.util";
+import {
+  maskAmount,
+  maskUserId,
+  sanitizeForLog,
+} from "../common/utils/log-redact.util";
 import {
   isShopMember,
   generateOrderNumber,
@@ -12,13 +23,40 @@ import {
   restoreOrderStock,
 } from "./shop.helpers";
 
+const SHOP_ORDER_LOCK_TTL_SECONDS = 60;
+const SHOP_ORDER_LOCK_WINDOW_MS = 15_000;
+
+async function voidPendingShopTransactions(
+  transactionModel: Model<TransactionDocument> | undefined,
+  orderNumber: string,
+  logger: Logger,
+): Promise<void> {
+  if (!transactionModel) return;
+  try {
+    await transactionModel.updateMany(
+      {
+        purpose: "shop",
+        relatedReference: orderNumber,
+        status: "PENDING",
+      },
+      { $set: { status: "VOIDED" } },
+    );
+  } catch (err: unknown) {
+    logger.warn(
+      `Failed to void pending Bold transactions for cancelled order=${sanitizeForLog(orderNumber)}: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
+    );
+  }
+}
+
 export async function cancelPendingOrdersOlderThan(
   orderModel: Model<OrderDocument>,
   productModel: Model<ProductDocument>,
   cutoff: Date,
   userId?: string,
   logger?: Logger,
+  transactionModel?: Model<TransactionDocument>,
 ): Promise<number> {
+  const log = logger ?? new Logger("ShopOrderHelpers");
   const filter: Record<string, unknown> = {
     status: OrderStatus.PENDING,
     createdAt: { $lt: cutoff },
@@ -37,8 +75,13 @@ export async function cancelPendingOrdersOlderThan(
         await restoreOrderStock(
           productModel,
           updated,
-          logger ?? new Logger("ShopOrderHelpers"),
+          log,
           updated.orderNumber,
+        );
+        await voidPendingShopTransactions(
+          transactionModel,
+          updated.orderNumber,
+          log,
         );
         return 1;
       }
@@ -55,64 +98,99 @@ export async function executeCreateOrder(
   dto: CreateOrderDto,
   membershipLevel: string | null,
   logger: Logger,
+  kvCache?: KvCacheService,
+  transactionModel?: Model<TransactionDocument>,
 ) {
   if (!dto.items || dto.items.length === 0) {
     throw new BadRequestException("El pedido debe tener al menos un item");
   }
 
-  const cutoff = new Date(Date.now() - 60 * 60 * 1000);
-  await cancelPendingOrdersOlderThan(
-    orderModel,
-    productModel,
-    cutoff,
-    userId,
-    logger,
-  );
-
-  const pendingOrdersCount = await orderModel.countDocuments({
-    userId,
-    status: OrderStatus.PENDING,
-  });
-  if (pendingOrdersCount >= 3) {
-    throw new BadRequestException(
-      "Tienes pedidos pendientes de pago. Completa o cancela tus pedidos anteriores antes de crear uno nuevo.",
-    );
+  // HIGH-03: Serialize concurrent order creation per user to close the 3-pending-order TOCTOU window.
+  const lockKey = `lock:shop-order:${userId}`;
+  if (kvCache) {
+    const existingLock = await kvCache
+      .get<{ expiresAt: number }>(lockKey, true)
+      .catch(() => null);
+    if (existingLock && existingLock.expiresAt > Date.now()) {
+      throw new ConflictException(
+        "Ya tienes un pedido en proceso. Intenta nuevamente en unos segundos.",
+      );
+    }
+    await kvCache
+      .set(
+        lockKey,
+        { expiresAt: Date.now() + SHOP_ORDER_LOCK_WINDOW_MS },
+        SHOP_ORDER_LOCK_TTL_SECONDS,
+        true,
+      )
+      .catch(() => {});
   }
 
-  const isMember = isShopMember(membershipLevel);
-  const { total, publicTotal, memberDiscount, orderItems } =
-    await processOrderItems(productModel, dto.items, isMember);
-
-  const orderNumber = generateOrderNumber();
-  const order = new orderModel({
-    userId,
-    orderNumber,
-    items: orderItems,
-    total,
-    memberDiscount,
-    status: total === 0 ? OrderStatus.PAID : OrderStatus.PENDING,
-    shippingAddress: dto.shippingAddress ?? null,
-  });
-
-  let saved: OrderDocument;
   try {
-    saved = await order.save();
-  } catch (err) {
-    await rollbackStock(productModel, orderItems);
-    throw err;
+    const cutoff = new Date(Date.now() - 60 * 60 * 1000);
+    await cancelPendingOrdersOlderThan(
+      orderModel,
+      productModel,
+      cutoff,
+      userId,
+      logger,
+      transactionModel,
+    );
+
+    const pendingOrdersCount = await orderModel.countDocuments({
+      userId,
+      status: OrderStatus.PENDING,
+    });
+    if (pendingOrdersCount >= 3) {
+      throw new BadRequestException(
+        "Tienes pedidos pendientes de pago. Completa o cancela tus pedidos anteriores antes de crear uno nuevo.",
+      );
+    }
+
+    const isMember = isShopMember(membershipLevel);
+    const { total, publicTotal, memberDiscount, orderItems } =
+      await processOrderItems(productModel, dto.items, isMember);
+
+    if (!Number.isFinite(total) || total < 0) {
+      await rollbackStock(productModel, orderItems);
+      throw new BadRequestException("Total de pedido inválido");
+    }
+
+    const orderNumber = generateOrderNumber();
+    const order = new orderModel({
+      userId,
+      orderNumber,
+      items: orderItems,
+      total,
+      memberDiscount,
+      status: total === 0 ? OrderStatus.PAID : OrderStatus.PENDING,
+      shippingAddress: dto.shippingAddress ?? null,
+    });
+
+    let saved: OrderDocument;
+    try {
+      saved = await order.save();
+    } catch (err) {
+      await rollbackStock(productModel, orderItems);
+      throw err;
+    }
+
+    logger.log(
+      `Order created: ${orderNumber} user=${maskUserId(userId)} total=${maskAmount(total)} publicTotal=${maskAmount(publicTotal)} discount=${maskAmount(memberDiscount)} member=${isMember}`,
+    );
+
+    return {
+      orderNumber: saved.orderNumber,
+      total: saved.total,
+      memberDiscount: saved.memberDiscount,
+      status: saved.status,
+      requiresPayment: saved.status === OrderStatus.PENDING,
+    };
+  } finally {
+    if (kvCache) {
+      await kvCache.delete(lockKey, true).catch(() => {});
+    }
   }
-
-  logger.log(
-    `Order created: ${orderNumber} user=${maskUserId(userId)} total=${maskAmount(total)} publicTotal=${maskAmount(publicTotal)} discount=${maskAmount(memberDiscount)} member=${isMember}`,
-  );
-
-  return {
-    orderNumber: saved.orderNumber,
-    total: saved.total,
-    memberDiscount: saved.memberDiscount,
-    status: saved.status,
-    requiresPayment: saved.status === OrderStatus.PENDING,
-  };
 }
 
 export async function executeCancelOrder(
@@ -121,6 +199,7 @@ export async function executeCancelOrder(
   userId: string,
   orderNumber: string,
   logger: Logger,
+  transactionModel?: Model<TransactionDocument>,
 ): Promise<{ message: string }> {
   const order = await orderModel.findOneAndUpdate(
     { userId, orderNumber, status: OrderStatus.PENDING },
@@ -142,7 +221,10 @@ export async function executeCancelOrder(
   }
 
   await restoreOrderStock(productModel, order, logger, orderNumber);
-  logger.log(`Order cancelled: ${orderNumber} user=${userId}`);
+  await voidPendingShopTransactions(transactionModel, orderNumber, logger);
+  logger.log(
+    `Order cancelled: ${sanitizeForLog(orderNumber)} user=${maskUserId(userId)}`,
+  );
 
   return { message: "Pedido cancelado exitosamente" };
 }

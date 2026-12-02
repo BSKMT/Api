@@ -14,26 +14,29 @@ export async function buildUserDataExport(
   if (!user) throw new NotFoundException("Usuario no encontrado");
 
   let authData: Record<string, unknown> | null = null;
-  try {
-    const db = getMongoDb();
-    const idFilters: Record<string, unknown>[] = [{ id: user.betterAuthId }];
-    if (user.betterAuthId && ObjectId.isValid(user.betterAuthId)) {
-      idFilters.push({ _id: new ObjectId(user.betterAuthId) });
+  const betterAuthId = user.betterAuthId?.trim();
+  if (betterAuthId) {
+    try {
+      const db = getMongoDb();
+      const idFilters: Record<string, unknown>[] = [{ id: betterAuthId }];
+      if (ObjectId.isValid(betterAuthId)) {
+        idFilters.push({ _id: new ObjectId(betterAuthId) });
+      }
+      const betterAuthUser = await db
+        .collection("user")
+        .findOne({ $or: idFilters });
+      if (betterAuthUser) {
+        authData = {
+          id: betterAuthUser.id,
+          email: betterAuthUser.email,
+          emailVerified: betterAuthUser.emailVerified,
+          name: betterAuthUser.name,
+          createdAt: betterAuthUser.createdAt,
+        };
+      }
+    } catch {
+      // ignore
     }
-    const betterAuthUser = await db
-      .collection("user")
-      .findOne({ $or: idFilters });
-    if (betterAuthUser) {
-      authData = {
-        id: betterAuthUser.id,
-        email: betterAuthUser.email,
-        emailVerified: betterAuthUser.emailVerified,
-        name: betterAuthUser.name,
-        createdAt: betterAuthUser.createdAt,
-      };
-    }
-  } catch {
-    // ignore
   }
 
   return {

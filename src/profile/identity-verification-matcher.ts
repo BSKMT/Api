@@ -48,6 +48,18 @@ export const REQUIRES_EXPEDITION_DATE: Record<VerifikDocumentType, boolean> = {
 };
 
 export const NAME_SIMILARITY_THRESHOLD = 0.75;
+const MAX_DECLARED_NAME_LENGTH = 100;
+const MAX_DECLARED_NAME_TOKENS = 6;
+const MIN_TOKEN_DICE_SIMILARITY = 0.6;
+const SPANISH_NAME_PARTICLES = new Set([
+  "DE",
+  "DEL",
+  "LA",
+  "LAS",
+  "LOS",
+  "Y",
+  "E",
+]);
 
 export function asString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -113,21 +125,72 @@ export function diceCoefficient(a: string, b: string): number {
   return (2 * intersections) / (a.length - 1 + b.length - 1);
 }
 
+function extractMeaningfulTokens(tokens: string[]): string[] {
+  return tokens.filter((t) => t.length >= 2 && !SPANISH_NAME_PARTICLES.has(t));
+}
+
+function subsetCoversCoreName(tokensA: string[], tokensB: string[]): boolean {
+  const setB = new Set(tokensB);
+  if (!tokensA.every((t) => setB.has(t))) {
+    return false;
+  }
+
+  const meaningfulA = extractMeaningfulTokens(tokensA);
+  if (new Set(meaningfulA).size < 2) {
+    return false;
+  }
+
+  if (tokensB.length >= 4) {
+    const splitIdx = Math.floor(tokensB.length / 2);
+    const firstHalf = new Set(tokensB.slice(0, splitIdx));
+    const secondHalf = new Set(tokensB.slice(splitIdx));
+    const coversFirst = meaningfulA.some((t) => firstHalf.has(t));
+    const coversSecond = meaningfulA.some((t) => secondHalf.has(t));
+    return coversFirst && coversSecond;
+  }
+
+  return true;
+}
+
+function allMeaningfulTokensFuzzyMatch(
+  tokensA: string[],
+  tokensB: string[],
+): boolean {
+  const meaningfulA = extractMeaningfulTokens(tokensA);
+  const meaningfulB = extractMeaningfulTokens(tokensB);
+  if (new Set(meaningfulA).size < 2 || meaningfulB.length === 0) {
+    return false;
+  }
+  return meaningfulA.every((tokenA) =>
+    meaningfulB.some(
+      (tokenB) =>
+        tokenA === tokenB ||
+        diceCoefficient(tokenA, tokenB) >= MIN_TOKEN_DICE_SIMILARITY,
+    ),
+  );
+}
+
 export function namesMatch(declared: string, official: string): boolean {
+  if (!declared || !official) return false;
+  if (declared.trim().length > MAX_DECLARED_NAME_LENGTH) return false;
+
   const a = normalizeName(declared);
   const b = normalizeName(official);
   if (!a || !b) return false;
-  if (a === b) return true;
 
   const tokensA = a.split(" ");
+  if (tokensA.length > MAX_DECLARED_NAME_TOKENS) return false;
+  if (a === b) return true;
+
   const tokensB = b.split(" ");
-  const setB = new Set(tokensB);
-  const setA = new Set(tokensA);
+  if (subsetCoversCoreName(tokensA, tokensB)) {
+    return true;
+  }
 
-  if (tokensA.length >= 2 && tokensA.every((t) => setB.has(t))) return true;
-  if (tokensB.length >= 2 && tokensB.every((t) => setA.has(t))) return true;
-
-  return diceCoefficient(a, b) >= NAME_SIMILARITY_THRESHOLD;
+  return (
+    diceCoefficient(a, b) >= NAME_SIMILARITY_THRESHOLD &&
+    allMeaningfulTokensFuzzyMatch(tokensA, tokensB)
+  );
 }
 
 export function parseOfficialNames(record: {

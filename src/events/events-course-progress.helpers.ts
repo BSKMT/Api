@@ -10,6 +10,7 @@ import {
 } from "../notifications/schemas/notification.schema";
 
 export async function executeCourseProgress(
+  courseModel: Model<CourseDocument>,
   courseEnrollmentModel: Model<CourseEnrollmentDocument>,
   userId: string,
   courseSlug: string,
@@ -54,29 +55,52 @@ export async function executeCourseProgress(
   enrollment.progress = nextProgress;
 
   if (enrollment.progress === 100 && !enrollment.completedAt) {
-    if (!enrollment.paymentConfirmed) {
-      throw new BadRequestException(
-        "No puedes completar el curso sin un pago confirmado",
-      );
-    }
-    const MIN_LEARNING_TIME_MS = 15 * 60 * 1000;
-    const enrolledAt = enrollment.createdAt
-      ? new Date(enrollment.createdAt).getTime()
-      : 0;
-    if (
-      Date.now() - enrolledAt > 0 &&
-      Date.now() - enrolledAt < MIN_LEARNING_TIME_MS
-    ) {
-      throw new BadRequestException(
-        "Aún no puedes marcar el curso como completado. Avanza por los módulos e inténtalo más tarde.",
-      );
-    }
+    await assertCourseCompletionEligible(courseModel, enrollment, courseSlug);
     enrollment.status = "COMPLETED";
     enrollment.completedAt = new Date();
     enrollment.certificateId = `BSK-${courseSlug.toUpperCase().slice(0, 3)}-${crypto.randomUUID()}`;
   }
 
   return enrollment.save();
+}
+
+async function assertCourseCompletionEligible(
+  courseModel: Model<CourseDocument>,
+  enrollment: CourseEnrollmentDocument,
+  courseSlug: string,
+): Promise<void> {
+  if (!enrollment.paymentConfirmed) {
+    throw new BadRequestException(
+      "No puedes completar el curso sin un pago confirmado",
+    );
+  }
+
+  // AUD-M05: Non-virtual (presencial/semipresencial) courses require coordinator-confirmed attendance.
+  const course = await courseModel
+    .findOne({ slug: courseSlug })
+    .select("format")
+    .lean();
+  if (!course) {
+    throw new NotFoundException("Curso no encontrado");
+  }
+  if (course.format !== "virtual" && !enrollment.attendanceConfirmed) {
+    throw new BadRequestException(
+      "Los cursos presenciales y semipresenciales requieren asistencia confirmada por el coordinador antes de completarse.",
+    );
+  }
+
+  const MIN_LEARNING_TIME_MS = 15 * 60 * 1000;
+  const enrolledAt = enrollment.createdAt
+    ? new Date(enrollment.createdAt).getTime()
+    : 0;
+  if (
+    Date.now() - enrolledAt > 0 &&
+    Date.now() - enrolledAt < MIN_LEARNING_TIME_MS
+  ) {
+    throw new BadRequestException(
+      "Aún no puedes marcar el curso como completado. Avanza por los módulos e inténtalo más tarde.",
+    );
+  }
 }
 
 export async function executeCancelCourseEnrollment(
@@ -87,19 +111,35 @@ export async function executeCancelCourseEnrollment(
   courseSlug: string,
   logger: Logger,
 ): Promise<{ message: string }> {
+  // AUD-H03: Atomically block cancelling COMPLETED or already-attended enrollments.
   const enrollment = await courseEnrollmentModel.findOneAndUpdate(
-    { userId, courseSlug, status: { $ne: "CANCELLED" } },
-    { status: "CANCELLED" },
+    {
+      userId,
+      courseSlug,
+      status: { $nin: ["CANCELLED", "COMPLETED"] },
+      attendanceConfirmed: { $ne: true },
+    },
+    { $set: { status: "CANCELLED" } },
     { new: true },
   );
 
   if (!enrollment) {
-    const exists = await courseEnrollmentModel.findOne({
-      userId,
-      courseSlug,
-    });
+    const exists = await courseEnrollmentModel
+      .findOne({ userId, courseSlug })
+      .select("status attendanceConfirmed")
+      .lean();
     if (!exists) {
       throw new NotFoundException("Inscripción no encontrada");
+    }
+    if (exists.status === "COMPLETED") {
+      throw new BadRequestException(
+        "No puedes cancelar un curso que ya fue completado.",
+      );
+    }
+    if (exists.attendanceConfirmed) {
+      throw new BadRequestException(
+        "No puedes cancelar una inscripción cuya asistencia ya fue confirmada.",
+      );
     }
     throw new BadRequestException("La inscripción ya está cancelada");
   }

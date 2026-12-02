@@ -9,10 +9,13 @@ import { maskReference } from "../common/utils/log-redact.util";
 import {
   canTransitionBoldStatus,
   fetchBoldPaymentVoucher,
+  getAllowedPredecessorBoldStatuses,
   isBoldVoucherMismatch,
   mapBoldVoucherStatusShared,
   recordBoldVoidedAudit,
 } from "./bold.helpers";
+
+const BOLD_SYNC_MIN_INTERVAL_MS = 10_000;
 
 export interface BoldSyncDeps {
   configService: ConfigService<EnvironmentConfig>;
@@ -20,7 +23,7 @@ export interface BoldSyncDeps {
   logger: Logger;
   kvCache?: KvCacheService;
   auditService?: SecurityAuditService;
-  linkPaymentByPurpose: (transaction: TransactionDocument) => Promise<void>;
+  linkPaymentByPurpose: (transaction: TransactionDocument) => Promise<boolean>;
   processAlegraInvoicing: (transaction: TransactionDocument) => Promise<void>;
 }
 
@@ -28,11 +31,10 @@ export function isBoldSyncRateLimited(
   transaction: TransactionDocument,
 ): boolean {
   const now = new Date();
-  const minIntervalMs = 10_000;
   return (
     !!transaction.lastBoldSyncAt &&
     now.getTime() - new Date(transaction.lastBoldSyncAt).getTime() <
-      minIntervalMs
+      BOLD_SYNC_MIN_INTERVAL_MS
   );
 }
 
@@ -53,18 +55,27 @@ export function isVoucherAmountMismatch(
   );
 }
 
+function buildApprovedVoucherFields(
+  transaction: TransactionDocument,
+  body: Record<string, unknown>,
+): Record<string, unknown> {
+  const fields: Record<string, unknown> = {};
+  const paymentMethod = body["payment_method"] as string | undefined;
+  const payerEmail = body["payer_email"] as string | undefined;
+  const boldPaymentId = body["transaction_id"] as string | undefined;
+  if (paymentMethod) fields.paymentMethod = paymentMethod;
+  if (payerEmail) fields.payerEmail = payerEmail;
+  if (boldPaymentId && !transaction.boldPaymentId) {
+    fields.boldPaymentId = boldPaymentId;
+  }
+  return fields;
+}
+
 export function applyApprovedVoucherFields(
   transaction: TransactionDocument,
   body: Record<string, unknown>,
 ): void {
-  const paymentMethod = body["payment_method"] as string | undefined;
-  const payerEmail = body["payer_email"] as string | undefined;
-  const boldPaymentId = body["transaction_id"] as string | undefined;
-  if (paymentMethod) transaction.paymentMethod = paymentMethod;
-  if (payerEmail) transaction.payerEmail = payerEmail;
-  if (boldPaymentId && !transaction.boldPaymentId) {
-    transaction.boldPaymentId = boldPaymentId;
-  }
+  Object.assign(transaction, buildApprovedVoucherFields(transaction, body));
 }
 
 export async function grantSyncBenefit(
@@ -72,7 +83,6 @@ export async function grantSyncBenefit(
   transaction: TransactionDocument,
 ): Promise<void> {
   if (transaction.benefitGranted) {
-    await deps.linkPaymentByPurpose(transaction);
     return;
   }
   const claim = await deps.transactionModel.updateOne(
@@ -83,7 +93,10 @@ export async function grantSyncBenefit(
     return;
   }
   transaction.benefitGranted = true;
-  await deps.linkPaymentByPurpose(transaction);
+  const linked = await deps.linkPaymentByPurpose(transaction);
+  if (!linked) {
+    return;
+  }
   await deps.processAlegraInvoicing(transaction);
 }
 
@@ -120,18 +133,37 @@ export async function applyBoldVoucherBody(
     return;
   }
 
-  const previousStatus = transaction.status;
+  const allowedPredecessors = getAllowedPredecessorBoldStatuses(mappedStatus);
+  if (allowedPredecessors.length === 0) {
+    return;
+  }
+
+  const setFields: Record<string, unknown> = { status: mappedStatus };
+  if (mappedStatus === "APPROVED") {
+    Object.assign(setFields, buildApprovedVoucherFields(transaction, body));
+  }
+
+  const prior = await deps.transactionModel.findOneAndUpdate(
+    {
+      _id: transaction._id,
+      status: { $in: allowedPredecessors },
+    },
+    { $set: setFields },
+    { new: false },
+  );
+  if (!prior) {
+    deps.logger.warn(
+      `Bold sync: atomic transition skipped for ${mappedStatus} on ref ${maskReference(transaction.reference)}`,
+    );
+    return;
+  }
+
+  const previousStatus = prior.status;
+  Object.assign(transaction, setFields);
+
   deps.logger.log(
     `Bold sync: updating ${maskReference(transaction.reference)} from ${previousStatus} to ${mappedStatus}`,
   );
-
-  transaction.status = mappedStatus;
-
-  if (mappedStatus === "APPROVED") {
-    applyApprovedVoucherFields(transaction, body);
-  }
-
-  await transaction.save();
 
   if (deps.kvCache) {
     await deps.kvCache
@@ -165,8 +197,25 @@ export async function syncWithBoldHelper(
     return;
   }
 
-  transaction.lastBoldSyncAt = new Date();
-  await transaction.save();
+  const now = new Date();
+  const cooldownCutoff = new Date(now.getTime() - BOLD_SYNC_MIN_INTERVAL_MS);
+  const claimedSync = await deps.transactionModel.findOneAndUpdate(
+    {
+      _id: transaction._id,
+      status: { $in: ["PENDING", "PROCESSING"] },
+      $or: [
+        { lastBoldSyncAt: null },
+        { lastBoldSyncAt: { $exists: false } },
+        { lastBoldSyncAt: { $lt: cooldownCutoff } },
+      ],
+    },
+    { $set: { lastBoldSyncAt: now } },
+    { new: true },
+  );
+  if (!claimedSync) {
+    return;
+  }
+  transaction.lastBoldSyncAt = now;
 
   const voucherResult = await fetchBoldPaymentVoucher(
     deps.configService,

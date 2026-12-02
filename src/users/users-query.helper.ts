@@ -61,7 +61,7 @@ export async function executeListUsers(
       .skip(skip)
       .limit(limit)
       .select(
-        "-settings -betterAuthId -pendingPhone -pendingEmail -identityVerification.verifikId -profile.salud-seguridad -profile.documentacion-legal",
+        "-settings -betterAuthId -pendingPhone -pendingPhoneVerificationId -pendingEmail -pendingEmailVerificationId -identityVerification.verifikId -profile.salud-seguridad -profile.documentacion-legal -contractorInfo -username -internalCode",
       )
       .lean(),
     userModel.countDocuments(filter),
@@ -85,6 +85,8 @@ export async function executeFindStaffBySubroles(
       subrol: { $in: subroles },
       isActive: true,
     })
-    .select("_id email role subrol profile.datos-personales phone")
+    .select(
+      "_id email role subrol profile.datos-personales.primerNombre profile.datos-personales.primerApellido phone",
+    )
     .lean();
 }

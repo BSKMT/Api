@@ -1,35 +1,61 @@
 import { BadRequestException } from "@nestjs/common";
 import { parseCheckInInput } from "../../events/events-checkin.helpers";
 
-const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
-
-export function buildCheckInOrClauses(
+export function buildCheckInFilter(
   codeOrQr: string,
-): Record<string, unknown>[] {
+  expectedType: "EVENT" | "COURSE",
+): Record<string, unknown> {
   if (!codeOrQr || typeof codeOrQr !== "string") {
     throw new BadRequestException("Código o lectura de QR requerida.");
   }
 
   const parsed = parseCheckInInput(codeOrQr);
-  const candidateCode = parsed.checkInCode;
-  const candidateRegId = parsed.registrationId;
-
-  const orClauses: Record<string, unknown>[] = [];
-  if (candidateCode) {
-    orClauses.push({ checkInCode: candidateCode });
-  }
-  if (candidateRegId && OBJECT_ID_REGEX.exec(candidateRegId)) {
-    orClauses.push({ _id: candidateRegId });
-  }
-  if (candidateCode && OBJECT_ID_REGEX.exec(candidateCode)) {
-    orClauses.push({ _id: candidateCode });
+  if (!parsed.signatureValid || !parsed.checkInCode) {
+    throw new BadRequestException(
+      parsed.source === "qr"
+        ? "Firma del código QR inválida o alterada."
+        : "Formato de código de check-in no válido.",
+    );
   }
 
-  if (orClauses.length === 0) {
-    throw new BadRequestException("Formato de código o QR no válido.");
+  if (parsed.ticketType && parsed.ticketType !== expectedType) {
+    throw new BadRequestException(
+      expectedType === "EVENT"
+        ? "Este código corresponde a un curso, no a un evento."
+        : "Este código corresponde a un evento, no a un curso.",
+    );
   }
 
-  return orClauses;
+  // AUD-H04: Signed QR binds _id + checkInCode + slug + userId together;
+  // manual input matches strictly on checkInCode and NEVER on standalone _id.
+  if (parsed.source === "qr") {
+    const slugField = expectedType === "EVENT" ? "eventSlug" : "courseSlug";
+    return {
+      _id: parsed.registrationId,
+      checkInCode: parsed.checkInCode,
+      [slugField]: parsed.slug,
+      userId: parsed.userId,
+    };
+  }
+
+  return { checkInCode: parsed.checkInCode };
+}
+
+export function buildCheckInOrClauses(
+  codeOrQr: string,
+  expectedType?: "EVENT" | "COURSE",
+): Record<string, unknown>[] {
+  if (expectedType) {
+    return [buildCheckInFilter(codeOrQr, expectedType)];
+  }
+  if (!codeOrQr || typeof codeOrQr !== "string") {
+    throw new BadRequestException("Código o lectura de QR requerida.");
+  }
+  const parsed = parseCheckInInput(codeOrQr);
+  if (!parsed.signatureValid || !parsed.checkInCode || !parsed.ticketType) {
+    throw new BadRequestException("Formato de código o firma de QR no válido.");
+  }
+  return [buildCheckInFilter(codeOrQr, parsed.ticketType)];
 }
 
 export function deriveGestionAttendee(

@@ -4,6 +4,7 @@ import { OrderDocument, OrderStatus } from "../../shop/schemas/order.schema";
 import { ProductDocument } from "../../shop/schemas/product.schema";
 import type { KvCacheService } from "../../kv/kv-cache.service";
 import { parsePositiveInt } from "../../common/utils/pagination.util";
+import { sanitizeForLog } from "../../common/utils/log-redact.util";
 
 export const VALID_ORDER_TRANSITIONS: Record<string, Set<string>> = {
   [OrderStatus.PENDING]: new Set([OrderStatus.PAID, OrderStatus.CANCELLED]),
@@ -53,7 +54,7 @@ export function validateOrderStatusTransition(
     normalizedRole !== "superadmin"
   ) {
     logger?.warn(
-      `Blocked order-to-PAID transition by non-admin actor: order=${orderNumber} actor=${actorId ?? "unknown"} role=${actorRole ?? "unknown"}`,
+      `Blocked order-to-PAID transition by non-admin actor: order=${sanitizeForLog(orderNumber ?? "")} actor=${sanitizeForLog(actorId ?? "unknown")} role=${sanitizeForLog(actorRole ?? "unknown")}`,
     );
     throw new BadRequestException(
       "Solo un administrador puede marcar un pedido como pagado. Sube la evidencia del pago y pide a un admin que apruebe el cambio.",
@@ -124,7 +125,7 @@ export async function executeUpdateOrderStatus(
   }
 
   logger.log(
-    `Order status updated: ${orderNumber} ${previousStatus} -> ${dto.status} by ${actorId ?? "unknown"}`,
+    `Order status updated: ${sanitizeForLog(orderNumber)} ${previousStatus} -> ${dto.status} by ${sanitizeForLog(actorId ?? "unknown")}`,
   );
   return saved;
 }

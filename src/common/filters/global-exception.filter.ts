@@ -11,6 +11,8 @@ import {
   SecurityAuditService,
   AuditSeverity,
 } from "../audit/security-audit.service";
+import { VERIFIED_CLIENT_IP_HEADER } from "../../auth/better-auth";
+import { sanitizeForLog } from "../utils/log-redact.util";
 
 interface DbErrorLike {
   name?: string;
@@ -57,17 +59,30 @@ function getDatabaseErrorResponse(dbErr: DbErrorLike): {
   }
 
   if (dbErr?.name === "ValidationError" && dbErr?.errors) {
-    const messages = Object.values(dbErr.errors).map(
-      (e) => e?.message || "Error de validación en esquema",
-    );
     return {
       status: HttpStatus.BAD_REQUEST,
       error: "Bad Request",
-      message: messages.length > 0 ? messages : ["Error de validación"],
+      message: ["Error de validación en los datos enviados"],
     };
   }
 
   return null;
+}
+
+function extractClientIp(req?: Request): string {
+  const internalRaw = req?.headers?.[VERIFIED_CLIENT_IP_HEADER];
+  const internalIp = Array.isArray(internalRaw) ? internalRaw[0] : internalRaw;
+  if (typeof internalIp === "string" && internalIp.trim().length > 0) {
+    return sanitizeForLog(internalIp.trim());
+  }
+  return sanitizeForLog(req?.ip || "unknown");
+}
+
+function extractSanitizedPath(req?: Request): string {
+  const raw = req?.originalUrl || req?.url || "unknown";
+  const qIdx = raw.indexOf("?");
+  const pathOnly = qIdx === -1 ? raw : raw.slice(0, qIdx);
+  return sanitizeForLog(pathOnly || "unknown");
 }
 
 function extractRequestId(req?: Request): string {
@@ -108,6 +123,8 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     const status = exception.getStatus();
     const exceptionResponse = exception.getResponse();
     const message = extractHttpMessages(exceptionResponse);
+    const clientIp = extractClientIp(request);
+    const safePath = extractSanitizedPath(request);
 
     if (status >= 500) {
       this.logger.error(
@@ -115,6 +132,7 @@ export class GlobalExceptionFilter implements ExceptionFilter {
           event: "HTTP_SERVER_ERROR",
           statusCode: status,
           requestId,
+          path: safePath,
           message,
         }),
         exception.stack,
@@ -125,9 +143,9 @@ export class GlobalExceptionFilter implements ExceptionFilter {
           requestId,
           eventType: "HTTP_SERVER_ERROR",
           severity: AuditSeverity.ERROR,
-          clientIp: request?.ip || "unknown",
+          clientIp,
           method: request?.method || "UNKNOWN",
-          path: request?.originalUrl || request?.url || "unknown",
+          path: safePath,
           statusCode: status,
           details: { message },
         });
@@ -143,8 +161,8 @@ export class GlobalExceptionFilter implements ExceptionFilter {
           event: eventType,
           statusCode: status,
           requestId,
-          path: request?.originalUrl || request?.url || "unknown",
-          clientIp: request?.ip || "unknown",
+          path: safePath,
+          clientIp,
           message,
         }),
       );
@@ -154,9 +172,9 @@ export class GlobalExceptionFilter implements ExceptionFilter {
           requestId,
           eventType,
           severity: AuditSeverity.WARN,
-          clientIp: request?.ip || "unknown",
+          clientIp,
           method: request?.method || "UNKNOWN",
-          path: request?.originalUrl || request?.url || "unknown",
+          path: safePath,
           statusCode: status,
           userId:
             (request as Request & { user?: { userId?: string } })?.user
@@ -167,9 +185,12 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       }
     }
 
+    const clientMessage =
+      status >= 500 ? ["Error interno del servidor"] : message;
+
     const payload: Record<string, unknown> = {
       statusCode: status,
-      message,
+      message: clientMessage,
       requestId,
       timestamp: new Date().toISOString(),
     };
@@ -221,9 +242,9 @@ export class GlobalExceptionFilter implements ExceptionFilter {
         requestId,
         eventType: "UNHANDLED_EXCEPTION",
         severity: AuditSeverity.CRITICAL,
-        clientIp: request?.ip || "unknown",
+        clientIp: extractClientIp(request),
         method: request?.method || "UNKNOWN",
-        path: request?.originalUrl || request?.url || "unknown",
+        path: extractSanitizedPath(request),
         statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
         details: {
           error:

@@ -92,7 +92,8 @@ export async function handleReEnrollment(
   }
 
   const nextStatus = pricing.requiresPayment ? "PENDING" : "ACTIVE";
-  const checkInCode = existing.checkInCode || generateCheckInCode("CRS");
+  // AUD-L03/H04: Rotate checkInCode & QR on re-enrollment and reset notification/attendance state.
+  const checkInCode = generateCheckInCode("CRS");
   const qrCodeData = buildQrTicketPayload("COURSE", {
     registrationId: String(existing._id),
     slug: courseSlug,
@@ -115,6 +116,8 @@ export async function handleReEnrollment(
         attendedAt: null,
         checkedInBy: null,
         checkedInByName: null,
+        confirmationEmailSent: false,
+        confirmationEmailSentAt: null,
         checkInCode,
         qrCodeData,
       },
@@ -244,14 +247,31 @@ export async function executeLinkCoursePayment(
   transactionReference: string,
   logger: Logger,
 ): Promise<CourseEnrollmentDocument> {
+  // AUD-M05: Never resurrect CANCELLED enrollments (which have already released their seat)
+  // and never downgrade already COMPLETED enrollments back to ACTIVE.
   const enrollment = await courseEnrollmentModel.findOneAndUpdate(
-    { userId, courseSlug },
-    { transactionReference, paymentConfirmed: true, status: "ACTIVE" },
+    { userId, courseSlug, status: { $nin: ["CANCELLED", "COMPLETED"] } },
+    {
+      $set: { transactionReference, paymentConfirmed: true, status: "ACTIVE" },
+    },
     { new: true },
   );
 
   if (!enrollment) {
-    throw new NotFoundException("Inscripción no encontrada");
+    const existing = await courseEnrollmentModel.findOne({
+      userId,
+      courseSlug,
+    });
+    if (!existing) {
+      throw new NotFoundException("Inscripción no encontrada");
+    }
+    if (existing.status === "CANCELLED") {
+      throw new BadRequestException(
+        "La inscripción fue cancelada. Debes volver a inscribirte antes de vincular un pago.",
+      );
+    }
+    // Already COMPLETED — return idempotently without downgrading status.
+    return existing;
   }
 
   logger.log(

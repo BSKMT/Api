@@ -1,7 +1,12 @@
 import { BadRequestException, ConflictException, Logger } from "@nestjs/common";
 import { Model } from "mongoose";
-import { UserDocument, UserRole } from "../../users/schemas/user.schema";
+import {
+  UserDocument,
+  UserRole,
+  UserSubrole,
+} from "../../users/schemas/user.schema";
 import { getAuth, getMongoDb } from "../../auth/better-auth";
+import { cleanupOrphanBetterAuthUser } from "../../auth/better-auth-user-sync.helper";
 import { generateBskmtUsername } from "../../common/utils/username-generator.util";
 import { maskEmail } from "../../common/utils/log-redact.util";
 import {
@@ -99,7 +104,7 @@ export async function createBetterAuthAccount(
       `Error en auth.api.signUpEmail para ${maskEmail(email)}: ${errMsg}`,
     );
     throw new BadRequestException(
-      `Error al registrar credenciales de Better Auth: ${errMsg}`,
+      "No fue posible registrar las credenciales de acceso. Verifica los datos e inténtalo nuevamente.",
     );
   }
 
@@ -138,6 +143,16 @@ export async function provisionStaffUser(options: ProvisionStaffOptions) {
     logger,
   } = options;
 
+  if (
+    subrol !== null &&
+    subrol !== undefined &&
+    !Object.values(UserSubrole).includes(subrol as UserSubrole)
+  ) {
+    throw new BadRequestException(
+      `Subrol inválido. Opciones válidas: ${Object.values(UserSubrole).join(", ")} o null`,
+    );
+  }
+
   const { username, internalCode } = await generateUniqueUsername(
     userModel,
     norm.cedula,
@@ -173,7 +188,7 @@ export async function provisionStaffUser(options: ProvisionStaffOptions) {
     username,
     internalCode,
     role,
-    subrol,
+    subrol: subrol ?? null,
     contractorInfo,
     emailVerified: true,
     isActive: true,
@@ -185,15 +200,21 @@ export async function provisionStaffUser(options: ProvisionStaffOptions) {
     updateFields.adminPermissions = adminPermissions;
   }
 
-  const updatedUser = await userModel.findOneAndUpdate(
-    { $or: [{ email: norm.email }, { betterAuthId }] },
-    { $set: updateFields },
-    { new: true, upsert: true },
-  );
+  let updatedUser: UserDocument;
+  try {
+    updatedUser = await userModel.findOneAndUpdate(
+      { $or: [{ email: norm.email }, { betterAuthId }] },
+      { $set: updateFields },
+      { new: true, upsert: true, runValidators: true },
+    );
 
-  await getMongoDb()
-    .collection("user")
-    .updateOne({ email: norm.email }, { $set: { username, role } });
+    await getMongoDb()
+      .collection("user")
+      .updateOne({ email: norm.email }, { $set: { username, role } });
+  } catch (err: unknown) {
+    await cleanupOrphanBetterAuthUser(getMongoDb(), betterAuthId, logger);
+    throw err;
+  }
 
   logger.log(
     `Personal provisionado: role="${role}", username="${username}", email="${maskEmail(norm.email)}" por=${creatorUserId}`,
@@ -206,7 +227,7 @@ export async function provisionStaffUser(options: ProvisionStaffOptions) {
     username,
     email: norm.email,
     role,
-    subrol,
+    subrol: subrol ?? null,
     contractorInfo,
   };
 }

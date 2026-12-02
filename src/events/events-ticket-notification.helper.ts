@@ -6,7 +6,10 @@ import type { EventDocument } from "./schemas/event.schema";
 import type { UserDocument } from "../users/schemas/user.schema";
 import type { BirdEmailService } from "../bird/bird-email.service";
 import { generateTicketPdf } from "./tickets/ticket-pdf.generator";
-import { buildQrTicketPayload } from "./events-checkin.helpers";
+import {
+  buildQrTicketPayload,
+  isSignedQrPayload,
+} from "./events-checkin.helpers";
 import { deriveRecipientName } from "./events-ticket-common.helper";
 
 export { dispatchConfirmedCourseTicketNotification } from "./courses-ticket-notification.helper";
@@ -22,24 +25,52 @@ function formatMeetingTime(
   return `Encuentro: ${meetingTime}${departureSuffix}`;
 }
 
+async function releaseEventEmailClaim(
+  eventRegistrationModel: Model<EventRegistrationDocument>,
+  registrationId: EventRegistrationDocument["_id"],
+): Promise<void> {
+  await eventRegistrationModel
+    .updateOne(
+      { _id: registrationId },
+      { $set: { confirmationEmailSent: false, confirmationEmailSentAt: null } },
+    )
+    .exec();
+}
+
 export async function dispatchConfirmedEventTicketNotification(
   registration: EventRegistrationDocument,
   event: EventDocument,
+  eventRegistrationModel: Model<EventRegistrationDocument>,
   userModel: Model<UserDocument>,
   birdEmailService: BirdEmailService,
   panelBaseUrl: string,
   logger: Logger,
 ): Promise<void> {
-  // Idempotencia: evitar envíos duplicados
-  if (registration.confirmationEmailSent) {
+  // AUD-L03: Atomically claim email dispatch so concurrent calls never double-send or overwrite via stale .save().
+  const claimed = await eventRegistrationModel.findOneAndUpdate(
+    {
+      _id: registration._id,
+      status: "CONFIRMED",
+      confirmationEmailSent: { $ne: true },
+    },
+    {
+      $set: {
+        confirmationEmailSent: true,
+        confirmationEmailSentAt: new Date(),
+      },
+    },
+    { new: true },
+  );
+  if (!claimed) {
     return;
   }
 
   try {
-    const user = await userModel.findById(registration.userId).lean();
+    const user = await userModel.findById(claimed.userId).lean();
     if (!user?.email) {
+      await releaseEventEmailClaim(eventRegistrationModel, claimed._id);
       logger.warn(
-        `No se pudo enviar notificación de ticket de evento: usuario ${registration.userId} sin correo registrado.`,
+        `No se pudo enviar notificación de ticket de evento: usuario ${claimed.userId} sin correo registrado.`,
       );
       return;
     }
@@ -51,17 +82,18 @@ export async function dispatchConfirmedEventTicketNotification(
     } = deriveRecipientName(user, "Piloto BSK");
 
     const checkInCode =
-      registration.checkInCode ||
-      `EVT-${String(registration._id).slice(-8).toUpperCase()}`;
+      claimed.checkInCode ||
+      `EVT-${String(claimed._id).slice(-8).toUpperCase()}`;
 
     const qrPayload =
-      registration.qrCodeData ||
-      buildQrTicketPayload("EVENT", {
-        registrationId: String(registration._id),
-        slug: event.slug,
-        checkInCode,
-        userId: registration.userId,
-      });
+      claimed.qrCodeData && isSignedQrPayload(claimed.qrCodeData)
+        ? claimed.qrCodeData
+        : buildQrTicketPayload("EVENT", {
+            registrationId: String(claimed._id),
+            slug: event.slug,
+            checkInCode,
+            userId: claimed.userId,
+          });
 
     // 1. Generar DataURL de QR para el cuerpo HTML del correo
     const qrDataUrl = await QRCode.toDataURL(qrPayload, {
@@ -129,14 +161,16 @@ export async function dispatchConfirmedEventTicketNotification(
     });
 
     if (sent) {
-      registration.confirmationEmailSent = true;
-      registration.confirmationEmailSentAt = new Date();
-      await registration.save();
       logger.log(
         `Notificación y ticket de evento ${event.slug} enviados exitosamente a ${user.email} (código ${checkInCode})`,
       );
+    } else {
+      await releaseEventEmailClaim(eventRegistrationModel, claimed._id);
     }
   } catch (err) {
+    await releaseEventEmailClaim(eventRegistrationModel, claimed._id).catch(
+      () => {},
+    );
     logger.error(
       `Fallo inesperado despachando notificación de ticket de evento ${event.slug}: ${
         err instanceof Error ? err.message : String(err)

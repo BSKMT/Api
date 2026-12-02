@@ -24,6 +24,7 @@ import {
 import {
   generateCheckInCode,
   buildQrTicketPayload,
+  isSignedQrPayload,
 } from "./events-checkin.helpers";
 import { ConfigService } from "@nestjs/config";
 import { User, UserDocument } from "../users/schemas/user.schema";
@@ -83,6 +84,7 @@ export class CoursesService {
         void dispatchConfirmedCourseTicketNotification(
           result.enrollment,
           course,
+          this.courseEnrollmentModel,
           this.userModel,
           this.birdEmailService,
           panelUrl,
@@ -118,6 +120,7 @@ export class CoursesService {
     progress: number,
   ) {
     return executeCourseProgress(
+      this.courseModel,
       this.courseEnrollmentModel,
       userId,
       courseSlug,
@@ -147,6 +150,7 @@ export class CoursesService {
         void dispatchConfirmedCourseTicketNotification(
           enrollment,
           course,
+          this.courseEnrollmentModel,
           this.userModel,
           this.birdEmailService,
           panelUrl,
@@ -168,8 +172,8 @@ export class CoursesService {
       .sort({ createdAt: -1 });
     const pendingSaves: Promise<unknown>[] = [];
     for (const enr of enrollments) {
-      if (!enr.checkInCode) {
-        const code = generateCheckInCode("CRS");
+      if (!enr.checkInCode || !isSignedQrPayload(enr.qrCodeData)) {
+        const code = enr.checkInCode || generateCheckInCode("CRS");
         enr.checkInCode = code;
         enr.qrCodeData = buildQrTicketPayload("COURSE", {
           registrationId: String(enr._id),
@@ -191,8 +195,11 @@ export class CoursesService {
       userId,
       courseSlug,
     });
-    if (enrollment && !enrollment.checkInCode) {
-      const code = generateCheckInCode("CRS");
+    if (
+      enrollment &&
+      (!enrollment.checkInCode || !isSignedQrPayload(enrollment.qrCodeData))
+    ) {
+      const code = enrollment.checkInCode || generateCheckInCode("CRS");
       enrollment.checkInCode = code;
       enrollment.qrCodeData = buildQrTicketPayload("COURSE", {
         registrationId: String(enrollment._id),

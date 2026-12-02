@@ -10,6 +10,7 @@ export async function resolveInboundCustomer(
     channel: TicketChannel;
     from: string;
     senderName?: string;
+    emailAuthenticated?: boolean;
   },
   usersService: UsersService,
 ): Promise<{
@@ -18,7 +19,7 @@ export async function resolveInboundCustomer(
   customerPhone: string | null;
   userId: string | null;
 }> {
-  const { channel, from, senderName } = params;
+  const { channel, from, senderName, emailAuthenticated } = params;
   let customerName = senderName || "Cliente";
   let customerEmail = "";
   let customerPhone: string | null = null;
@@ -26,18 +27,20 @@ export async function resolveInboundCustomer(
 
   if (channel === TicketChannel.EMAIL) {
     customerEmail = from.toLowerCase().trim();
-    const user = await usersService
-      .findByEmail(customerEmail)
-      .catch(() => null);
-    if (user) {
-      userId = String(user._id);
-      customerName = extractUserName(user) || customerName;
-      customerPhone = user.phone || null;
+    if (emailAuthenticated === true) {
+      const user = await usersService
+        .findByEmail(customerEmail)
+        .catch(() => null);
+      if (user) {
+        userId = String(user._id);
+        customerName = extractUserName(user) || customerName;
+        customerPhone = user.phoneVerified ? user.phone || null : null;
+      }
     }
   } else {
     customerPhone = normalizePhoneNumberHelper(from) || from;
     const user = await usersService
-      .findByPhone(customerPhone)
+      .findByVerifiedPhone(customerPhone)
       .catch(() => null);
     if (user) {
       userId = String(user._id);

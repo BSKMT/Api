@@ -160,20 +160,26 @@ export async function saveApprovedInvoice(
     { upsert: true, new: true },
   );
 
-  await notificationsService.create({
-    userId: context.userId,
-    type: NotificationType.INVOICE_CREATED,
-    title: "Factura electrónica generada",
-    message: `Tu factura electrónica ha sido generada${emailed ? " y enviada a tu correo" : ""}. Referencia: ${context.transactionReference}.`,
-    priority: NotificationPriority.MEDIUM,
-    metadata: {
-      alegraInvoiceId: invoiceData.invoiceId,
-      amount: context.amount,
-      purpose: context.purpose,
-    },
-    relatedReference: context.transactionReference,
-    notifyCategory: "Membresia y pagos",
-  });
+  try {
+    await notificationsService.create({
+      userId: context.userId,
+      type: NotificationType.INVOICE_CREATED,
+      title: "Factura electrónica generada",
+      message: `Tu factura electrónica ha sido generada${emailed ? " y enviada a tu correo" : ""}. Referencia: ${context.transactionReference}.`,
+      priority: NotificationPriority.MEDIUM,
+      metadata: {
+        alegraInvoiceId: invoiceData.invoiceId,
+        amount: context.amount,
+        purpose: context.purpose,
+      },
+      relatedReference: context.transactionReference,
+      notifyCategory: "Membresia y pagos",
+    });
+  } catch (err: unknown) {
+    logger.warn(
+      `Non-fatal: failed to send INVOICE_CREATED notification for ref=${maskReference(context.transactionReference)}: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
+    );
+  }
 
   logger.log(
     `Alegra invoicing completed: ref=${maskReference(context.transactionReference)} invoiceId=${sanitizeForLog(invoiceData.invoiceId)} stamped=${stamped} paymentId=${paymentId ? sanitizeForLog(paymentId) : "n/a"} emailed=${emailed}`,
@@ -188,10 +194,13 @@ export async function recordFailedInvoice(
   logger: Logger,
 ): Promise<void> {
   try {
-    await invoiceModel.findOneAndUpdate(
+    // Only mark FAILED if no real DIAN invoice ID has been issued yet (alegraInvoiceId === "0").
+    // Prevents clobbering an already-created invoice when post-creation steps fail.
+    const updated = await invoiceModel.findOneAndUpdate(
       {
         transactionReference: context.transactionReference,
         purpose: context.purpose,
+        alegraInvoiceId: "0",
       },
       {
         $set: {
@@ -208,8 +217,12 @@ export async function recordFailedInvoice(
           errorMessage: sanitizeForLog(errorMessage).slice(0, 500),
         },
       },
-      { upsert: true },
+      { upsert: true, new: true },
     );
+
+    if (!updated) {
+      return;
+    }
 
     await notificationsService.create({
       userId: context.userId,
@@ -308,6 +321,38 @@ export async function executeApprovedPaymentFlow(
       );
       return;
     }
+
+    // Persist the real DIAN alegraInvoiceId immediately before secondary calls
+    // (payment registration / email) so any downstream failure cannot leave
+    // alegraInvoiceId === "0" and trigger a duplicate DIAN invoice on retry.
+    const initiallyStamped = isInvoiceStamped(invoiceData);
+    await invoiceModel.findOneAndUpdate(
+      {
+        transactionReference: context.transactionReference,
+        purpose: context.purpose,
+      },
+      {
+        $set: {
+          userId: context.userId,
+          transactionReference: context.transactionReference,
+          purpose: context.purpose,
+          alegraInvoiceId: invoiceData.invoiceId,
+          alegraInvoiceNumber: invoiceData.invoiceNumber,
+          alegraContactId: contact.contactId,
+          stamped: initiallyStamped,
+          stampStatus: resolveStampStatus(invoiceData, initiallyStamped),
+          cufe: invoiceData.cufe,
+          description: context.description,
+          paymentMethod: context.paymentMethod ?? null,
+          itemsSnapshot: context.items ?? null,
+          amount: context.amount,
+          status: initiallyStamped ? "STAMPED" : "CREATED",
+          stampedAt: initiallyStamped ? new Date() : null,
+          errorMessage: null,
+        },
+      },
+      { upsert: true, new: true },
+    );
 
     let paymentId: string | null = null;
     if (context.amount > 0) {

@@ -1,14 +1,14 @@
 import {
   IsString,
   IsOptional,
-  IsNumber,
+  IsInt,
   Min,
   Max,
   MaxLength,
 } from "class-validator";
 
 export class RateArphaRequestDto {
-  @IsNumber()
+  @IsInt()
   @Min(1)
   @Max(5)
   rating!: number;

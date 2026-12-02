@@ -1,12 +1,15 @@
 import {
   IsNumber,
+  IsInt,
   IsString,
   IsBoolean,
   IsOptional,
   IsArray,
+  ArrayMaxSize,
   ValidateNested,
   Min,
   Max,
+  MaxLength,
   IsDateString,
 } from "class-validator";
 import { Type } from "class-transformer";
@@ -14,22 +17,27 @@ import { Type } from "class-transformer";
 export class MembershipPricingDto {
   @IsNumber()
   @Min(0)
+  @Max(100_000_000)
   renewalAmount!: number;
 
   @IsNumber()
   @Min(0)
+  @Max(100_000_000)
   newMemberAmount!: number;
 
   @IsNumber()
   @Min(0)
+  @Max(100_000_000)
   installmentAmount!: number;
 
-  @IsNumber()
+  @IsInt()
   @Min(1)
+  @Max(60)
   installmentsTotal!: number;
 
-  @IsNumber()
+  @IsInt()
   @Min(30)
+  @Max(1825)
   durationDays!: number;
 }
 
@@ -52,20 +60,24 @@ export class CampaignDto {
   @IsDateString()
   newMemberStartDate?: string;
 
-  @IsNumber()
+  @IsInt()
   @Min(1)
+  @Max(100_000)
   lotMinCapacity!: number;
 
-  @IsNumber()
+  @IsInt()
   @Min(1)
+  @Max(100_000)
   lotMaxCapacity!: number;
 
   @IsNumber()
   @Min(0)
+  @Max(50_000_000)
   earlyBirdBonusAmount!: number;
 
-  @IsNumber()
+  @IsInt()
   @Min(0)
+  @Max(365)
   earlyBirdDays!: number;
 
   @IsBoolean()
@@ -75,28 +87,34 @@ export class CampaignDto {
 export class ArphaPricingDto {
   @IsNumber()
   @Min(0)
+  @Max(50_000_000)
   tecnica!: number;
 
   @IsNumber()
   @Min(0)
+  @Max(50_000_000)
   ruta!: number;
 
   @IsNumber()
   @Min(0)
+  @Max(50_000_000)
   emergencia!: number;
 
   @IsNumber()
   @Min(0)
+  @Max(50_000_000)
   juridica!: number;
 }
 
 export class PerksAndRatesDto {
   @IsNumber()
   @Min(0)
+  @Max(50_000_000)
   officialKitPrice!: number;
 
   @IsNumber()
   @Min(0)
+  @Max(50_000_000)
   annualGalaTicketPrice!: number;
 
   @IsNumber()
@@ -141,28 +159,37 @@ export class PerksAndRatesDto {
 
 export class ComparisonRowDto {
   @IsString()
+  @MaxLength(300)
   service!: string;
 
   @IsString()
+  @MaxLength(300)
   registeredUser!: string;
 
   @IsString()
+  @MaxLength(300)
   legendRenewal!: string;
 
   @IsString()
+  @MaxLength(300)
   legendNew!: string;
 }
 
 export class TierFeaturesDto {
   @IsArray()
+  @ArrayMaxSize(50)
   @IsString({ each: true })
+  @MaxLength(300, { each: true })
   freeTierFeatures!: string[];
 
   @IsArray()
+  @ArrayMaxSize(50)
   @IsString({ each: true })
+  @MaxLength(300, { each: true })
   legendTierFeatures!: string[];
 
   @IsArray()
+  @ArrayMaxSize(50)
   @ValidateNested({ each: true })
   @Type(() => ComparisonRowDto)
   comparisonTable!: ComparisonRowDto[];
@@ -181,7 +208,7 @@ export class UpdateSystemPricingConfigDto {
   @IsOptional()
   __v?: unknown;
 
-  @IsNumber()
+  @IsInt()
   @Min(2025)
   @Max(2100)
   seasonYear!: number;

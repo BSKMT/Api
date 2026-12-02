@@ -5,6 +5,8 @@ import {
   IsNumber,
   IsInt,
   IsBoolean,
+  IsUrl,
+  Matches,
   MinLength,
   MaxLength,
   Min,
@@ -13,10 +15,8 @@ import {
 import { ProductStatus } from "../../shop/schemas/product.schema";
 
 export class UpdateProductDto {
-  @IsOptional()
-  _id?: unknown;
-
   @IsString()
+  @Matches(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
   @IsOptional()
   slug?: string;
 
@@ -38,12 +38,13 @@ export class UpdateProductDto {
   @IsOptional()
   description?: string;
 
-  @IsString()
+  @IsUrl({ protocols: ["https"], require_protocol: true })
   @IsOptional()
   image?: string;
 
   @IsNumber()
   @Min(0)
+  @Max(100_000_000)
   @IsOptional()
   publicPrice?: number;
 
@@ -56,6 +57,7 @@ export class UpdateProductDto {
 
   @IsNumber()
   @Min(0)
+  @Max(100_000)
   @IsInt()
   @IsOptional()
   stock?: number;

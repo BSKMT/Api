@@ -118,12 +118,18 @@ export class AdminMembershipService {
     status?: "active" | "expired" | "user";
     limit?: number;
     page?: number;
+    callerRole?: string;
   }) {
     return queryMembers(this.userModel, filters);
   }
 
-  async getMember(userId: string) {
-    return queryMemberDetails(this.userModel, this.transactionModel, userId);
+  async getMember(userId: string, callerRole?: string) {
+    return queryMemberDetails(
+      this.userModel,
+      this.transactionModel,
+      userId,
+      callerRole,
+    );
   }
 
   async activateMembership(userId: string, actorId = "") {
@@ -198,8 +204,8 @@ export class AdminMembershipService {
     );
   }
 
-  async listSavingsExtensions() {
-    return executeListPendingExtensions(this.savingsPlanModel);
+  async listSavingsExtensions(limit?: string | number) {
+    return executeListPendingExtensions(this.savingsPlanModel, limit);
   }
 
   async reviewSavingsExtension(
@@ -214,11 +220,15 @@ export class AdminMembershipService {
       planId,
       dto,
       actorId,
+      async (userId) => {
+        await this.invalidateUserAuthCache(userId);
+        this.birdContactService?.syncUser(userId).catch(() => {});
+      },
     );
   }
 
-  async listSavingsRefundsConsole() {
-    return executeListRefundsForConsole(this.refundRequestModel);
+  async listSavingsRefundsConsole(limit?: string | number) {
+    return executeListRefundsForConsole(this.refundRequestModel, limit);
   }
 
   async reviewSavingsRefundConsole(
@@ -235,8 +245,8 @@ export class AdminMembershipService {
     );
   }
 
-  async listSavingsRefundsFinance() {
-    return executeListRefundsForFinance(this.refundRequestModel);
+  async listSavingsRefundsFinance(limit?: string | number) {
+    return executeListRefundsForFinance(this.refundRequestModel, limit);
   }
 
   async reviewSavingsRefundFinance(
@@ -254,8 +264,8 @@ export class AdminMembershipService {
     );
   }
 
-  async listSavingsLegalEscalations() {
-    return executeListLegalEscalations(this.refundRequestModel);
+  async listSavingsLegalEscalations(limit?: string | number) {
+    return executeListLegalEscalations(this.refundRequestModel, limit);
   }
 
   async reviewSavingsLegal(

@@ -29,7 +29,7 @@ export class CourseEnrollment {
   @Prop({ type: String, default: null })
   certificateId!: string | null;
 
-  @Prop({ type: String, default: null, index: true, sparse: true })
+  @Prop({ type: String, default: null })
   checkInCode?: string | null;
 
   @Prop({ type: String, default: null })
@@ -63,3 +63,7 @@ export const CourseEnrollmentSchema =
 
 CourseEnrollmentSchema.index({ userId: 1, courseSlug: 1 }, { unique: true });
 CourseEnrollmentSchema.index({ courseSlug: 1, attendanceConfirmed: 1 });
+CourseEnrollmentSchema.index(
+  { checkInCode: 1 },
+  { unique: true, sparse: true },
+);

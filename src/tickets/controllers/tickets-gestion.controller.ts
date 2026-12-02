@@ -123,6 +123,7 @@ export class TicketsGestionController {
       id,
       dto.assignedToUserId,
       actorName,
+      req.user.role,
     );
   }
 }

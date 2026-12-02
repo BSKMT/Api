@@ -14,6 +14,7 @@ import {
   NotFoundException,
   BadRequestException,
 } from "@nestjs/common";
+import { randomBytes } from "node:crypto";
 import type { Request } from "express";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
@@ -23,6 +24,7 @@ import { RequireSubroles } from "../../common/decorators/subroles.decorator";
 import {
   User,
   UserDocument,
+  UserRole,
   UserSubrole,
 } from "../../users/schemas/user.schema";
 import { Course, CourseDocument } from "../../events/schemas/course.schema";
@@ -46,7 +48,7 @@ export class ScanCourseCheckInDto {
   codeOrQr!: string;
 }
 import {
-  buildCheckInOrClauses,
+  buildCheckInFilter,
   deriveGestionAttendee,
 } from "../services/gestion-checkin.helpers";
 import {
@@ -80,9 +82,18 @@ export class GestionCursosController {
   ) {}
 
   @Get("courses")
-  async listCourses() {
+  async listCourses(@Req() req: AuthenticatedGestionRequest) {
+    const isSuper =
+      req.user.role === (UserRole.ADMIN as string) ||
+      req.user.role === (UserRole.SUPERADMIN as string) ||
+      (req.user.subrol as string | null) ===
+        (UserSubrole.LIDER_CURSOS as string);
+    const filter: Record<string, unknown> = isSuper
+      ? {}
+      : { coordinatorId: req.user.userId };
+
     const courses = await this.courseModel
-      .find()
+      .find(filter)
       .select(
         "_id slug title level format duration durationHours date endDate enrolledCount maxCapacity coordinatorId coordinatorName coordinatorEmail status",
       )
@@ -112,8 +123,8 @@ export class GestionCursosController {
     @Req() req: AuthenticatedGestionRequest,
     @Body() dto: ScanCourseCheckInDto,
   ) {
-    const orClauses = buildCheckInOrClauses(dto.codeOrQr);
-    const enrollment = await this.enrollmentModel.findOne({ $or: orClauses });
+    const filter = buildCheckInFilter(dto.codeOrQr, "COURSE");
+    const enrollment = await this.enrollmentModel.findOne(filter);
     if (!enrollment) {
       throw new NotFoundException(
         "No se encontró ninguna matrícula a curso con este código o QR.",
@@ -129,13 +140,14 @@ export class GestionCursosController {
       );
     }
 
+    // AUD-M06: Authorize coordinator BEFORE revealing course title/slug mismatch.
+    authorizeCourseCoordinator(course, req.user);
+
     if (dto.courseSlug && course.slug !== dto.courseSlug) {
       throw new BadRequestException(
         `Este ticket pertenece al curso "${course.title}", no al curso seleccionado.`,
       );
     }
-
-    authorizeCourseCoordinator(course, req.user);
 
     if (enrollment.status === "CANCELLED") {
       throw new BadRequestException(
@@ -162,12 +174,15 @@ export class GestionCursosController {
       "Estudiante",
     );
 
-    const attendeeSummary = (checkedInByName?: string | null) => ({
+    const attendeeSummary = (
+      target: CourseEnrollmentDocument,
+      checkedInByName?: string | null,
+    ) => ({
       name: attendee.name,
       email: attendee.email,
       phone: attendee.phone,
-      checkInCode: enrollment.checkInCode,
-      attendedAt: enrollment.attendedAt,
+      checkInCode: target.checkInCode,
+      attendedAt: target.attendedAt,
       checkedInByName,
     });
 
@@ -183,17 +198,46 @@ export class GestionCursosController {
               })
             : "en campo"
         }).`,
-        attendee: attendeeSummary(enrollment.checkedInByName),
+        attendee: attendeeSummary(enrollment, enrollment.checkedInByName),
         enrollment,
       };
     }
-    const checkedByName = await applyCourseCheckIn(enrollment, req.user);
+
+    const { updated, checkedByName } = await applyCourseCheckIn(
+      this.enrollmentModel,
+      enrollment,
+      req.user,
+    );
+    if (!updated) {
+      const latest = await this.enrollmentModel.findById(enrollment._id);
+      if (latest?.status === "CANCELLED") {
+        throw new BadRequestException(
+          "No se puede confirmar asistencia de una matrícula cancelada.",
+        );
+      }
+      const ref = latest ?? enrollment;
+      return {
+        success: false,
+        alreadyCheckedIn: true,
+        message: `Asistencia ya confirmada previamente (${
+          ref.attendedAt
+            ? new Date(ref.attendedAt).toLocaleTimeString("es-CO", {
+                hour: "2-digit",
+                minute: "2-digit",
+              })
+            : "en campo"
+        }).`,
+        attendee: attendeeSummary(ref, ref.checkedInByName),
+        enrollment: ref,
+      };
+    }
+
     return {
       success: true,
       alreadyCheckedIn: false,
       message: `¡Asistencia confirmada para ${attendee.name}!`,
-      attendee: attendeeSummary(checkedByName),
-      enrollment,
+      attendee: attendeeSummary(updated, checkedByName),
+      enrollment: updated,
     };
   }
 
@@ -231,12 +275,30 @@ export class GestionCursosController {
       );
     }
 
-    await applyCourseCheckIn(enrollment, req.user);
+    const { updated } = await applyCourseCheckIn(
+      this.enrollmentModel,
+      enrollment,
+      req.user,
+    );
+    if (!updated) {
+      const latest = await this.enrollmentModel.findById(enrollment._id);
+      if (latest?.status === "CANCELLED") {
+        throw new BadRequestException(
+          "No se puede confirmar asistencia de una matrícula cancelada.",
+        );
+      }
+      return {
+        success: false,
+        alreadyCheckedIn: true,
+        message: "La asistencia de este alumno ya fue confirmada previamente.",
+        enrollment: latest ?? enrollment,
+      };
+    }
 
     return {
       success: true,
       message: "Asistencia de alumno confirmada en campo.",
-      enrollment,
+      enrollment: updated,
     };
   }
 
@@ -259,6 +321,13 @@ export class GestionCursosController {
 
     authorizeCourseCoordinator(course, req.user);
 
+    // AUD-M05: Never update progress or mark COMPLETED on a CANCELLED enrollment.
+    if (enrollment.status === "CANCELLED") {
+      throw new BadRequestException(
+        "No se puede actualizar el progreso de una matrícula cancelada.",
+      );
+    }
+
     if (!enrollment.paymentConfirmed) {
       throw new BadRequestException(
         "El pago de la matrícula de este estudiante no ha sido confirmado.",
@@ -269,7 +338,12 @@ export class GestionCursosController {
     if (dto.status) enrollment.status = dto.status;
     if (enrollment.progress >= 100) {
       enrollment.status = "COMPLETED";
-      enrollment.completedAt = new Date();
+      enrollment.completedAt ??= new Date();
+      if (!enrollment.certificateId) {
+        const ts = Date.now().toString(36).toUpperCase();
+        const suffix = randomBytes(4).toString("hex").toUpperCase();
+        enrollment.certificateId = `CERT-BSK-${ts}-${suffix}`;
+      }
     }
 
     await enrollment.save();

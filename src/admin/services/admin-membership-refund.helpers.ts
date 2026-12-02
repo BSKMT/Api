@@ -11,6 +11,7 @@ import {
   NotificationType,
   NotificationPriority,
 } from "../../notifications/schemas/notification.schema";
+import { sanitizeForLog } from "../../common/utils/log-redact.util";
 
 export async function executeApproveRefund(
   userModel: Model<UserDocument>,
@@ -64,7 +65,9 @@ export async function executeApproveRefund(
   await userModel.updateOne(
     { _id: userId },
     {
-      "partialPaymentCredit.notes": `Reembolso aprobado por admin. Ref: ${reference}`,
+      $set: {
+        "partialPaymentCredit.notes": `Reembolso aprobado por admin. Ref: ${reference}`,
+      },
     },
   );
 
@@ -101,28 +104,31 @@ export async function executeRejectRefund(
   actorId = "",
   logger?: Logger,
 ) {
-  const user = await userModel.findById(userId);
-  if (!user) {
-    throw new NotFoundException("Usuario no encontrado");
-  }
-  const credit = user.partialPaymentCredit;
-  if (credit?.type !== CreditType.REFUND_REQUESTED) {
+  const rejectionNotes = `Reembolso rechazado por admin. Crédito convertido a membresía. Motivo: ${reason ?? "sin motivo"}`;
+  const updated = await userModel.findOneAndUpdate(
+    {
+      _id: userId,
+      "partialPaymentCredit.type": CreditType.REFUND_REQUESTED,
+    },
+    {
+      $set: {
+        "partialPaymentCredit.type": CreditType.MEMBERSHIP,
+        "partialPaymentCredit.refundRequestedAt": null,
+        "partialPaymentCredit.notes": rejectionNotes,
+      },
+    },
+    { new: true },
+  );
+  if (!updated) {
+    const existing = await userModel.findById(userId).select("_id").lean();
+    if (!existing) {
+      throw new NotFoundException("Usuario no encontrado");
+    }
     throw new BadRequestException(
       "El usuario no tiene una solicitud de reembolso pendiente",
     );
   }
-
-  await userModel.updateOne(
-    { _id: userId },
-    {
-      partialPaymentCredit: {
-        ...credit,
-        type: CreditType.MEMBERSHIP,
-        refundRequestedAt: null,
-        notes: `Reembolso rechazado por admin. Crédito convertido a membresía. Motivo: ${reason ?? "sin motivo"}`,
-      },
-    },
-  );
+  const credit = updated.partialPaymentCredit!;
 
   const timestamp = Date.now();
   const shortUserId = userId.slice(-8);
@@ -155,7 +161,7 @@ export async function executeRejectRefund(
   });
 
   logger?.log(
-    `Refund admin-rejected: user=${userId} reason=${reason ?? ""} actor=${actorId}`,
+    `Refund admin-rejected: user=${userId} reason=${sanitizeForLog(reason ?? "")} actor=${sanitizeForLog(actorId)}`,
   );
   return { success: true, reference, status: "rejected" };
 }

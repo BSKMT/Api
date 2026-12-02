@@ -14,7 +14,11 @@ export async function queryInvoicesForUser(
   invoiceModel: Model<AlegraInvoiceDocument>,
   userId: string,
 ): Promise<Map<string, AlegraInvoiceDocument>> {
-  const invoices = await invoiceModel.find({ userId }).lean();
+  const invoices = await invoiceModel
+    .find({ userId })
+    .sort({ createdAt: -1 })
+    .limit(200)
+    .lean();
   const map = new Map<string, AlegraInvoiceDocument>();
   for (const inv of invoices) {
     map.set(

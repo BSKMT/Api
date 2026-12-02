@@ -56,39 +56,51 @@ export class AdminShopController {
 
   @Post("products")
   @HttpCode(HttpStatus.CREATED)
-  async createProduct(@Body() dto: CreateProductDto) {
-    return this.adminShopService.createProduct(dto);
+  async createProduct(
+    @Req() req: AuthenticatedRequest,
+    @Body() dto: CreateProductDto,
+  ) {
+    return this.adminShopService.createProduct(dto, req.user.userId);
   }
 
   @Put("products/:slug")
   @Patch("products/:slug")
   async updateProduct(
+    @Req() req: AuthenticatedRequest,
     @Param("slug") slug: string,
     @Body() dto: UpdateProductDto,
   ) {
-    return this.adminShopService.updateProduct(slug, dto);
+    return this.adminShopService.updateProduct(slug, dto, req.user.userId);
   }
 
   @Delete("products/:slug")
-  async removeProduct(@Param("slug") slug: string) {
-    return this.adminShopService.deleteProduct(slug);
+  async removeProduct(
+    @Req() req: AuthenticatedRequest,
+    @Param("slug") slug: string,
+  ) {
+    return this.adminShopService.deleteProduct(slug, req.user.userId);
   }
 
   @Post("products/:slug/publish")
   @HttpCode(HttpStatus.OK)
-  async publish(@Param("slug") slug: string) {
+  async publish(@Req() req: AuthenticatedRequest, @Param("slug") slug: string) {
     return this.adminShopService.setProductStatus(
       slug,
       ProductStatus.PUBLISHED,
+      req.user.userId,
     );
   }
 
   @Post("products/:slug/discontinue")
   @HttpCode(HttpStatus.OK)
-  async discontinue(@Param("slug") slug: string) {
+  async discontinue(
+    @Req() req: AuthenticatedRequest,
+    @Param("slug") slug: string,
+  ) {
     return this.adminShopService.setProductStatus(
       slug,
       ProductStatus.DISCONTINUED,
+      req.user.userId,
     );
   }
 

@@ -90,6 +90,7 @@ export async function getMembershipStatusHelper(
   const transactions = await deps.transactionModel
     .find({ userId })
     .sort({ createdAt: -1 })
+    .limit(200)
     .select("-webhookEvents -__v");
 
   const alegraInvoices = await deps.alegraService.getInvoicesForUser(userId);

@@ -9,7 +9,10 @@ import {
   TicketCategory,
 } from "../schemas/ticket.schema";
 import { computeInitialSLA } from "./ticket-sla.helper";
-import { generateTicketNumber } from "./ticket-actions.helper";
+import {
+  generateTicketNumber,
+  isDuplicateTicketNumberError,
+} from "./ticket-actions.helper";
 import { UsersService } from "../../users/users.service";
 import { BirdWhatsappService } from "../../bird/bird-whatsapp.service";
 import { BirdSmsService } from "../../bird/bird-sms.service";
@@ -31,6 +34,66 @@ export interface InboundContext {
   logger: Logger;
 }
 
+function buildOpenInboundTicketFilter(params: {
+  channel: TicketChannel;
+  customerEmail: string;
+  customerPhone: string | null;
+  from: string;
+  userId: string | null;
+}): Record<string, unknown> {
+  const { channel, customerEmail, customerPhone, from, userId } = params;
+  const openStatusFilter = {
+    $in: [
+      TicketStatus.NUEVO,
+      TicketStatus.ABIERTO,
+      TicketStatus.PENDIENTE,
+      TicketStatus.EN_PROGRESO,
+    ],
+  };
+
+  if (userId === null) {
+    if (channel === TicketChannel.EMAIL) {
+      return {
+        status: openStatusFilter,
+        "customer.userId": null,
+        "customer.email": customerEmail,
+      };
+    }
+    return {
+      status: openStatusFilter,
+      "customer.userId": null,
+      $or: [
+        { "customer.phone": customerPhone },
+        { "customer.email": customerEmail },
+        { "metadata.from": from },
+      ],
+    };
+  }
+
+  if (channel === TicketChannel.EMAIL) {
+    return {
+      status: openStatusFilter,
+      "customer.email": customerEmail,
+      $or: [{ "customer.userId": userId }, { "customer.userId": null }],
+    };
+  }
+
+  return {
+    status: openStatusFilter,
+    $or: [
+      { "customer.userId": userId },
+      {
+        "customer.userId": null,
+        $or: [
+          { "customer.phone": customerPhone },
+          { "customer.email": customerEmail },
+          { "metadata.from": from },
+        ],
+      },
+    ],
+  };
+}
+
 export async function processInboundMessage(
   params: {
     channel: TicketChannel;
@@ -39,10 +102,12 @@ export async function processInboundMessage(
     text: string;
     senderName?: string;
     messageId?: string;
+    emailAuthenticated?: boolean;
   },
   ctx: InboundContext,
 ): Promise<TicketDocument> {
-  const { channel, from, to, text, senderName, messageId } = params;
+  const { channel, from, to, text, senderName, messageId, emailAuthenticated } =
+    params;
   const maskedFrom = from.includes("@") ? maskEmail(from) : maskPhone(from);
   ctx.logger.log(
     `handleInboundMessage: canal=${channel}, remitente=${maskedFrom}, len=${text.length}`,
@@ -62,31 +127,19 @@ export async function processInboundMessage(
 
   const { customerName, customerEmail, customerPhone, userId } =
     await resolveInboundCustomer(
-      { channel, from, senderName },
+      { channel, from, senderName, emailAuthenticated },
       ctx.usersService,
     );
 
-  const queryFilter: Record<string, unknown> = {
-    status: {
-      $in: [
-        TicketStatus.NUEVO,
-        TicketStatus.ABIERTO,
-        TicketStatus.PENDIENTE,
-        TicketStatus.EN_PROGRESO,
-      ],
-    },
-  };
-  if (channel === TicketChannel.EMAIL) {
-    queryFilter["customer.email"] = customerEmail;
-  } else {
-    queryFilter.$or = [
-      { "customer.phone": customerPhone },
-      { "customer.email": customerEmail },
-      { "metadata.from": from },
-    ];
-  }
+  const queryFilter = buildOpenInboundTicketFilter({
+    channel,
+    customerEmail,
+    customerPhone,
+    from,
+    userId,
+  });
 
-  let ticket = await ctx.ticketModel
+  const existingTicket = await ctx.ticketModel
     .findOne(queryFilter)
     .sort({ updatedAt: -1 });
 
@@ -100,16 +153,16 @@ export async function processInboundMessage(
     createdAt: new Date(),
   };
 
-  if (ticket) {
-    ticket.messages.push(incomingMsg);
-    ticket.status = TicketStatus.ABIERTO;
-    ticket.auditLog.push({
+  if (existingTicket && existingTicket.messages.length < 200) {
+    existingTicket.messages.push(incomingMsg);
+    existingTicket.status = TicketStatus.ABIERTO;
+    existingTicket.auditLog.push({
       action: `inbound_${channel}_received`,
       performedBy: customerName,
       details: { from, to, snippet: text.slice(0, 100) },
       timestamp: new Date(),
     });
-    const saved = await ticket.save();
+    const saved = await existingTicket.save();
 
     if (ctx.birdRealtimeService.isRealtimeConfigured()) {
       void ctx.birdRealtimeService.publishToChannel(
@@ -132,39 +185,60 @@ export async function processInboundMessage(
     return saved;
   }
 
-  const ticketNumber = await generateTicketNumber(ctx.ticketModel);
   const priority = TicketPriority.MEDIA;
   const sla = computeInitialSLA(priority);
 
-  ticket = new ctx.ticketModel({
-    ticketNumber,
-    subject: `Consulta ${channel.toUpperCase()}: ${text.slice(0, 45)}${text.length > 45 ? "..." : ""}`,
-    description: text,
-    category: TicketCategory.GENERAL,
-    priority,
-    status: TicketStatus.NUEVO,
-    channel,
-    customer: {
-      name: customerName,
-      email: customerEmail,
-      phone: customerPhone,
-      userId,
-    },
-    messages: [incomingMsg],
-    auditLog: [
-      {
-        action: `ticket_created_via_${channel}`,
-        performedBy: customerName,
-        details: { from, to },
-        timestamp: new Date(),
+  let saved: TicketDocument | null = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const ticketNumber = await generateTicketNumber(ctx.ticketModel);
+    const ticket = new ctx.ticketModel({
+      ticketNumber,
+      subject: `Consulta ${channel.toUpperCase()}: ${text.slice(0, 45)}${text.length > 45 ? "..." : ""}`,
+      description: text,
+      category: TicketCategory.GENERAL,
+      priority,
+      status: TicketStatus.NUEVO,
+      channel,
+      customer: {
+        name: customerName,
+        email: customerEmail,
+        phone: customerPhone,
+        userId,
       },
-    ],
-    tags: [channel, "inbound_auto"],
-    sla,
-    metadata: { from, to, messageId },
-  });
+      messages: [incomingMsg],
+      auditLog: [
+        {
+          action: `ticket_created_via_${channel}`,
+          performedBy: customerName,
+          details: { from, to },
+          timestamp: new Date(),
+        },
+      ],
+      tags: [channel, "inbound_auto"],
+      sla,
+      metadata: {
+        from,
+        to,
+        messageId,
+        ...(channel === TicketChannel.EMAIL
+          ? { emailAuthenticated: Boolean(emailAuthenticated) }
+          : {}),
+      },
+    });
 
-  const saved = await ticket.save();
+    try {
+      saved = await ticket.save();
+      break;
+    } catch (err: unknown) {
+      if (!isDuplicateTicketNumberError(err) || attempt === 4) {
+        throw err;
+      }
+    }
+  }
+
+  if (!saved) {
+    throw new Error("No fue posible guardar el ticket entrante");
+  }
 
   if (ctx.birdRealtimeService.isRealtimeConfigured()) {
     void ctx.birdRealtimeService.publishToChannel(

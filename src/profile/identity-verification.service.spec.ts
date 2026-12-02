@@ -1,4 +1,9 @@
-import { BadRequestException, HttpException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+} from "@nestjs/common";
 import type { Model } from "mongoose";
 import type { UserDocument } from "../users/schemas/user.schema";
 import type { VerifikService } from "../verifik/verifik.service";
@@ -6,6 +11,7 @@ import type { KvCacheService } from "../kv/kv-cache.service";
 import type { SecurityAuditService } from "../common/audit/security-audit.service";
 import { IdentityVerificationService } from "./identity-verification.service";
 import { extractAndValidateDocument } from "./identity-verification.helpers";
+import { namesMatch } from "./identity-verification-matcher";
 import { resetIdentityIfDocumentChanged } from "../users/users-official-number.helper";
 import {
   executeUpdateProfileSection,
@@ -159,7 +165,17 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
 
   describe("verifyIdentity (Concurrency Lock, Duplicate Protection, Basic v3 License & Audit)", () => {
     it("blocks parallel in-flight requests for the same user with 429", async () => {
-      const user = makeMockUser();
+      const user = makeMockUser({
+        profile: {
+          "datos-personales": {
+            tipoDocumento: "Cédula de Ciudadanía",
+            numeroDocumento: "1020304050",
+            primerNombre: "JUAN",
+            primerApellido: "PEREZ",
+            fechaNacimiento: "1990-01-01",
+          },
+        },
+      });
       let releaseVerifik!: () => void;
       const verifikGate = new Promise<void>((resolve) => {
         releaseVerifik = resolve;
@@ -297,7 +313,17 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
       const deletedKeys: string[] = [];
       const licenseCalls: Array<unknown[]> = [];
       const auditEvents: Array<Record<string, unknown>> = [];
-      const user = makeMockUser();
+      const user = makeMockUser({
+        profile: {
+          "datos-personales": {
+            tipoDocumento: "Cédula de Ciudadanía",
+            numeroDocumento: "1020304050",
+            primerNombre: "JUAN",
+            primerApellido: "PEREZ",
+            fechaNacimiento: "1990-05-10",
+          },
+        },
+      });
 
       const userModel = {
         findById: () => Promise.resolve(user),
@@ -539,27 +565,39 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
       expect(user.profile["documentacion-legal"]?.poseeSeguroMoto).toBe("Sí");
       expect(user.completedSections).toContain("documentacion-legal");
 
-      // Deleting `documentacion-legal` resets consultation state so forged PUT is blocked again
+      // Deleting `documentacion-legal` preserves server-owned RUNT license fields and
+      // clears user-editable fields so forged PUT still cannot overwrite official data
       await executeDeleteProfileSection(
         userModel,
         user._id,
         "documentacion-legal",
       );
-      await expect(
-        executeUpdateProfileSection(
-          userModel,
-          user._id,
-          "documentacion-legal",
-          {
-            licenciaConduccionCategoria: "A2",
-            licenciaConduccionNumero: "FORGED-999",
-            poseeSeguroMoto: "Sí",
-          },
-        ),
-      ).rejects.toThrow(BadRequestException);
+      expect(
+        user.profile["documentacion-legal"]?.poseeSeguroMoto,
+      ).toBeUndefined();
+      expect(
+        user.profile["documentacion-legal"]?.licenciaConduccionNumero,
+      ).toBe("1031165404");
+
+      await executeUpdateProfileSection(
+        userModel,
+        user._id,
+        "documentacion-legal",
+        {
+          licenciaConduccionCategoria: "A2",
+          licenciaConduccionNumero: "FORGED-999",
+          poseeSeguroMoto: "Sí",
+        },
+      );
+      expect(
+        user.profile["documentacion-legal"]?.licenciaConduccionNumero,
+      ).toBe("1031165404");
+      expect(
+        user.profile["documentacion-legal"]?.licenciaConduccionCategoria,
+      ).toBe("A1");
     });
 
-    it("clears all 9 RUNT license fields when datos-personales is deleted and prevents NO_REGISTRA stale alert fallback (ID.AM-07 / PR.DS-06)", async () => {
+    it("blocks deleting verified datos-personales, clears RUNT fields when unverified, and prevents NO_REGISTRA stale alert fallback (ID.AM-07 / PR.DS-06)", async () => {
       const user = makeMockUser({
         identityVerified: true,
         completedSections: ["datos-personales", "documentacion-legal"],
@@ -586,6 +624,12 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
         findById: () => Promise.resolve(user),
       } as unknown as Model<UserDocument>;
 
+      await expect(
+        executeDeleteProfileSection(userModel, user._id, "datos-personales"),
+      ).rejects.toThrow(ForbiddenException);
+
+      // When identity is NOT yet verified, deleting datos-personales clears RUNT license fields
+      user.identityVerified = false;
       await executeDeleteProfileSection(
         userModel,
         user._id,
@@ -616,6 +660,84 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
       expect(licAlert?.expiryDate).toBeNull();
       expect(licAlert?.daysRemaining).toBeNull();
       expect(licAlert?.runtStatus).toBe("NO_REGISTRA");
+    });
+
+    it("CRIT-01: blocks name stuffing, requires declaredDob for CC, omits checks on failure, and blocks re-verifying another document", async () => {
+      // Name dictionary stuffing must be rejected; legitimate Colombian partial names still pass
+      expect(
+        namesMatch(
+          "JUAN CARLOS MARIA JOSE LUIS PEREZ GOMEZ RODRIGUEZ",
+          "JUAN PEREZ",
+        ),
+      ).toBe(false);
+      expect(namesMatch("JUAN CARLOS", "JUAN CARLOS PEREZ GOMEZ")).toBe(false);
+      expect(namesMatch("JUAN PEREZ", "JUAN CARLOS PEREZ GOMEZ")).toBe(true);
+
+      // Missing fechaNacimiento on CC fails verification with checks: null (no PII oracle)
+      const userNoDob = makeMockUser();
+      let verifikCalls = 0;
+      const userModelNoDob = {
+        findById: () => Promise.resolve(userNoDob),
+        findOne: () => ({ lean: () => Promise.resolve(null) }),
+      } as unknown as Model<UserDocument>;
+      const verifikService = {
+        isConfigured: () => true,
+        verifyCedulaPremium: () => {
+          verifikCalls++;
+          return Promise.resolve({
+            ok: true as const,
+            record: {
+              documentType: "CC",
+              documentNumber: "1020304050",
+              fullName: "JUAN PEREZ",
+              firstName: "JUAN",
+              lastName: "PEREZ",
+              arrayName: ["JUAN", "PEREZ"],
+              dateOfBirth: "1990-01-01",
+              gender: "M",
+              status: "VIGENTE",
+              expirationDate: null,
+              verifikId: "vfk-dob-1",
+            },
+          });
+        },
+      } as unknown as VerifikService;
+
+      const svc = new IdentityVerificationService(
+        userModelNoDob,
+        verifikService,
+        makeKvCacheMock([]),
+      );
+      const failRes = await svc.verifyIdentity(userNoDob._id);
+      expect(failRes.verified).toBe(false);
+      expect(failRes.checks).toBeNull();
+      expect(verifikCalls).toBe(1);
+
+      // Already-verified account attempting another document throws ConflictException without querying Verifik
+      const verifiedUser = makeMockUser({
+        identityVerified: true,
+        identityVerification: {
+          documentType: "CC",
+          documentNumber: "1020304050",
+          fullName: "JUAN PEREZ",
+        },
+      });
+      const verifiedModel = {
+        findById: () => Promise.resolve(verifiedUser),
+        findOne: () => ({ lean: () => Promise.resolve(null) }),
+      } as unknown as Model<UserDocument>;
+      const svcVerified = new IdentityVerificationService(
+        verifiedModel,
+        verifikService,
+        makeKvCacheMock([]),
+      );
+      await expect(
+        svcVerified.verifyIdentity(verifiedUser._id, {
+          documentType: "CC",
+          documentNumber: "9988776655",
+        }),
+      ).rejects.toThrow(ConflictException);
+      expect(verifikCalls).toBe(1);
     });
   });
 });

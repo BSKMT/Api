@@ -15,7 +15,10 @@ import {
   encryptSessionCookies,
   extractSessionTokenFromCookies,
 } from "./login-otp-crypto.helper";
-import { dispatchBirdVerification } from "./login-otp-check.helper";
+import {
+  dispatchBirdVerification,
+  revokeEncryptedOtpSession,
+} from "./login-otp-check.helper";
 import { BirdVerifyService } from "../bird-verify/bird-verify.service";
 import type { AuthPortal } from "./better-auth.types";
 
@@ -240,6 +243,23 @@ export async function executeDispatchOtpAndSave(
     throw err;
   }
 
+  const normalizedTargetEmail = targetEmail.toLowerCase();
+  const priorPendingRecords = await otpModel.find({
+    email: normalizedTargetEmail,
+    status: "pending",
+  });
+  if (priorPendingRecords.length > 0) {
+    await Promise.all(
+      priorPendingRecords.map((rec: LoginOtpDocument) =>
+        revokeEncryptedOtpSession(rec, sessionEncKey, logger),
+      ),
+    );
+    await otpModel.updateMany(
+      { email: normalizedTargetEmail, status: "pending" },
+      { $set: { status: "expired" } },
+    );
+  }
+
   const requestId = randomBytes(16).toString("hex");
   const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
   const encryptedCookies = encryptSessionCookies(
@@ -249,7 +269,7 @@ export async function executeDispatchOtpAndSave(
 
   const otpRecord = await otpModel.create({
     requestId,
-    email: targetEmail,
+    email: normalizedTargetEmail,
     betterAuthId: session.betterAuthId,
     sessionCookies: encryptedCookies,
     status: "pending",

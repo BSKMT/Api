@@ -14,11 +14,12 @@ import {
   Query,
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import {
   ArrayMaxSize,
   IsArray,
   IsNotEmpty,
+  IsNumber,
   IsObject,
   IsOptional,
   IsString,
@@ -55,6 +56,7 @@ class WebhookBatchBodyDto {
   source?: string;
 
   @IsOptional()
+  @IsNumber()
   enqueuedAt?: number;
 }
 
@@ -70,7 +72,8 @@ class WebhookBatchItemDto {
   body!: WebhookBatchBodyDto;
 
   @IsOptional()
-  timestamp?: string | number | Date;
+  @IsNumber()
+  timestamp?: number;
 }
 
 class WebhookBatchPayloadDto {
@@ -154,14 +157,21 @@ export class PaymentsController {
         infer: true,
       })
       ?.trim();
+    const providedSecret = edgeSecret?.trim() ?? "";
 
-    const providedBuf = Buffer.from(edgeSecret?.trim() ?? "", "utf8");
-    const expectedBuf = Buffer.from(expectedSecret ?? "", "utf8");
-    if (
-      !expectedSecret ||
-      providedBuf.length !== expectedBuf.length ||
-      !timingSafeEqual(providedBuf, expectedBuf)
-    ) {
+    if (!expectedSecret || !providedSecret) {
+      throw new UnauthorizedException(
+        "Unauthorized edge webhook batch delivery",
+      );
+    }
+
+    const providedHash = createHash("sha256")
+      .update(providedSecret, "utf8")
+      .digest();
+    const expectedHash = createHash("sha256")
+      .update(expectedSecret, "utf8")
+      .digest();
+    if (!timingSafeEqual(providedHash, expectedHash)) {
       throw new UnauthorizedException(
         "Unauthorized edge webhook batch delivery",
       );

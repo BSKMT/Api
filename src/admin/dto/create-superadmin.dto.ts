@@ -5,8 +5,11 @@ import {
   MinLength,
   MaxLength,
   IsArray,
+  ArrayMaxSize,
+  IsIn,
 } from "class-validator";
 import { Transform } from "class-transformer";
+import { VALID_ADMIN_MODULES } from "./create-administrator.dto";
 
 export class CreateSuperAdminDto {
   @IsString()
@@ -68,6 +71,8 @@ export class CreateSuperAdminDto {
     return undefined;
   })
   @IsArray()
+  @ArrayMaxSize(20)
+  @IsIn(VALID_ADMIN_MODULES, { each: true })
   @IsOptional()
   adminPermissions?: string[];
 
@@ -132,7 +137,7 @@ export class CreateSuperAdminDto {
   role?: string;
 
   @IsString()
-  @MinLength(8)
+  @MinLength(12)
   @MaxLength(128)
   password!: string;
 }

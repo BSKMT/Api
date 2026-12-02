@@ -51,7 +51,10 @@ export class PanelController {
   @Get()
   async getPanel(@Req() req: AuthenticatedRequest) {
     const user = req.user;
-    const fullUser = await this.usersService.findById(user.userId);
+    const fullUser = await this.usersService.findById(
+      user.userId,
+      "-profile.salud-seguridad -profile.documentacion-legal -settings",
+    );
 
     if (!fullUser) {
       return { user: null, activity: {}, profile: {} };

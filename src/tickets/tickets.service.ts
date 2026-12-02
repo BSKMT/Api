@@ -1,4 +1,10 @@
-import { Injectable, Logger, NotFoundException } from "@nestjs/common";
+import {
+  Injectable,
+  Logger,
+  NotFoundException,
+  BadRequestException,
+  ForbiddenException,
+} from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
 import {
@@ -32,6 +38,53 @@ import { BirdSmsService } from "../bird/bird-sms.service";
 import { BirdWhatsappService } from "../bird/bird-whatsapp.service";
 import { BirdRealtimeService } from "../bird/bird-realtime.service";
 import { UsersService } from "../users/users.service";
+import { UserRole, UserSubrole } from "../users/schemas/user.schema";
+
+const SUPPORT_ELIGIBLE_ROLES = new Set<string>([
+  UserRole.ADMIN,
+  UserRole.MODERATOR,
+]);
+
+const SUPPORT_ELIGIBLE_SUBROLES = new Set<string>([
+  UserSubrole.GESTOR_ATENCION_MIEMBRO,
+  UserSubrole.LIDER_ATENCION_MIEMBRO,
+  UserSubrole.GESTOR_OFICINA,
+  UserSubrole.LIDER_COMUNIDAD,
+]);
+
+function assertAssigneeEligible(
+  assignee: { role?: string; subrol?: string | null; isActive?: boolean },
+  actorRole?: string,
+): void {
+  if (assignee.isActive === false) {
+    throw new BadRequestException("El usuario asignado está inactivo");
+  }
+
+  const targetRole = (assignee.role || "").toLowerCase();
+  const callerRole = (actorRole || "").toLowerCase();
+
+  if (targetRole === String(UserRole.SUPERADMIN)) {
+    if (callerRole !== String(UserRole.SUPERADMIN)) {
+      throw new ForbiddenException(
+        "Solo un Superadministrador puede asignar tickets a una cuenta de Superadministrador.",
+      );
+    }
+    return;
+  }
+
+  const hasEligibleRole = SUPPORT_ELIGIBLE_ROLES.has(targetRole);
+  const hasEligibleSubrole =
+    typeof assignee.subrol === "string" &&
+    SUPPORT_ELIGIBLE_SUBROLES.has(assignee.subrol);
+  const isSupportGestor =
+    targetRole === String(UserRole.GESTOR) && hasEligibleSubrole;
+
+  if (!hasEligibleRole && !isSupportGestor && !hasEligibleSubrole) {
+    throw new BadRequestException(
+      "El usuario seleccionado no posee un rol de soporte válido para asignación de tickets.",
+    );
+  }
+}
 
 @Injectable()
 export class TicketsService {
@@ -112,6 +165,7 @@ export class TicketsService {
     text: string;
     senderName?: string;
     messageId?: string;
+    emailAuthenticated?: boolean;
   }): Promise<TicketDocument> {
     return processInboundMessage(params, {
       ticketModel: this.ticketModel,
@@ -121,6 +175,20 @@ export class TicketsService {
       birdRealtimeService: this.birdRealtimeService,
       logger: this.logger,
     });
+  }
+
+  async countRecentWebContactTickets(
+    email: string,
+    windowMs: number,
+  ): Promise<number> {
+    const normalizedEmail = email.trim().toLowerCase();
+    const since = new Date(Date.now() - windowMs);
+    const res = this.ticketModel.countDocuments({
+      channel: TicketChannel.WEB_CONTACT,
+      "customer.email": normalizedEmail,
+      createdAt: { $gte: since },
+    });
+    return typeof res?.exec === "function" ? res.exec() : res;
   }
 
   async updateStatus(
@@ -149,6 +217,7 @@ export class TicketsService {
     ticketId: string,
     assigneeUserId: string,
     actorName: string,
+    actorRole?: string,
   ): Promise<TicketDocument> {
     const ticket = await this.ticketModel.findById(ticketId);
     if (!ticket) throw new NotFoundException("Ticket no encontrado");
@@ -157,6 +226,7 @@ export class TicketsService {
     if (!assignee) {
       throw new NotFoundException("Usuario asignado no encontrado");
     }
+    assertAssigneeEligible(assignee, actorRole);
 
     ticket.assignedTo = {
       userId: String(assignee._id),

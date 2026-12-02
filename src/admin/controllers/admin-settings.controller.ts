@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Param,
+  Query,
   Req,
   UseGuards,
   HttpCode,
@@ -17,7 +18,7 @@ import { AdminSettingsService } from "../services/admin-settings.service";
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe";
 
 interface AuthenticatedRequest extends Request {
-  user: { userId: string; email?: string };
+  user: { userId: string; email?: string; role?: string };
 }
 
 @Controller("admin/settings")
@@ -27,8 +28,16 @@ export class AdminSettingsController {
   constructor(private readonly adminSettingsService: AdminSettingsService) {}
 
   @Get("deletions")
-  async listDeletionRequests() {
-    return this.adminSettingsService.listDeletionRequests();
+  async listDeletionRequests(
+    @Req() req: AuthenticatedRequest,
+    @Query("page") page?: string,
+    @Query("limit") limit?: string,
+  ) {
+    return this.adminSettingsService.listDeletionRequests(
+      req.user.role,
+      page,
+      limit,
+    );
   }
 
   @Post("deletions/:userId/approve")
@@ -48,6 +57,10 @@ export class AdminSettingsController {
     @Req() req: AuthenticatedRequest,
     @Param("userId", ParseObjectIdPipe) userId: string,
   ) {
-    return this.adminSettingsService.rejectDeletion(userId, req.user.userId);
+    return this.adminSettingsService.rejectDeletion(
+      userId,
+      req.user.userId,
+      req.user.role,
+    );
   }
 }

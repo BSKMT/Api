@@ -2,7 +2,7 @@ import { Controller, Get, Header, Res } from "@nestjs/common";
 import { InjectConnection } from "@nestjs/mongoose";
 import { Connection } from "mongoose";
 import { ConfigService } from "@nestjs/config";
-import { SkipThrottle } from "@nestjs/throttler";
+import { SkipThrottle, Throttle } from "@nestjs/throttler";
 import type { Response } from "express";
 import { Public } from "./common/decorators";
 import { issueCsrfCookie } from "./common/csrf/csrf-cookie.helper";
@@ -46,7 +46,7 @@ export class AppController {
    * Genera un token CSRF criptográfico y establece la cookie Double-Submit (NIST CSF 2.0 PR.PS-06).
    */
   @Public()
-  @Get(["csrf-token", "api/csrf-token"])
+  @Get("csrf-token")
   getCsrfToken(@Res({ passthrough: true }) res: Response) {
     const token = issueCsrfCookie(
       res,
@@ -58,7 +58,7 @@ export class AppController {
   }
 
   @Public()
-  @SkipThrottle()
+  @Throttle({ default: { ttl: 60000, limit: 60 } })
   @Get("health")
   getHealth() {
     // Mongoose readyState: 0 = disconnected, 1 = connected, 2 = connecting, 3 = disconnecting

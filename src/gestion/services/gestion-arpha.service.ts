@@ -4,6 +4,7 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  ConflictException,
 } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
@@ -15,6 +16,7 @@ import {
 import { UsersService } from "../../users/users.service";
 import { UserRole, UserSubrole } from "../../users/schemas/user.schema";
 import { MapboxService } from "../../mapbox/mapbox.service";
+import { maskUserId, sanitizeForLog } from "../../common/utils/log-redact.util";
 import {
   AssignArphaDto,
   UpdateGestorLocationDto,
@@ -22,6 +24,48 @@ import {
 } from "../dto/gestion-arpha.dto";
 
 export { AssignArphaDto, UpdateGestorLocationDto, UpdateGestionStatusDto };
+
+const ARPHA_ELIGIBLE_SUBROLES = new Set<string>([
+  UserSubrole.LIDER_ARPHA,
+  UserSubrole.GESTOR_CAMPO_ARPHA,
+  UserSubrole.GESTOR_MESA_ARPHA,
+]);
+
+const ALLOWED_ARPHA_TRANSITIONS: Record<
+  ArphaRequestStatus,
+  readonly ArphaRequestStatus[]
+> = {
+  [ArphaRequestStatus.PENDING]: [
+    ArphaRequestStatus.EN_CAMINO,
+    ArphaRequestStatus.CANCELLED,
+  ],
+  [ArphaRequestStatus.EN_CAMINO]: [
+    ArphaRequestStatus.EN_SITIO,
+    ArphaRequestStatus.COMPLETED,
+    ArphaRequestStatus.CANCELLED,
+  ],
+  [ArphaRequestStatus.EN_SITIO]: [
+    ArphaRequestStatus.COMPLETED,
+    ArphaRequestStatus.CANCELLED,
+  ],
+  [ArphaRequestStatus.COMPLETED]: [],
+  [ArphaRequestStatus.CANCELLED]: [],
+};
+
+function deriveStaffDisplayName(staff: {
+  email?: string;
+  contractorInfo?: { nombres?: string; apellidos?: string } | null;
+  profile?: Record<string, unknown>;
+}): string {
+  const cName =
+    `${staff.contractorInfo?.nombres ?? ""} ${staff.contractorInfo?.apellidos ?? ""}`.trim();
+  if (cName) return cName;
+  const personal = staff.profile?.["datos-personales"] as
+    { primerNombre?: string; primerApellido?: string } | undefined;
+  const pName =
+    `${personal?.primerNombre ?? ""} ${personal?.primerApellido ?? ""}`.trim();
+  return pName || staff.email || "Gestor ARPHA";
+}
 
 @Injectable()
 export class GestionArphaService {
@@ -64,6 +108,7 @@ export class GestionArphaService {
             {
               assignedType: "mesa",
               status: ArphaRequestStatus.PENDING,
+              assignedGestorId: null,
             },
           ],
         };
@@ -93,6 +138,28 @@ export class GestionArphaService {
     dto: AssignArphaDto,
     assignedBy: { userId: string; role?: string; subrol?: string | null },
   ) {
+    // AUD-M01: Verify dto.gestorId exists as an active ARPHA staff member and derive name from DB.
+    const assignee = await this.usersService.findById(
+      dto.gestorId,
+      "email role subrol isActive contractorInfo.nombres contractorInfo.apellidos profile.datos-personales.primerNombre profile.datos-personales.primerApellido",
+    );
+    if (!assignee || assignee.isActive === false) {
+      throw new NotFoundException(
+        "El gestor ARPHA seleccionado no existe o está inactivo",
+      );
+    }
+    const assigneeRole = String(assignee.role ?? "");
+    const isEligibleStaff =
+      assigneeRole === String(UserRole.ADMIN) ||
+      assigneeRole === String(UserRole.SUPERADMIN) ||
+      (typeof assignee.subrol === "string" &&
+        ARPHA_ELIGIBLE_SUBROLES.has(assignee.subrol));
+    if (!isEligibleStaff) {
+      throw new BadRequestException(
+        "El usuario seleccionado no pertenece al equipo operativo de ARPHA",
+      );
+    }
+
     const request = await this.arphaRequestModel.findById(requestId);
     if (!request) {
       throw new NotFoundException("Solicitud ARPHA no encontrada");
@@ -107,16 +174,40 @@ export class GestionArphaService {
       );
     }
 
-    request.assignedGestorId = dto.gestorId;
-    request.assignedGestorName = dto.gestorName;
-    request.assignedTechnician = dto.gestorName;
-    request.assignedType = dto.assignedType;
-    if (dto.eta) request.eta = dto.eta;
-    request.status = ArphaRequestStatus.EN_CAMINO;
+    const canonicalName = deriveStaffDisplayName(assignee);
+    // Preserve EN_SITIO if already on site; only advance PENDING -> EN_CAMINO.
+    const nextStatus =
+      request.status === ArphaRequestStatus.EN_SITIO
+        ? ArphaRequestStatus.EN_SITIO
+        : ArphaRequestStatus.EN_CAMINO;
 
-    const saved = await request.save();
+    const updateSet: Record<string, unknown> = {
+      assignedGestorId: String(assignee._id),
+      assignedGestorName: canonicalName,
+      assignedTechnician: canonicalName,
+      assignedType: dto.assignedType,
+      status: nextStatus,
+    };
+    if (dto.eta) updateSet.eta = dto.eta.trim();
+
+    const saved = await this.arphaRequestModel.findOneAndUpdate(
+      {
+        _id: requestId,
+        status: {
+          $nin: [ArphaRequestStatus.COMPLETED, ArphaRequestStatus.CANCELLED],
+        },
+      },
+      { $set: updateSet },
+      { new: true },
+    );
+    if (!saved) {
+      throw new ConflictException(
+        "La solicitud ARPHA ya fue completada o cancelada",
+      );
+    }
+
     this.logger.log(
-      `ARPHA assigned: req=${requestId} gestor=${dto.gestorName} (${dto.assignedType}) by=${assignedBy.userId}`,
+      `ARPHA assigned: req=${requestId} gestor=${sanitizeForLog(canonicalName)} (${dto.assignedType}) by=${maskUserId(assignedBy.userId)}`,
     );
 
     return saved;
@@ -130,6 +221,16 @@ export class GestionArphaService {
     const request = await this.arphaRequestModel.findById(requestId);
     if (!request) {
       throw new NotFoundException("Solicitud ARPHA no encontrada");
+    }
+
+    // AUD-M01: Block GPS location updates on already-closed requests.
+    if (
+      request.status === ArphaRequestStatus.COMPLETED ||
+      request.status === ArphaRequestStatus.CANCELLED
+    ) {
+      throw new BadRequestException(
+        "No se puede actualizar la ubicación en una solicitud completada o cancelada",
+      );
     }
 
     const isLeaderOrAdmin =
@@ -233,32 +334,72 @@ export class GestionArphaService {
       );
     }
 
+    // AUD-M01: Enforce explicit ARPHA state transition map and restrict EN_SITIO -> CANCELLED to leaders/admins.
+    const allowedNext = ALLOWED_ARPHA_TRANSITIONS[request.status] ?? [];
+    if (!allowedNext.includes(dto.status)) {
+      throw new BadRequestException(
+        `Transición de estado ARPHA no permitida: ${request.status} -> ${dto.status}`,
+      );
+    }
     if (
-      !request.assignedGestorId &&
-      user.subrol === UserSubrole.GESTOR_CAMPO_ARPHA
+      request.status === ArphaRequestStatus.EN_SITIO &&
+      dto.status === ArphaRequestStatus.CANCELLED &&
+      !isLeaderOrAdmin
     ) {
-      request.assignedGestorId = user.userId;
-      request.assignedType = "campo";
+      throw new ForbiddenException(
+        "Solo un líder operativo o administrador puede cancelar un auxilio marcado en sitio.",
+      );
     }
 
-    request.status = dto.status;
+    const filter: Record<string, unknown> = {
+      _id: requestId,
+      status: request.status,
+    };
+    const updateSet: Record<string, unknown> = {
+      status: dto.status,
+    };
+    const updateUnset: Record<string, 1> = {};
+
+    if (isFieldGestorClaiming) {
+      // Atomic self-claim prevents two field gestores from claiming the same PENDING request simultaneously.
+      filter.assignedGestorId = null;
+      updateSet.assignedGestorId = user.userId;
+      updateSet.assignedType = "campo";
+    } else if (!isLeaderOrAdmin) {
+      filter.assignedGestorId = user.userId;
+    }
+
     if (dto.resolution) {
-      request.resolution = dto.resolution;
+      updateSet.resolution = dto.resolution.trim();
     }
 
     if (dto.status === ArphaRequestStatus.EN_SITIO) {
-      request.arrivedAt ??= new Date();
+      if (!request.arrivedAt) updateSet.arrivedAt = new Date();
     } else if (dto.status === ArphaRequestStatus.COMPLETED) {
-      request.resolvedAt = new Date();
-      request.activeRequestKey = undefined;
-      request.set("activeRequestKey", undefined);
+      updateSet.resolvedAt = new Date();
+      updateUnset.activeRequestKey = 1;
     } else if (dto.status === ArphaRequestStatus.CANCELLED) {
-      request.cancelledAt = new Date();
-      request.activeRequestKey = undefined;
-      request.set("activeRequestKey", undefined);
+      updateSet.cancelledAt = new Date();
+      updateUnset.activeRequestKey = 1;
     }
 
-    return request.save();
+    const updateDoc: Record<string, unknown> = { $set: updateSet };
+    if (Object.keys(updateUnset).length > 0) {
+      updateDoc.$unset = updateUnset;
+    }
+
+    const updated = await this.arphaRequestModel.findOneAndUpdate(
+      filter,
+      updateDoc,
+      { new: true },
+    );
+    if (!updated) {
+      throw new ConflictException(
+        "La solicitud ARPHA fue modificada o tomada por otro gestor simultáneamente.",
+      );
+    }
+
+    return updated;
   }
 
   async listAvailableGestores() {

@@ -2,40 +2,37 @@ import {
   Controller,
   Get,
   Post,
+  Param,
+  Body,
   Headers,
   HttpCode,
   HttpStatus,
   UnauthorizedException,
+  BadRequestException,
+  UseGuards,
   Logger,
 } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { IsInt, IsMongoId, IsOptional, Min } from "class-validator";
 import type { EnvironmentConfig } from "../config/config.interface";
 import { MembershipExpirationService } from "./services/membership-expiration.service";
 import { Public } from "../common/decorators";
+import { InternalEdgeSecretGuard } from "../common/guards/internal-edge-secret.guard";
 
-/**
- * MembershipExpirationController — HTTP entry point for Vercel Cron.
- *
- * Background: NestJS `@Cron` decorators rely on a long-lived process.
- * On Vercel serverless the function instance is frozen between
- * invocations so `@Cron` callbacks never fire — expired members kept
- * `MEMBER` role and benefits indefinitely (A-7). This controller exposes
- * an HTTP route that Vercel Cron hits on a fixed schedule.
- *
- * Security: requests must include
- *   `X-Cron-Secret: <CRON_SECRET>`
- * matching the Vercel env var; otherwise the route 400s. The route is
- * declared outside the throttler's default scope (Vercel uses HTTP
- * signing but the secret is a defense-in-depth) and is intentionally
- * not authenticated via SessionGuard (no human user calls it).
- *
- * Vercel Cron sends the configured secret via the `Authorization: Bearer
- * <secret>` header automatically. We accept either `X-Cron-Secret`
- * (legacy/explicit) or the `Bearer` token from `Authorization` so the
- * endpoint remains portable.
- */
-@Controller("internal/cron")
+const SAFE_WORKFLOW_MEMBERSHIP_ID = /^[a-zA-Z0-9_-]{1,64}$/;
+
+class InternalMembershipWorkflowDto {
+  @IsMongoId()
+  userId!: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  activatedAt?: number;
+}
+
+@Controller("internal")
 export class MembershipExpirationController {
   private readonly logger = new Logger(MembershipExpirationController.name);
 
@@ -45,8 +42,8 @@ export class MembershipExpirationController {
   ) {}
 
   @Public()
-  @Get("membership-expiration")
-  @Post("membership-expiration")
+  @Get("cron/membership-expiration")
+  @Post("cron/membership-expiration")
   @HttpCode(HttpStatus.OK)
   async runMembershipExpiration(
     @Headers("x-cron-secret") headerSecret: string | undefined,
@@ -60,11 +57,45 @@ export class MembershipExpirationController {
     return { ok: true, elapsedMs: elapsed };
   }
 
+  @Public()
+  @UseGuards(InternalEdgeSecretGuard)
+  @Post("membership/:id/activate")
+  @HttpCode(HttpStatus.OK)
+  async confirmWorkflowActivation(
+    @Param("id") membershipId: string,
+    @Body() dto: InternalMembershipWorkflowDto,
+  ) {
+    if (!SAFE_WORKFLOW_MEMBERSHIP_ID.test(membershipId)) {
+      throw new BadRequestException("Identificador de membresía inválido");
+    }
+    return this.expirationService.confirmWorkflowActivationState(
+      dto.userId,
+      membershipId,
+    );
+  }
+
+  @Public()
+  @UseGuards(InternalEdgeSecretGuard)
+  @Post("membership/:id/sweep-expiration")
+  @HttpCode(HttpStatus.OK)
+  async sweepWorkflowExpiration(
+    @Param("id") membershipId: string,
+    @Body() dto: InternalMembershipWorkflowDto,
+  ) {
+    if (!SAFE_WORKFLOW_MEMBERSHIP_ID.test(membershipId)) {
+      throw new BadRequestException("Identificador de membresía inválido");
+    }
+    return this.expirationService.sweepSingleMemberExpiration(
+      dto.userId,
+      membershipId,
+    );
+  }
+
   /**
    * Defense-in-depth secret check. Accepts either the dedicated
    * `X-Cron-Secret` header (explicit) or the Vercel-Cron-default
-   * `Authorization: Bearer <secret>` header. The constant-time compare
-   * prevents header-based timing side channels.
+   * `Authorization: Bearer <secret>` header. SHA-256 + timingSafeEqual
+   * prevents header-based timing side channels including secret length leakage.
    */
   private assertSecret(
     headerSecret: string | undefined,
@@ -81,12 +112,15 @@ export class MembershipExpirationController {
         ? authorization.slice("Bearer ".length)
         : undefined) ??
       "";
-    const expectedBuf = Buffer.from(expected);
-    const providedBuf = Buffer.from(provided);
-    if (
-      providedBuf.length !== expectedBuf.length ||
-      !timingSafeEqual(providedBuf, expectedBuf)
-    ) {
+    if (!provided) {
+      this.logger.warn(
+        "Unauthorized cron invocation — secret mismatch (or missing).",
+      );
+      throw new UnauthorizedException("Invalid or missing cron secret");
+    }
+    const expectedHash = createHash("sha256").update(expected, "utf8").digest();
+    const providedHash = createHash("sha256").update(provided, "utf8").digest();
+    if (!timingSafeEqual(providedHash, expectedHash)) {
       this.logger.warn(
         "Unauthorized cron invocation — secret mismatch (or missing).",
       );

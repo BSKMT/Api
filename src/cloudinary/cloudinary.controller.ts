@@ -13,12 +13,17 @@ import {
   ForbiddenException,
   HttpCode,
   HttpStatus,
+  Optional,
   Req,
 } from "@nestjs/common";
 import { FileInterceptor } from "@nestjs/platform-express";
 import { Throttle } from "@nestjs/throttler";
 import { CloudinaryService } from "./cloudinary.service";
 import { Public } from "../common/decorators/public.decorator";
+import {
+  SecurityAuditService,
+  AuditSeverity,
+} from "../common/audit/security-audit.service";
 import {
   UploadImageDto,
   UploadBase64Dto,
@@ -27,9 +32,9 @@ import {
 } from "./dto/upload.dto";
 import {
   sanitizeFolder,
-  isStaffUser,
-  isAdminOrSuperAdmin,
   assertFolderAccess,
+  assertPdfAllowedForFolder,
+  assertDeleteAssetPermission,
   buildTagsAndMetadata,
   validateSignatureParams,
   fileUploadInterceptorOptions,
@@ -39,7 +44,10 @@ import type { AuthenticatedRequest } from "./cloudinary.utils";
 @Controller("cloudinary")
 @Throttle({ default: { ttl: 60000, limit: 15 } })
 export class CloudinaryController {
-  constructor(private readonly cloudinaryService: CloudinaryService) {}
+  constructor(
+    private readonly cloudinaryService: CloudinaryService,
+    @Optional() private readonly securityAudit?: SecurityAuditService,
+  ) {}
 
   @Public()
   @Get("config")
@@ -68,6 +76,7 @@ export class CloudinaryController {
 
     const folder = sanitizeFolder(body.folder);
     assertFolderAccess(folder, req.user);
+    assertPdfAllowedForFolder(folder, file.mimetype, req.user);
 
     const { tags, metadata } = buildTagsAndMetadata(
       folder,
@@ -99,6 +108,8 @@ export class CloudinaryController {
 
     const folder = sanitizeFolder(body.folder);
     assertFolderAccess(folder, req.user);
+    const mimeMatch = /^data:([^;]+);base64,/.exec(body.image);
+    assertPdfAllowedForFolder(folder, mimeMatch?.[1], req.user);
 
     const { tags, metadata } = buildTagsAndMetadata(
       folder,
@@ -126,13 +137,15 @@ export class CloudinaryController {
   ) {
     const rawParams = body.paramsToSign || {};
     const filteredParams = validateSignatureParams(rawParams, req.user);
-    const signatureData =
-      this.cloudinaryService.generateUploadSignature(filteredParams);
+    const signatureData = this.cloudinaryService.generateUploadSignature(
+      filteredParams,
+      req.user?.userId,
+    );
 
     return {
       success: true,
       ...signatureData,
-      folder: filteredParams.folder,
+      folder: signatureData.folder ?? filteredParams.folder,
       overwrite: signatureData.overwrite ?? "false",
     };
   }
@@ -162,21 +175,27 @@ export class CloudinaryController {
   @HttpCode(HttpStatus.OK)
   async deleteAsset(
     @Param("publicId") publicIdParam: string | string[] | undefined,
-    @Query("publicId") publicIdQuery: string | undefined,
-    @Body("publicId") publicIdBody: string | undefined,
+    @Query("publicId") publicIdQuery: unknown,
+    @Body("publicId") publicIdBody: unknown,
     @Req() req: AuthenticatedRequest,
   ) {
-    if (!isStaffUser(req.user?.role, req.user?.subrol, req.user?.authPortal)) {
-      throw new ForbiddenException(
-        "No tienes permisos suficientes para eliminar archivos de Cloudinary. Operación restringida a sesiones administrativas/operativas (3FA/4FA).",
-      );
+    let rawId: unknown;
+    if (Array.isArray(publicIdParam)) {
+      rawId = publicIdParam
+        .filter(
+          (seg): seg is string => typeof seg === "string" && seg.length > 0,
+        )
+        .join("/");
+    } else if (typeof publicIdParam === "string" && publicIdParam.length > 0) {
+      rawId = publicIdParam;
+    } else if (typeof publicIdQuery === "string" && publicIdQuery.length > 0) {
+      rawId = publicIdQuery;
+    } else if (typeof publicIdBody === "string" && publicIdBody.length > 0) {
+      rawId = publicIdBody;
     }
 
-    const rawId = Array.isArray(publicIdParam)
-      ? publicIdParam.filter(Boolean).join("/")
-      : publicIdParam || publicIdQuery || publicIdBody;
-
-    const resolvedPublicId = (rawId || "").trim().replace(/^\/+/, "");
+    const resolvedPublicId =
+      typeof rawId === "string" ? rawId.trim().replace(/^\/+/, "") : "";
 
     if (!resolvedPublicId) {
       throw new BadRequestException(
@@ -195,29 +214,32 @@ export class CloudinaryController {
       );
     }
 
-    const userRole = req.user?.role;
-    const isAdmin = isAdminOrSuperAdmin(
-      typeof userRole === "string" ? userRole : undefined,
-      req.user?.authPortal,
-    );
-    const adminOnlyPrefixes = [
-      "bskmt/documents/",
-      "bskmt/profiles/",
-      "bskmt/users/",
-      "bskmt/contracts/",
-      "bskmt/legal/",
-      "bskmt/general/",
-    ];
-    if (
-      !isAdmin &&
-      adminOnlyPrefixes.some((prefix) => resolvedPublicId.startsWith(prefix))
-    ) {
-      throw new ForbiddenException(
-        "Solo Administradores o Superadministradores pueden eliminar este tipo de recurso en Cloudinary.",
-      );
-    }
+    // HIGH-02: Enforce module-scoped role/subrole/adminPermissions before deleting assets.
+    assertDeleteAssetPermission(resolvedPublicId, req.user);
 
     const res = await this.cloudinaryService.deleteFile(resolvedPublicId);
+
+    void this.securityAudit?.recordEvent({
+      requestId:
+        (req.headers?.["x-request-id"] as string | undefined) ||
+        "cloudinary-delete",
+      eventType: "CLOUDINARY_ASSET_DELETED",
+      severity: AuditSeverity.WARN,
+      clientIp: req.ip || "unknown",
+      method: req.method || "DELETE",
+      path: "/api/cloudinary",
+      statusCode: HttpStatus.OK,
+      userId: req.user?.userId,
+      userAgent: req.headers?.["user-agent"] ?? null,
+      details: {
+        action: "cloudinary_delete_asset",
+        publicId: resolvedPublicId,
+        role: req.user?.role,
+        subrol: req.user?.subrol ?? null,
+        result: res.result,
+      },
+    });
+
     return {
       success: true,
       ...res,

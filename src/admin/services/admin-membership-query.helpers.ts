@@ -59,12 +59,16 @@ export async function queryTransactions(
   };
 }
 
+const MEMBER_SENSITIVE_EXCLUSIONS =
+  "-password -refreshTokenHash -settings -betterAuthId -pendingPhone -pendingEmail -identityVerification.verifikId -profile.salud-seguridad -profile.documentacion-legal -contractorInfo -adminPermissions -username -internalCode -friendRequests";
+
 export async function queryMembers(
   userModel: Model<UserDocument>,
   filters: {
     status?: "active" | "expired" | "user";
     limit?: number;
     page?: number;
+    callerRole?: string;
   },
 ) {
   const filter: Record<string, unknown> = {};
@@ -73,13 +77,16 @@ export async function queryMembers(
   if (filters.status === "expired") {
     filter.membershipExpired = true;
   }
+  if (
+    (filters.callerRole || "").toLowerCase() !== String(UserRole.SUPERADMIN) &&
+    !filter.role
+  ) {
+    filter.role = { $ne: UserRole.SUPERADMIN };
+  }
 
   const limit = parsePositiveInt(filters.limit, 50, 100);
   const page = parsePositiveInt(filters.page, 1, 10000);
   const skip = (page - 1) * limit;
-
-  const SENSITIVE_PROFILE_EXCLUSIONS =
-    "-profile.salud-seguridad -profile.documentacion-legal";
 
   const [items, total] = await Promise.all([
     userModel
@@ -87,7 +94,7 @@ export async function queryMembers(
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit)
-      .select("-betterAuthId " + SENSITIVE_PROFILE_EXCLUSIONS)
+      .select(MEMBER_SENSITIVE_EXCLUSIONS)
       .lean(),
     userModel.countDocuments(filter),
   ]);
@@ -105,13 +112,16 @@ export async function queryMemberDetails(
   userModel: Model<UserDocument>,
   transactionModel: Model<MembershipTransactionDocument>,
   userId: string,
+  callerRole?: string,
 ) {
-  // L-06: Exclude sensitive internal auth/KYC/medical/legal fields.
+  const filter: Record<string, unknown> = { _id: userId };
+  if ((callerRole || "").toLowerCase() !== String(UserRole.SUPERADMIN)) {
+    filter.role = { $ne: UserRole.SUPERADMIN };
+  }
+  // L-06: Exclude sensitive internal auth/KYC/medical/legal/staff fields.
   const user = await userModel
-    .findById(userId)
-    .select(
-      "-password -refreshTokenHash -betterAuthId -pendingPhone -pendingEmail -identityVerification.verifikId -profile.salud-seguridad -profile.documentacion-legal",
-    )
+    .findOne(filter)
+    .select(MEMBER_SENSITIVE_EXCLUSIONS)
     .lean();
   if (!user) {
     throw new NotFoundException("Usuario no encontrado");

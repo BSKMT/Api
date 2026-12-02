@@ -125,35 +125,41 @@ export function calculatePredictiveHealth(
     Math.round(brakeRemainingKm / inferredDailyRate),
   );
 
+  const report: PredictiveHealthResult["report"] = isLegend
+    ? {
+        isLockedForFree: false,
+        oil: {
+          lifePercent: oilLifePercent,
+          remainingKm: oilRemainingKm,
+          remainingDays: oilRemainingDays,
+          lastServiceKm: lastOilKm,
+          status: getComponentHealthStatus(oilLifePercent),
+        },
+        chainKit: {
+          lifePercent: chainLifePercent,
+          remainingKm: chainRemainingKm,
+          remainingDays: chainRemainingDays,
+          lastServiceKm: lastChainKm,
+          status: getComponentHealthStatus(chainLifePercent),
+        },
+        brakes: {
+          lifePercent: brakeLifePercent,
+          remainingKm: brakeRemainingKm,
+          remainingDays: brakeRemainingDays,
+          lastServiceKm: lastBrakesKm,
+          status: getComponentHealthStatus(brakeLifePercent),
+        },
+      }
+    : {
+        isLockedForFree: true,
+      };
+
   return {
     brakeLifePercent,
     oilLifePercent,
     chainLifePercent,
     oilRemainingKm,
-    report: {
-      isLockedForFree: !isLegend,
-      oil: {
-        lifePercent: oilLifePercent,
-        remainingKm: oilRemainingKm,
-        remainingDays: oilRemainingDays,
-        lastServiceKm: lastOilKm,
-        status: getComponentHealthStatus(oilLifePercent),
-      },
-      chainKit: {
-        lifePercent: chainLifePercent,
-        remainingKm: chainRemainingKm,
-        remainingDays: chainRemainingDays,
-        lastServiceKm: lastChainKm,
-        status: getComponentHealthStatus(chainLifePercent),
-      },
-      brakes: {
-        lifePercent: brakeLifePercent,
-        remainingKm: brakeRemainingKm,
-        remainingDays: brakeRemainingDays,
-        lastServiceKm: lastBrakesKm,
-        status: getComponentHealthStatus(brakeLifePercent),
-      },
-    },
+    report,
   };
 }
 

@@ -28,15 +28,22 @@ function escapeHtml(str: string): string {
   );
 }
 
-function sanitizeHrefUrl(rawUrl: string): string {
+export function sanitizeUrlProtocol(
+  rawUrl: string,
+  fallback = "https://dash.bskmt.com",
+): string {
   const trimmed = rawUrl.trim();
-  if (/^https?:\/\//i.test(trimmed)) {
-    return escapeHtml(trimmed);
+  if (/^https?:\/\//i.test(trimmed) && !/[\r\n\t\0]/.test(trimmed)) {
+    return trimmed;
   }
-  return "https://dash.bskmt.com";
+  return fallback;
 }
 
-function sanitizeQrDataUrl(rawUrl: string): string {
+export function sanitizeHrefUrl(rawUrl: string): string {
+  return escapeHtml(sanitizeUrlProtocol(rawUrl));
+}
+
+export function sanitizeQrDataUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (/^data:image\/(?:png|jpeg|webp);base64,[a-z0-9+/=]+$/i.test(trimmed)) {
     return trimmed;

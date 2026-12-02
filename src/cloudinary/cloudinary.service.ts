@@ -20,6 +20,7 @@ import {
   buildCloudinaryUploadOptions,
 } from "./cloudinary-url.service";
 import { validateFileMagicBytes } from "./cloudinary.utils";
+import { sanitizeForLog } from "../common/utils/log-redact.util";
 import type {
   CloudinaryUploadResult,
   UploadOptions,
@@ -132,12 +133,12 @@ export class CloudinaryService {
           clearTimeout(timer);
           if (error || !result) {
             this.logger.error(
-              `Cloudinary upload error: ${error?.message || "Unknown error"}`,
+              `Cloudinary upload error: ${sanitizeForLog(error?.message || "Unknown error")}`,
               error?.stack,
             );
             return reject(
               new BadRequestException(
-                `Error al subir archivo a Cloudinary: ${error?.message || "Error desconocido"}`,
+                "No se pudo procesar o subir el archivo multimedia.",
               ),
             );
           }
@@ -211,9 +212,11 @@ export class CloudinaryService {
     } catch (err: unknown) {
       if (err instanceof ServiceUnavailableException) throw err;
       const msg = err instanceof Error ? err.message : String(err);
-      this.logger.error(`Error uploading base64 to Cloudinary: ${msg}`);
+      this.logger.error(
+        `Error uploading base64 to Cloudinary: ${sanitizeForLog(msg)}`,
+      );
       throw new BadRequestException(
-        `Error al subir imagen: ${msg || "Error desconocido"}`,
+        "No se pudo procesar o subir la imagen proporcionada.",
       );
     }
   }
@@ -233,17 +236,20 @@ export class CloudinaryService {
     } catch (err: unknown) {
       if (err instanceof ServiceUnavailableException) throw err;
       const msg = err instanceof Error ? err.message : String(err);
-      this.logger.error(`Error deleting asset ${publicId}: ${msg}`);
+      this.logger.error(
+        `Error deleting asset ${sanitizeForLog(publicId)}: ${sanitizeForLog(msg)}`,
+      );
       throw new BadRequestException(
-        `Error al eliminar archivo de Cloudinary: ${msg}`,
+        "No se pudo eliminar el recurso multimedia.",
       );
     }
   }
 
   generateUploadSignature(
     paramsToSign: Record<string, unknown> = {},
+    userId?: string,
   ): UploadSignatureResult {
-    return this.urlService.generateUploadSignature(paramsToSign);
+    return this.urlService.generateUploadSignature(paramsToSign, userId);
   }
 
   getOptimizedUrl(

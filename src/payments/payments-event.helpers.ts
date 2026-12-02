@@ -10,10 +10,12 @@ import {
   verifyActiveMember,
   buildBoldResponse,
 } from "./payments-creation.helpers";
+import { maskReference, maskUserId } from "../common/utils/log-redact.util";
 import type { EventCoursePaymentDeps } from "./payments-event-course.helpers";
 
 function validateEventRegistrationAndTier(
   registration: {
+    status?: string;
     registrationType?: string;
     attendanceMode?: string;
     paymentConfirmed?: boolean;
@@ -23,6 +25,11 @@ function validateEventRegistrationAndTier(
   if (!registration) {
     throw new BadRequestException(
       "Debes registrarte previamente en el evento antes de iniciar el pago.",
+    );
+  }
+  if (registration.status === "CANCELLED") {
+    throw new BadRequestException(
+      "Tu inscripción para este evento fue cancelada. Regístrate nuevamente antes de iniciar el pago.",
     );
   }
   if (registration.paymentConfirmed) {
@@ -58,7 +65,8 @@ function calculateEventTierAmountAndDescription(
   tier: string,
 ): { amount: number; description: string } {
   const isNonMemberTier = !MEMBER_TIERS.has(tier);
-  const requiresPrice = isNonMemberTier || tier === "member-companion";
+  const requiresPrice =
+    isNonMemberTier || tier === "member-companion" || !event.membersFree;
   const basePrice = event.nonMemberPrice ?? null;
   if (requiresPrice && (basePrice === null || basePrice <= 0)) {
     throw new BadRequestException(
@@ -68,6 +76,14 @@ function calculateEventTierAmountAndDescription(
   const safeBasePrice = basePrice ?? 0;
   const companionPrice =
     event.companionPrice ?? Math.round(safeBasePrice * 0.5);
+  if (
+    COMPANION_TIERS.has(tier) &&
+    (!Number.isFinite(companionPrice) || companionPrice <= 0)
+  ) {
+    throw new BadRequestException(
+      "El evento no tiene un precio válido configurado para acompañantes. Contacta al administrador.",
+    );
+  }
 
   switch (tier) {
     case "member-solo": {
@@ -148,12 +164,15 @@ export async function createEventPaymentHelper(
 
   if (amount === 0) {
     transaction.status = "APPROVED";
+    transaction.benefitGranted = true;
     await transaction.save();
     deps.logger.log(
-      `Free tier payment auto-approved: ${reference} for user ${userId}`,
+      `Free tier payment auto-approved: ${maskReference(reference)} for user ${maskUserId(userId)}`,
     );
-    await deps.linkPaymentByPurpose(transaction);
-    await deps.processAlegraInvoicing(transaction);
+    const linked = await deps.linkPaymentByPurpose(transaction);
+    if (linked) {
+      await deps.processAlegraInvoicing(transaction);
+    }
     return {
       reference,
       amount,

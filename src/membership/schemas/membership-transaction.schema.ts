@@ -38,6 +38,9 @@ export class MembershipTransaction {
   @Prop({ default: false })
   isRenewal!: boolean;
 
+  @Prop({ type: Number, default: null })
+  seasonYear?: number | null;
+
   // M9: Track credit used so it can be reverted if payment fails
   @Prop({ type: Number, default: 0 })
   creditUsedAmount!: number;
@@ -81,6 +84,7 @@ MembershipTransactionSchema.index({ boldPaymentId: 1 }, { sparse: true });
 MembershipTransactionSchema.index(
   {
     userId: 1,
+    seasonYear: 1,
     paymentPlan: 1,
     isRenewal: 1,
     installmentNumber: 1,

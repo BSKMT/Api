@@ -1,3 +1,5 @@
 import { createObserveModule } from "@nestjs/observe";
 
-export const { ObserveModule, ObserveInstrument } = createObserveModule();
+export const { ObserveModule, ObserveInstrument } = createObserveModule({
+  sourceContext: false,
+});

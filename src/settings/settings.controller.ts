@@ -105,15 +105,22 @@ export class SettingsController {
   @Throttle({ medium: { ttl: 60000, limit: 3 } })
   @HttpCode(HttpStatus.OK)
   async requestDeletion(@Req() req: Request, @Body() dto: DeleteAccountDto) {
-    const user = (req as Request & { user: { userId: string } }).user;
+    const user = (
+      req as Request & {
+        user: { userId: string; sessionToken?: string };
+      }
+    ).user;
+    const currentToken = user.sessionToken || getCurrentToken(req);
     return this.settingsService.requestAccountDeletion(
       user.userId,
       dto.reason,
       dto.password,
+      currentToken,
     );
   }
 
   @Delete(["delete-account", "cancel-deletion"])
+  @Throttle({ default: { ttl: 60000, limit: 3 } })
   async cancelDeletion(@Req() req: Request) {
     const user = (req as Request & { user: { userId: string } }).user;
     return this.settingsService.cancelDeletionRequest(user.userId);

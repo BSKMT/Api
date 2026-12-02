@@ -11,7 +11,10 @@ import type { SecurityAuditService } from "../common/audit/security-audit.servic
 import { revertCreditIfUsed } from "./membership-credit-apply.helpers";
 import { sendRejectionNotification } from "./membership-sync.helpers";
 import {
+  buildBoldWebhookDedupFilter,
+  buildBoldWebhookEventRecord,
   canTransitionBoldStatus,
+  getAllowedPredecessorBoldStatuses,
   isBoldAmountOrCurrencyMismatch,
   parseBoldWebhookJson,
   recordBoldVoidedAudit,
@@ -47,13 +50,27 @@ export function verifyBoldWebhookSignature(
 export function isDuplicateWebhook(
   transaction: MembershipTransactionDocument,
   notificationId: string | undefined,
+  paymentId?: string,
+  eventType?: string,
 ): boolean {
-  if (notificationId === undefined) return false;
-  return transaction.webhookEvents.some(
-    (e) =>
-      typeof e["notificationId"] === "string" &&
-      e["notificationId"] === notificationId,
-  );
+  if (notificationId !== undefined) {
+    const matchedByNotif = transaction.webhookEvents.some(
+      (e) =>
+        typeof e["notificationId"] === "string" &&
+        e["notificationId"] === notificationId,
+    );
+    if (matchedByNotif) return true;
+  }
+  if (paymentId && eventType) {
+    return transaction.webhookEvents.some(
+      (e) =>
+        typeof e["paymentId"] === "string" &&
+        e["paymentId"] === paymentId &&
+        typeof e["type"] === "string" &&
+        e["type"] === eventType,
+    );
+  }
+  return false;
 }
 
 export function recordWebhookEvent(
@@ -202,6 +219,43 @@ async function dispatchWebhookOutcome(
   }
 }
 
+async function appendMembershipAuditWebhookEvent(
+  transactionModel: Model<MembershipTransactionDocument>,
+  transaction: MembershipTransactionDocument,
+  parsed: ParsedMembershipWebhook,
+  webhookEvent: ReturnType<typeof buildBoldWebhookEventRecord>,
+  dedupFilter: Record<string, unknown>,
+): Promise<void> {
+  const update: Record<string, unknown> = {
+    $push: { webhookEvents: webhookEvent },
+  };
+  if (parsed.paymentId && !transaction.boldPaymentId) {
+    update.$set = { boldPaymentId: parsed.paymentId };
+  }
+  await transactionModel.findOneAndUpdate(
+    { _id: transaction._id, ...dedupFilter },
+    update,
+    { new: true },
+  );
+}
+
+function buildMembershipTransitionSetFields(
+  transaction: MembershipTransactionDocument,
+  parsed: ParsedMembershipWebhook,
+  statusFromEvent: string,
+): Record<string, unknown> {
+  const setFields: Record<string, unknown> = { status: statusFromEvent };
+  if (parsed.paymentId && !transaction.boldPaymentId) {
+    setFields.boldPaymentId = parsed.paymentId;
+  }
+  if (statusFromEvent === "APPROVED") {
+    setFields.paidAt = new Date();
+    if (parsed.paymentMethod) setFields.paymentMethod = parsed.paymentMethod;
+    if (parsed.payerEmail) setFields.payerEmail = parsed.payerEmail;
+  }
+  return setFields;
+}
+
 /**
  * Processes an already signature-verified Bold webhook against `membershiptransactions`.
  * Returns `true` if a matching membership transaction was found and handled, `false` otherwise.
@@ -226,33 +280,96 @@ export async function processVerifiedMembershipWebhookHelper(
     return false;
   }
 
-  if (isDuplicateWebhook(transaction, parsed.notificationId)) {
+  if (
+    isDuplicateWebhook(
+      transaction,
+      parsed.notificationId,
+      parsed.paymentId,
+      parsed.eventType,
+    )
+  ) {
     deps.logger.log(
       `Duplicate membership webhook ignored: ${parsed.notificationId ?? parsed.paymentId}, ${maskReference(parsed.referenceId)}`,
     );
     return true;
   }
 
-  recordWebhookEvent(transaction, event, parsed);
-
+  const webhookEvent = buildBoldWebhookEventRecord(event, parsed);
+  const dedupFilter = buildBoldWebhookDedupFilter(parsed);
   const statusFromEvent = mapBoldStatus(parsed.eventType);
+
   if (isAmountMismatch(deps.logger, transaction, parsed, statusFromEvent)) {
-    await transaction.save();
+    await appendMembershipAuditWebhookEvent(
+      deps.transactionModel,
+      transaction,
+      parsed,
+      webhookEvent,
+      dedupFilter,
+    );
     await markSeenInWebhookKv(deps, parsed);
     return true;
   }
 
-  const previousStatus = transaction.status;
-  const didChange = statusFromEvent
-    ? applyWebhookStatusUpdate(
-        deps.logger,
-        transaction,
-        statusFromEvent,
-        parsed,
-      )
-    : false;
+  const allowedPredecessors = statusFromEvent
+    ? getAllowedPredecessorBoldStatuses(statusFromEvent)
+    : [];
 
-  await transaction.save();
+  if (!statusFromEvent || allowedPredecessors.length === 0) {
+    await appendMembershipAuditWebhookEvent(
+      deps.transactionModel,
+      transaction,
+      parsed,
+      webhookEvent,
+      dedupFilter,
+    );
+    await markSeenInWebhookKv(deps, parsed);
+    deps.logger.log(
+      `Membership audit-only/unhandled webhook processed: ${parsed.eventType} for ${maskReference(parsed.referenceId)}`,
+    );
+    return true;
+  }
+
+  const transitionFilter: Record<string, unknown> = {
+    _id: transaction._id,
+    status: { $in: allowedPredecessors },
+    ...dedupFilter,
+  };
+  if (statusFromEvent === "APPROVED") {
+    transitionFilter.creditReverted = false;
+  }
+
+  const setFields = buildMembershipTransitionSetFields(
+    transaction,
+    parsed,
+    statusFromEvent,
+  );
+
+  const prior = await deps.transactionModel.findOneAndUpdate(
+    transitionFilter,
+    {
+      $set: setFields,
+      $push: { webhookEvents: webhookEvent },
+    },
+    { new: false },
+  );
+
+  if (!prior) {
+    await appendMembershipAuditWebhookEvent(
+      deps.transactionModel,
+      transaction,
+      parsed,
+      webhookEvent,
+      dedupFilter,
+    );
+    await markSeenInWebhookKv(deps, parsed);
+    deps.logger.warn(
+      `Atomic membership transition skipped (duplicate, creditReverted, or invalid predecessor) for ${statusFromEvent} on ${maskReference(parsed.referenceId)}`,
+    );
+    return true;
+  }
+
+  Object.assign(transaction, setFields);
+
   // L-05: Mark seen in KV only AFTER MongoDB persistence succeeds so transient DB errors can retry.
   await markSeenInWebhookKv(deps, parsed);
   deps.logger.log(
@@ -262,9 +379,9 @@ export async function processVerifiedMembershipWebhookHelper(
   await dispatchWebhookOutcome(
     deps,
     transaction,
-    previousStatus,
+    prior.status,
     statusFromEvent,
-    didChange,
+    true,
   );
   return true;
 }

@@ -164,7 +164,21 @@ export async function findWebhookTransactionDetailed(
     return { status: "duplicate" };
   }
 
-  if (parsed.notificationId === undefined && parsed.paymentId) {
+  if (parsed.paymentId && parsed.eventType) {
+    const seenByPaymentAndType = transaction.webhookEvents.some(
+      (e) =>
+        typeof e["paymentId"] === "string" &&
+        e["paymentId"] === parsed.paymentId &&
+        typeof e["type"] === "string" &&
+        e["type"] === parsed.eventType,
+    );
+    if (seenByPaymentAndType) {
+      deps.logger.log(
+        `Duplicate webhook (by paymentId+eventType) ignored: ${parsed.eventType}, ${maskReference(parsed.referenceId)}`,
+      );
+      return { status: "duplicate" };
+    }
+  } else if (parsed.notificationId === undefined && parsed.paymentId) {
     const seenByPaymentId = transaction.webhookEvents.some(
       (e) =>
         typeof e["paymentId"] === "string" &&
@@ -172,7 +186,7 @@ export async function findWebhookTransactionDetailed(
     );
     if (seenByPaymentId) {
       deps.logger.log(
-        `Duplicate webhook (by paymentId) ignored: ${parsed.paymentId}, ${maskReference(parsed.referenceId)}`,
+        `Duplicate webhook (by paymentId) ignored: ${maskReference(parsed.referenceId)}`,
       );
       return { status: "duplicate" };
     }

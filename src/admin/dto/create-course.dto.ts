@@ -7,6 +7,10 @@ import {
   IsInt,
   IsBoolean,
   IsArray,
+  ArrayMaxSize,
+  IsObject,
+  IsUrl,
+  Matches,
   MinLength,
   MaxLength,
   Min,
@@ -22,6 +26,7 @@ export class CreateCourseDto {
   @IsString()
   @MinLength(2)
   @MaxLength(120)
+  @Matches(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
   slug!: string;
 
   @IsString()
@@ -50,18 +55,21 @@ export class CreateCourseDto {
   @IsOptional()
   description?: string;
 
-  @IsString()
+  @IsUrl({ protocols: ["https"], require_protocol: true })
   @IsOptional()
   heroImage?: string;
 
   @IsNumber()
   @Min(0)
+  @Max(10_000)
   @IsInt()
   @IsOptional()
   durationHours?: number;
 
   @IsArray()
+  @ArrayMaxSize(50)
   @IsString({ each: true })
+  @MaxLength(300, { each: true })
   @IsOptional()
   modules?: string[];
 
@@ -71,6 +79,7 @@ export class CreateCourseDto {
 
   @IsNumber()
   @Min(0)
+  @Max(100_000_000)
   @IsOptional()
   nonMemberPrice?: number;
 
@@ -88,6 +97,7 @@ export class CreateCourseDto {
 
   @IsNumber()
   @Min(0)
+  @Max(100_000)
   @IsInt()
   @IsOptional()
   maxCapacity?: number;
@@ -101,10 +111,13 @@ export class CreateCourseDto {
   featured?: boolean;
 
   @IsArray()
+  @ArrayMaxSize(50)
   @IsString({ each: true })
+  @MaxLength(300, { each: true })
   @IsOptional()
   featuresIncluded?: string[];
 
+  @IsObject()
   @IsOptional()
   metadata?: Record<string, unknown>;
 
@@ -117,6 +130,8 @@ export class CreateCourseDto {
   endDate?: string;
 
   @IsArray()
+  @ArrayMaxSize(100)
+  @IsObject({ each: true })
   @IsOptional()
   itinerary?: Array<Record<string, unknown>>;
 

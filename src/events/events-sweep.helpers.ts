@@ -1,6 +1,6 @@
 import { BadRequestException, Logger, NotFoundException } from "@nestjs/common";
 import { Model } from "mongoose";
-import type { EventDocument } from "./schemas/event.schema";
+import { type EventDocument, EventStatus } from "./schemas/event.schema";
 import type { EventRegistrationDocument } from "./schemas/event-registration.schema";
 import type { CourseDocument } from "./schemas/course.schema";
 import type { CourseEnrollmentDocument } from "./schemas/course-enrollment.schema";
@@ -18,19 +18,46 @@ export async function executeCancelRegistration(
   eventSlug: string,
   logger: Logger,
 ): Promise<{ message: string }> {
+  // AUD-H03: Block cancellation once the event has started or completed.
+  const event = await eventModel
+    .findOne({ slug: eventSlug })
+    .select("status date")
+    .lean();
+  if (event) {
+    const eventStartedOrEnded =
+      event.status === EventStatus.COMPLETED ||
+      (event.date != null && new Date(event.date).getTime() <= Date.now());
+    if (eventStartedOrEnded) {
+      throw new BadRequestException(
+        "No puedes cancelar la inscripción porque el evento ya inició o finalizó.",
+      );
+    }
+  }
+
+  // AUD-H03: Atomically require attendanceConfirmed !== true so attended tickets cannot be cancelled.
   const registration = await eventRegistrationModel.findOneAndUpdate(
-    { userId, eventSlug, status: { $ne: "CANCELLED" } },
-    { status: "CANCELLED", confirmedAt: null },
+    {
+      userId,
+      eventSlug,
+      status: { $ne: "CANCELLED" },
+      attendanceConfirmed: { $ne: true },
+    },
+    { $set: { status: "CANCELLED", confirmedAt: null } },
     { new: true },
   );
 
   if (!registration) {
-    const exists = await eventRegistrationModel.findOne({
-      userId,
-      eventSlug,
-    });
+    const exists = await eventRegistrationModel
+      .findOne({ userId, eventSlug })
+      .select("status attendanceConfirmed")
+      .lean();
     if (!exists) {
       throw new NotFoundException("Registro no encontrado");
+    }
+    if (exists.attendanceConfirmed) {
+      throw new BadRequestException(
+        "No puedes cancelar una inscripción cuya asistencia ya fue confirmada.",
+      );
     }
     throw new BadRequestException("El registro ya está cancelado");
   }
@@ -79,10 +106,12 @@ export async function executeSweepStaleRegistrations(
   const STALE_TTL_MS = 48 * 60 * 60 * 1000;
   const cutoff = new Date(now.getTime() - STALE_TTL_MS);
 
+  // AUD-M04: Use updatedAt so freshly re-registered docs aren't immediately swept,
+  // and repeat paymentConfirmed/transactionReference guards inside the atomic updates.
   const staleRegs = await eventRegistrationModel
     .find({
       status: "PENDING",
-      createdAt: { $lt: cutoff },
+      updatedAt: { $lt: cutoff },
       paymentConfirmed: { $ne: true },
       transactionReference: null,
     })
@@ -91,8 +120,13 @@ export async function executeSweepStaleRegistrations(
   const eventResults = await Promise.all(
     staleRegs.map(async (reg) => {
       const cancelled = await eventRegistrationModel.findOneAndUpdate(
-        { _id: reg._id, status: "PENDING" },
-        { status: "CANCELLED", confirmedAt: null },
+        {
+          _id: reg._id,
+          status: "PENDING",
+          paymentConfirmed: { $ne: true },
+          transactionReference: null,
+        },
+        { $set: { status: "CANCELLED", confirmedAt: null } },
         { new: true },
       );
       if (!cancelled) return false;
@@ -108,7 +142,7 @@ export async function executeSweepStaleRegistrations(
   const staleEnrollments = await courseEnrollmentModel
     .find({
       status: "PENDING",
-      createdAt: { $lt: cutoff },
+      updatedAt: { $lt: cutoff },
       paymentConfirmed: { $ne: true },
       transactionReference: null,
     })
@@ -117,8 +151,13 @@ export async function executeSweepStaleRegistrations(
   const courseResults = await Promise.all(
     staleEnrollments.map(async (enr) => {
       const cancelled = await courseEnrollmentModel.findOneAndUpdate(
-        { _id: enr._id, status: "PENDING" },
-        { status: "CANCELLED" },
+        {
+          _id: enr._id,
+          status: "PENDING",
+          paymentConfirmed: { $ne: true },
+          transactionReference: null,
+        },
+        { $set: { status: "CANCELLED" } },
         { new: true },
       );
       if (!cancelled) return false;

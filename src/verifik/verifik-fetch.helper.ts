@@ -89,6 +89,46 @@ export function extractVerifikRawError(body: VerifikRawResponse): string {
   return "unknown";
 }
 
+async function readBoundedTextStream(
+  response: Response,
+  logger: Logger,
+  path: string,
+): Promise<string | null> {
+  if (!response.body || typeof response.body.getReader !== "function") {
+    const fallbackText = await response.text();
+    if (Buffer.byteLength(fallbackText, "utf8") > MAX_VERIFIK_RESPONSE_BYTES) {
+      logger.error(
+        `Verifik response body for ${path} exceeded ${MAX_VERIFIK_RESPONSE_BYTES} bytes`,
+      );
+      return null;
+    }
+    return fallbackText;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_VERIFIK_RESPONSE_BYTES) {
+        await reader.cancel().catch(() => {});
+        logger.error(
+          `Verifik response stream for ${path} exceeded ${MAX_VERIFIK_RESPONSE_BYTES} bytes`,
+        );
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 async function readBoundedJsonBody(
   response: Response,
   logger: Logger,
@@ -108,11 +148,9 @@ async function readBoundedJsonBody(
     }
   }
 
-  const rawText = await response.text();
-  if (Buffer.byteLength(rawText, "utf8") > MAX_VERIFIK_RESPONSE_BYTES) {
-    logger.error(
-      `Verifik response body for ${path} exceeded ${MAX_VERIFIK_RESPONSE_BYTES} bytes`,
-    );
+  // LOW-01: Stream-bound body reads to prevent chunked responses without Content-Length from exhausting memory.
+  const rawText = await readBoundedTextStream(response, logger, path);
+  if (rawText === null) {
     return null;
   }
 

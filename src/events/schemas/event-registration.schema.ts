@@ -54,7 +54,7 @@ export class EventRegistration {
   @Prop({ type: Date, default: null })
   confirmedAt!: Date | null;
 
-  @Prop({ type: String, default: null, index: true, sparse: true })
+  @Prop({ type: String, default: null })
   checkInCode?: string | null;
 
   @Prop({ type: String, default: null })
@@ -77,6 +77,10 @@ export class EventRegistration {
 
   @Prop({ type: Date, default: null })
   confirmationEmailSentAt?: Date | null;
+
+  createdAt!: Date;
+
+  updatedAt!: Date;
 }
 
 export const EventRegistrationSchema =
@@ -84,3 +88,7 @@ export const EventRegistrationSchema =
 
 EventRegistrationSchema.index({ userId: 1, eventSlug: 1 }, { unique: true });
 EventRegistrationSchema.index({ eventSlug: 1, attendanceConfirmed: 1 });
+EventRegistrationSchema.index(
+  { checkInCode: 1 },
+  { unique: true, sparse: true },
+);

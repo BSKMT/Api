@@ -112,6 +112,7 @@ export class TicketsAdminController {
       id,
       dto.assignedToUserId,
       actorName,
+      req.user.role,
     );
   }
 

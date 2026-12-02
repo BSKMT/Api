@@ -104,9 +104,47 @@ export function getAlegraBaseUrl(
   }
 }
 
+const MAX_ALEGRA_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
+
+async function readBoundedText(
+  res: Response,
+  maxBytes: number = MAX_ALEGRA_RESPONSE_BYTES,
+): Promise<string> {
+  const contentLength = Number(res.headers?.get?.("content-length") ?? "");
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new Error(`Alegra response exceeded ${maxBytes} bytes limit`);
+  }
+  const reader = res.body?.getReader?.();
+  if (!reader) {
+    const text = await res.text().catch(() => "");
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error(`Alegra response exceeded ${maxBytes} bytes limit`);
+    }
+    return text;
+  }
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Alegra response exceeded ${maxBytes} bytes limit`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 async function parseAlegraResponseBody<T>(res: Response): Promise<T> {
   if (res.status === 204) return {} as T;
-  const text = await res.text().catch(() => "");
+  const text = await readBoundedText(res);
   if (!text.trim()) return {} as T;
   try {
     return JSON.parse(text) as T;
@@ -174,7 +212,7 @@ async function executeSingleAlegraFetch<T>(
   }
 
   if (!res.ok) {
-    const errorText = await res.text().catch(() => "");
+    const errorText = await readBoundedText(res, 64 * 1024).catch(() => "");
     logger.warn(
       `Alegra API ${method} ${safePath} returned ${res.status}: ${sanitizeForLog(errorText.slice(0, 400))}`,
     );

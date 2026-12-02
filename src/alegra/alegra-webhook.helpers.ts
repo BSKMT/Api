@@ -7,54 +7,65 @@ import { isValidAlegraId } from "./alegra.constants";
 
 type WebhookInvoice = NonNullable<AlegraWebhookPayload["message"]>["invoice"];
 const REJECTED_STAMP_STATUSES = new Set(["REJECTED", "ERROR", "FAILED"]);
+const MAX_WEBHOOK_STRING_LEN = 128;
+
+function sanitizeWebhookString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_WEBHOOK_STRING_LEN) return null;
+  return trimmed;
+}
 
 function extractWebhookInvoiceNumber(
   numberTemplate?: NonNullable<WebhookInvoice>["numberTemplate"],
 ): string | null {
-  if (!numberTemplate) return null;
-  if (numberTemplate.fullNumber) return numberTemplate.fullNumber;
-  if (numberTemplate.prefix) {
-    return `${numberTemplate.prefix}${numberTemplate.number ?? ""}`;
+  if (!numberTemplate || typeof numberTemplate !== "object") return null;
+  const full = sanitizeWebhookString(numberTemplate.fullNumber);
+  if (full) return full;
+  const prefix = sanitizeWebhookString(numberTemplate.prefix);
+  if (prefix) {
+    const rawNumber =
+      typeof numberTemplate.number === "string" ||
+      typeof numberTemplate.number === "number"
+        ? String(numberTemplate.number).trim()
+        : "";
+    return sanitizeWebhookString(`${prefix}${rawNumber}`);
   }
   return null;
 }
 
-function reconcileInvoiceStamp(
+function buildStampUpdatePatch(
   record: AlegraInvoiceDocument,
   invoice: WebhookInvoice,
-): boolean {
-  if (!invoice) return false;
-  let modified = false;
+): Record<string, unknown> {
+  if (!invoice) return {};
+  const patch: Record<string, unknown> = {};
 
-  if (invoice.stamp?.cufe && !record.cufe) {
-    record.cufe = invoice.stamp.cufe;
-    record.stamped = true;
-    record.stampedAt = record.stampedAt ?? new Date();
-    modified = true;
+  const cufe = sanitizeWebhookString(invoice.stamp?.cufe);
+  if (cufe && !record.cufe) {
+    patch.cufe = cufe;
+    patch.stamped = true;
+    patch.stampedAt = record.stampedAt ?? new Date();
   }
 
-  if (
-    invoice.stamp?.legalStatus &&
-    record.stampStatus !== invoice.stamp.legalStatus
-  ) {
-    record.stampStatus = invoice.stamp.legalStatus;
-    const upper = invoice.stamp.legalStatus.toUpperCase();
+  const legalStatus = sanitizeWebhookString(invoice.stamp?.legalStatus);
+  if (legalStatus && record.stampStatus !== legalStatus) {
+    patch.stampStatus = legalStatus;
+    const upper = legalStatus.toUpperCase();
     if (upper.startsWith("STAMPED")) {
-      record.stamped = true;
-      record.stampedAt ??= new Date();
+      patch.stamped = true;
+      patch.stampedAt = record.stampedAt ?? new Date();
     } else if (REJECTED_STAMP_STATUSES.has(upper)) {
-      record.stamped = false;
+      patch.stamped = false;
     }
-    modified = true;
   }
 
   const invoiceNumber = extractWebhookInvoiceNumber(invoice.numberTemplate);
   if (invoiceNumber && !record.alegraInvoiceNumber) {
-    record.alegraInvoiceNumber = invoiceNumber;
-    modified = true;
+    patch.alegraInvoiceNumber = invoiceNumber;
   }
 
-  return modified;
+  return patch;
 }
 
 function isCancellationWebhook(
@@ -62,7 +73,8 @@ function isCancellationWebhook(
   invoice: NonNullable<WebhookInvoice>,
 ): boolean {
   const lowerSubject = subject.toLowerCase();
-  const lowerStatus = (invoice.status ?? "").toLowerCase();
+  const lowerStatus =
+    typeof invoice.status === "string" ? invoice.status.toLowerCase() : "";
   return (
     lowerSubject.includes("delete") ||
     lowerSubject.includes("void") ||
@@ -97,16 +109,28 @@ export async function processInvoiceWebhookEvent(
   }
 
   if (isCancellationWebhook(subject, invoice)) {
-    record.status = "CANCELLED";
-    await record.save();
+    await invoiceModel.findOneAndUpdate(
+      { alegraInvoiceId: rawId },
+      { $set: { status: "CANCELLED" } },
+      { new: true },
+    );
     logger.log(
       `Alegra invoice cancelled: invoiceId=${logId} ref=${maskReference(record.transactionReference)}`,
     );
     return;
   }
 
-  let modified = reconcileInvoiceStamp(record, invoice);
-  const lowerStatus = (invoice.status ?? "").toLowerCase();
+  // Never overwrite a CANCELLED invoice back to PAID via stale/out-of-order webhooks.
+  if (record.status === "CANCELLED") {
+    logger.debug(
+      `Ignoring non-cancellation Alegra webhook for already-cancelled invoiceId=${logId}`,
+    );
+    return;
+  }
+
+  const patch = buildStampUpdatePatch(record, invoice);
+  const lowerStatus =
+    typeof invoice.status === "string" ? invoice.status.toLowerCase() : "";
   const lowerSubject = subject.toLowerCase();
 
   if (
@@ -115,15 +139,18 @@ export async function processInvoiceWebhookEvent(
     invoice.balance === 0 &&
     record.status !== "PAID"
   ) {
-    record.status = "PAID";
-    record.paidAt = new Date();
-    modified = true;
+    patch.status = "PAID";
+    patch.paidAt = new Date();
     logger.log(
       `Alegra invoice marked paid: invoiceId=${logId} ref=${maskReference(record.transactionReference)}`,
     );
   }
 
-  if (modified) {
-    await record.save();
+  if (Object.keys(patch).length > 0) {
+    await invoiceModel.findOneAndUpdate(
+      { alegraInvoiceId: rawId, status: { $ne: "CANCELLED" } },
+      { $set: patch },
+      { new: true },
+    );
   }
 }

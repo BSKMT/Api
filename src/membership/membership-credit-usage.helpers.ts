@@ -90,12 +90,13 @@ export async function useCreditHelper(
     );
   }
 
-  // A-3/A-4: Use atomic $inc with optimistic locking on expectedUsedAmount
+  // A-3/A-4: Use atomic $inc with optimistic locking on expectedUsedAmount and CreditType guard
   const updated =
     await deps.usersService.incrementPartialPaymentCreditUsedAmount(
       userId,
       dto.amount,
       credit.usedAmount,
+      expectedType,
     );
   if (!updated) {
     throw new ConflictException(
@@ -106,17 +107,46 @@ export async function useCreditHelper(
   const timestamp = Date.now();
   const shortUserId = userId.slice(-8);
   const reference = `CRU-${shortUserId}-${timestamp}-${crypto.randomBytes(4).toString("hex")}`;
-  await deps.creditTransactionModel.create({
-    userId,
-    reference,
-    transactionType: CreditTransactionType.CREDIT_USED,
-    creditSource: dto.creditSource,
-    amount: dto.amount,
-    description: dto.description ?? `Uso de crédito ${dto.creditSource}`,
-    metadata: {
-      idempotencyKey: dto.idempotencyKey ?? null,
-    },
-  });
+  try {
+    await deps.creditTransactionModel.create({
+      userId,
+      reference,
+      transactionType: CreditTransactionType.CREDIT_USED,
+      creditSource: dto.creditSource,
+      amount: dto.amount,
+      description: dto.description ?? `Uso de crédito ${dto.creditSource}`,
+      metadata: {
+        idempotencyKey: dto.idempotencyKey ?? null,
+      },
+    });
+  } catch (err: unknown) {
+    await deps.usersService
+      .revertPartialPaymentCredit(userId, dto.amount)
+      .catch(() => {});
+    if ((err as { code?: number })?.code === 11000 && dto.idempotencyKey) {
+      const existing = await deps.creditTransactionModel
+        .findOne({
+          userId,
+          transactionType: CreditTransactionType.CREDIT_USED,
+          "metadata.idempotencyKey": dto.idempotencyKey,
+        })
+        .lean();
+      if (existing) {
+        const fresh = await deps.usersService.findById(userId);
+        const remainingCredit = fresh?.partialPaymentCredit
+          ? (fresh.partialPaymentCredit.amount ?? 0) -
+            (fresh.partialPaymentCredit.usedAmount ?? 0)
+          : 0;
+        return {
+          success: true,
+          amountUsed: existing.amount,
+          remainingCredit,
+          reference: existing.reference,
+        };
+      }
+    }
+    throw err;
+  }
 
   deps.logger.log(
     `Credit used: user=${maskUserId(userId)} amount=${maskAmount(dto.amount)} source=${dto.creditSource} remaining=${maskAmount(availableAmount - dto.amount)}`,
@@ -152,6 +182,7 @@ export async function getCreditBalanceHelper(
   const transactions = await deps.creditTransactionModel
     .find({ userId })
     .sort({ createdAt: -1 })
+    .limit(200)
     .select("-__v");
 
   return {

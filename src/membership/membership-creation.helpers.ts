@@ -1,6 +1,7 @@
-import { NotFoundException } from "@nestjs/common";
+import { BadRequestException, NotFoundException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { CreateMembershipPaymentDto } from "./dto/create-membership-payment.dto";
+import { BOLD_MIN_AMOUNT_COP } from "../payments/bold.helpers";
 import {
   maskAmount,
   maskReference,
@@ -71,6 +72,7 @@ export async function handleFullyPaidWithCreditHelper(
   ctx: MembershipPaymentContext,
   creditUsedAmount: number,
   now: Date,
+  seasonYear?: number,
 ) {
   const { installmentNumber, installmentTotal, isRenewal } = ctx;
   const reference = buildMembershipReference(
@@ -88,10 +90,21 @@ export async function handleFullyPaidWithCreditHelper(
     installmentTotal,
     status: "APPROVED",
     isRenewal,
+    creditUsedAmount,
+    seasonYear: seasonYear ?? now.getUTCFullYear(),
     paidAt: now,
     paymentMethod: "credit",
   });
-  await transaction.save();
+  try {
+    await transaction.save();
+  } catch (err) {
+    if (creditUsedAmount > 0) {
+      await deps.usersService
+        .revertPartialPaymentCredit(userId, creditUsedAmount)
+        .catch(() => {});
+    }
+    throw err;
+  }
   await deps.processApprovedPayment(transaction);
   deps.logger.log(
     `Membership fully paid with credit: user=${maskUserId(userId)} ref=${maskReference(reference)}`,
@@ -180,6 +193,18 @@ export async function createMembershipPaymentHelper(
     installmentNumber,
   );
 
+  const seasonYear = pricingConfig.seasonYear ?? now.getUTCFullYear();
+
+  if (
+    (!dto.useCredit || !dto.creditAmount || dto.creditAmount <= 0) &&
+    totalAmount !== 0 &&
+    totalAmount < BOLD_MIN_AMOUNT_COP
+  ) {
+    throw new BadRequestException(
+      `El monto mínimo para pagos con Bold es $${BOLD_MIN_AMOUNT_COP.toLocaleString("es-CO")} COP`,
+    );
+  }
+
   const { creditUsedAmount, remainingAmount } = await applyCreditIfRequested(
     {
       usersService: deps.usersService,
@@ -203,6 +228,7 @@ export async function createMembershipPaymentHelper(
       { installmentNumber, installmentTotal, isRenewal },
       creditUsedAmount,
       now,
+      seasonYear,
     );
   }
 
@@ -221,6 +247,7 @@ export async function createMembershipPaymentHelper(
     installmentTotal,
     status: "PENDING",
     isRenewal,
+    seasonYear,
     creditUsedAmount: creditUsedAmount,
   });
   try {

@@ -28,6 +28,7 @@ import { GarageService } from "../garage/garage.service";
 import { IdentityVerificationService } from "./identity-verification.service";
 import { VerifyProfileMotorcycleDto } from "./dto/verify-profile-motorcycle.dto";
 import { REQUIRED_PROFILE_SECTIONS } from "../users/schemas/user.schema";
+import { ParseObjectIdPipe } from "../common/pipes/parse-object-id.pipe";
 
 export class RespondFriendRequestDto {
   @IsIn(["accepted", "declined"])
@@ -158,7 +159,7 @@ export class ProfileController {
   @Throttle({ default: { ttl: 60000, limit: 10 } })
   async respondToFriendRequest(
     @Req() req: AuthenticatedRequest,
-    @Param("requestId") requestId: string,
+    @Param("requestId", ParseObjectIdPipe) requestId: string,
     @Body() body: RespondFriendRequestDto,
   ) {
     if (!body?.status || !["accepted", "declined"].includes(body.status)) {

@@ -90,7 +90,8 @@ export async function findAndValidateFasciaUser(
   }
 
   const isGestor =
-    user.role === (UserRole.GESTOR as string) || Boolean(user.subrol);
+    user.role === (UserRole.GESTOR as string) ||
+    (typeof user.subrol === "string" && user.subrol.trim().length > 0);
   const isAdminOrSuper =
     user.role === (UserRole.ADMIN as string) ||
     user.role === (UserRole.SUPERADMIN as string);
@@ -253,6 +254,7 @@ export async function executeVerifyOtp(params: {
     birdResult = await birdVerifyService.checkEmailVerification(
       otpRecord.email,
       code,
+      otpRecord.birdVerificationId,
     );
   } catch (err) {
     return await handleBirdCheckError(

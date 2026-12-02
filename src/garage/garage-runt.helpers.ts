@@ -385,6 +385,28 @@ export async function executeSyncMotorcycleWithVerifik(
     docNum = moto.runtDocumentHolder || "";
   }
 
+  // AUD-H06: Gate secondary paid Verifik diagnostic calls on verified RUNT match or existing isRuntVerified.
+  if (!moto.isRuntVerified) {
+    const canQueryOwnerBound =
+      Boolean(docNum) && RUNT_VEHICLE_ALLOWED_DOC_TYPES.has(docType);
+    if (!canQueryOwnerBound) {
+      throw new BadRequestException(RUNT_OWNER_DOC_REQUIRED_MESSAGE);
+    }
+    const runtCheck = await verifikService.verifyRuntVehicle(
+      docType,
+      docNum,
+      moto.plate,
+    );
+    if (!runtCheck.ok || !runtCheck.ownershipVerified) {
+      throw new BadRequestException(
+        !runtCheck.ok
+          ? runtCheck.message
+          : "Debes confirmar la motocicleta en el RUNT con el documento del propietario antes de ejecutar el diagnóstico completo.",
+      );
+    }
+    applyRuntSync(moto, runtCheck.record, docNum, true, docType);
+  }
+
   const existingFallback: Partial<VerifikRuntVehicleRecord> = {
     plate: moto.plate,
     brand: moto.brand,

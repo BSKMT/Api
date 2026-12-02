@@ -3,6 +3,7 @@ import {
   Logger,
   NotFoundException,
   OnModuleInit,
+  Optional,
 } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
@@ -17,6 +18,11 @@ import {
   WishlistItem,
   WishlistItemDocument,
 } from "./schemas/wishlist-item.schema";
+import {
+  Transaction,
+  TransactionDocument,
+} from "../payments/schemas/transaction.schema";
+import { maskReference, sanitizeForLog } from "../common/utils/log-redact.util";
 import { CreateOrderDto } from "./dto/create-order.dto";
 import {
   executeCreateOrder,
@@ -40,6 +46,9 @@ export class ShopService implements OnModuleInit {
     @InjectModel(WishlistItem.name)
     private readonly wishlistModel: Model<WishlistItemDocument>,
     private readonly kvCache: KvCacheService,
+    @Optional()
+    @InjectModel(Transaction.name)
+    private readonly transactionModel?: Model<TransactionDocument>,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -143,6 +152,8 @@ export class ShopService implements OnModuleInit {
       dto,
       membershipLevel,
       this.logger,
+      this.kvCache,
+      this.transactionModel,
     );
   }
 
@@ -166,14 +177,18 @@ export class ShopService implements OnModuleInit {
     }
 
     this.logger.log(
-      `Order payment linked: ${orderNumber} ref=${transactionReference}`,
+      `Order payment linked: ${sanitizeForLog(orderNumber)} ref=${maskReference(transactionReference)}`,
     );
 
     return order;
   }
 
   async getMyOrders(userId: string): Promise<OrderDocument[]> {
-    return this.orderModel.find({ userId }).sort({ createdAt: -1 }).lean();
+    return this.orderModel
+      .find({ userId })
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .lean();
   }
 
   async getOrderByOrderNumber(
@@ -197,6 +212,7 @@ export class ShopService implements OnModuleInit {
       userId,
       orderNumber,
       this.logger,
+      this.transactionModel,
     );
   }
 
@@ -208,11 +224,16 @@ export class ShopService implements OnModuleInit {
       cutoff,
       undefined,
       this.logger,
+      this.transactionModel,
     );
   }
 
   async getWishlist(userId: string): Promise<WishlistItemDocument[]> {
-    return this.wishlistModel.find({ userId }).sort({ createdAt: -1 }).lean();
+    return this.wishlistModel
+      .find({ userId })
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .lean();
   }
 
   async addToWishlist(

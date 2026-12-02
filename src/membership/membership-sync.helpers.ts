@@ -15,10 +15,13 @@ import { revertCreditIfUsed } from "./membership-credit-apply.helpers";
 import {
   canTransitionBoldStatus,
   fetchBoldPaymentVoucher,
+  getAllowedPredecessorBoldStatuses,
   isBoldVoucherMismatch,
   mapBoldVoucherStatusShared,
   recordBoldVoidedAudit,
 } from "../payments/bold.helpers";
+
+const BOLD_SYNC_MIN_INTERVAL_MS = 10_000;
 
 export interface MembershipSyncDeps {
   configService: ConfigService<EnvironmentConfig>;
@@ -59,19 +62,30 @@ export function isVoucherAmountMismatch(
   );
 }
 
+function buildApprovedMembershipVoucherFields(
+  transaction: MembershipTransactionDocument,
+  body: Record<string, unknown>,
+): Record<string, unknown> {
+  const fields: Record<string, unknown> = { paidAt: new Date() };
+  const paymentMethod = body["payment_method"] as string | undefined;
+  const payerEmail = body["payer_email"] as string | undefined;
+  const boldPaymentId = body["transaction_id"] as string | undefined;
+  if (paymentMethod) fields.paymentMethod = paymentMethod;
+  if (payerEmail) fields.payerEmail = payerEmail;
+  if (boldPaymentId && !transaction.boldPaymentId) {
+    fields.boldPaymentId = boldPaymentId;
+  }
+  return fields;
+}
+
 export function applyApprovedVoucherFields(
   transaction: MembershipTransactionDocument,
   body: Record<string, unknown>,
 ): void {
-  transaction.paidAt = new Date();
-  const paymentMethod = body["payment_method"] as string | undefined;
-  const payerEmail = body["payer_email"] as string | undefined;
-  const boldPaymentId = body["transaction_id"] as string | undefined;
-  if (paymentMethod) transaction.paymentMethod = paymentMethod;
-  if (payerEmail) transaction.payerEmail = payerEmail;
-  if (boldPaymentId && !transaction.boldPaymentId) {
-    transaction.boldPaymentId = boldPaymentId;
-  }
+  Object.assign(
+    transaction,
+    buildApprovedMembershipVoucherFields(transaction, body),
+  );
 }
 
 export async function sendRejectionNotification(
@@ -131,18 +145,43 @@ export async function applyBoldVoucherBody(
     return;
   }
 
-  const previousStatus = transaction.status;
+  const allowedPredecessors = getAllowedPredecessorBoldStatuses(mappedStatus);
+  if (allowedPredecessors.length === 0) return;
+
+  const filter: Record<string, unknown> = {
+    _id: transaction._id,
+    status: { $in: allowedPredecessors },
+  };
+  if (mappedStatus === "APPROVED") {
+    filter.creditReverted = false;
+  }
+
+  const setFields: Record<string, unknown> = { status: mappedStatus };
+  if (mappedStatus === "APPROVED") {
+    Object.assign(
+      setFields,
+      buildApprovedMembershipVoucherFields(transaction, body),
+    );
+  }
+
+  const prior = await deps.transactionModel.findOneAndUpdate(
+    filter,
+    { $set: setFields },
+    { new: false },
+  );
+  if (!prior) {
+    deps.logger.warn(
+      `Bold sync: atomic transition skipped for ${mappedStatus} on membership ref ${maskReference(transaction.reference)}`,
+    );
+    return;
+  }
+
+  const previousStatus = prior.status;
+  Object.assign(transaction, setFields);
+
   deps.logger.log(
     `Bold sync: updating membership ${maskReference(transaction.reference)} from ${previousStatus} to ${mappedStatus}`,
   );
-
-  transaction.status = mappedStatus;
-
-  if (mappedStatus === "APPROVED") {
-    applyApprovedVoucherFields(transaction, body);
-  }
-
-  await transaction.save();
 
   if (previousStatus === "APPROVED" && mappedStatus === "VOIDED") {
     deps.logger.warn(
@@ -185,8 +224,25 @@ export async function syncWithBold(
     return;
   }
 
-  transaction.lastBoldSyncAt = new Date();
-  await transaction.save();
+  const now = new Date();
+  const cooldownCutoff = new Date(now.getTime() - BOLD_SYNC_MIN_INTERVAL_MS);
+  const claimedSync = await deps.transactionModel.findOneAndUpdate(
+    {
+      _id: transaction._id,
+      status: { $in: ["PENDING", "PROCESSING"] },
+      $or: [
+        { lastBoldSyncAt: null },
+        { lastBoldSyncAt: { $exists: false } },
+        { lastBoldSyncAt: { $lt: cooldownCutoff } },
+      ],
+    },
+    { $set: { lastBoldSyncAt: now } },
+    { new: true },
+  );
+  if (!claimedSync) {
+    return;
+  }
+  transaction.lastBoldSyncAt = now;
 
   const voucherResult = await fetchBoldPaymentVoucher(
     deps.configService,

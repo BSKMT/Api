@@ -1,6 +1,7 @@
 import * as React from "react";
 import { Heading, Text, Button, Section, Link } from "@react-email/components";
 import { EmailLayout } from "./email-layout";
+import { sanitizeUrlProtocol } from "../email.templates";
 
 export interface PasswordResetEmailProps {
   name: string;
@@ -11,6 +12,7 @@ export const PasswordResetEmail: React.FC<PasswordResetEmailProps> = ({
   name,
   resetUrl,
 }) => {
+  const safeResetUrl = sanitizeUrlProtocol(resetUrl);
   return (
     <EmailLayout previewText="Restablecimiento de contraseña para tu cuenta de BSK Motorcycle Team">
       <Section style={sectionStyle}>
@@ -27,7 +29,7 @@ export const PasswordResetEmail: React.FC<PasswordResetEmailProps> = ({
         </Text>
 
         <Section style={buttonContainerStyle}>
-          <Button href={resetUrl} style={buttonStyle}>
+          <Button href={safeResetUrl} style={buttonStyle}>
             RESTABLECER MI CONTRASEÑA
           </Button>
         </Section>
@@ -37,8 +39,8 @@ export const PasswordResetEmail: React.FC<PasswordResetEmailProps> = ({
             Si el botón no responde, copia y abre este enlace directamente en tu
             navegador:
           </Text>
-          <Link href={resetUrl} style={rawLinkStyle}>
-            {resetUrl}
+          <Link href={safeResetUrl} style={rawLinkStyle}>
+            {safeResetUrl}
           </Link>
         </Section>
 

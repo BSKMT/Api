@@ -130,9 +130,17 @@ export function decryptSensitiveField<T = unknown>(
     const iv = Buffer.from(ivHex, "hex");
     const tag = Buffer.from(tagHex, "hex");
     const ct = Buffer.from(ctHex, "hex");
+    if (iv.length !== 12 || tag.length !== 16) {
+      logger.warn(
+        "Longitud de IV o tag de autenticación inválida al descifrar campo sensible.",
+      );
+      return {} as T;
+    }
 
     const encKey = key || deriveFieldEncryptionKey();
-    const decipher = createDecipheriv("aes-256-gcm", encKey, iv);
+    const decipher = createDecipheriv("aes-256-gcm", encKey, iv, {
+      authTagLength: 16,
+    });
     decipher.setAuthTag(tag);
 
     const pt = Buffer.concat([decipher.update(ct), decipher.final()]);

@@ -1,4 +1,5 @@
 import {
+  ArrayMaxSize,
   IsArray,
   IsEnum,
   IsInt,
@@ -6,30 +7,47 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  Matches,
   Max,
   MaxLength,
   Min,
 } from "class-validator";
 import { MaintenanceType } from "../schemas/maintenance-log.schema";
 
+const OBJECT_ID_REGEX = /^[a-fA-F0-9]{24}$/;
+
 export class AlliedServiceOrderDto {
   @IsString()
   @IsNotEmpty()
+  @Matches(OBJECT_ID_REGEX, {
+    message: "motorcycleId debe ser un ObjectId válido",
+  })
   motorcycleId!: string;
 
   @IsString()
   @IsNotEmpty()
+  @Matches(OBJECT_ID_REGEX, {
+    message: "targetUserId debe ser un ObjectId válido",
+  })
   targetUserId!: string;
 
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  @MaxLength(100)
-  alliedWorkshopName!: string;
+  @MaxLength(12)
+  @Matches(/^[A-Z0-9\s-]+$/i, {
+    message: "La placa solo debe contener letras, números o guión",
+  })
+  plate?: string;
 
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  @MaxLength(60)
-  workshopAuthToken!: string;
+  @MaxLength(100)
+  alliedWorkshopName?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(256)
+  workshopAuthToken?: string;
 
   @IsInt()
   @Min(0)
@@ -40,7 +58,9 @@ export class AlliedServiceOrderDto {
   maintenanceType!: MaintenanceType;
 
   @IsArray()
+  @ArrayMaxSize(50)
   @IsString({ each: true })
+  @MaxLength(100, { each: true })
   partsChanged!: string[];
 
   @IsOptional()

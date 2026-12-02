@@ -1,9 +1,16 @@
-import { BadRequestException, NotFoundException, Logger } from "@nestjs/common";
+import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+  Logger,
+} from "@nestjs/common";
 import { Model } from "mongoose";
 import { EventDocument } from "../../events/schemas/event.schema";
 import { EventRegistrationDocument } from "../../events/schemas/event-registration.schema";
+import { UserRole } from "../../users/schemas/user.schema";
 import type { KvCacheService } from "../../kv/kv-cache.service";
 import { parsePositiveInt } from "../../common/utils/pagination.util";
+import { sanitizeForLog } from "../../common/utils/log-redact.util";
 
 export function clampEventsPagination(rawLimit?: number, rawPage?: number) {
   const limit = parsePositiveInt(rawLimit, 50, 100);
@@ -16,7 +23,8 @@ export function sanitizeRegistrationsForActor<T>(
   items: T[],
   actorRole?: string,
 ): T[] {
-  const isAdmin = actorRole === "admin" || actorRole === "superadmin";
+  const normalizedRole = (actorRole || "").toLowerCase();
+  const isAdmin = normalizedRole === "admin" || normalizedRole === "superadmin";
   if (isAdmin) return items;
 
   return items.map((r) => {
@@ -90,6 +98,8 @@ export async function executeAdminConfirmRegistration(
   eventModel: Model<EventDocument>,
   registrationId: string,
   logger: Logger,
+  actorId = "",
+  actorRole = "",
 ): Promise<EventRegistrationDocument> {
   const registration = await registrationModel.findById(registrationId);
   if (!registration) {
@@ -97,6 +107,19 @@ export async function executeAdminConfirmRegistration(
   }
   if (registration.status === "CONFIRMED") {
     throw new BadRequestException("El registro ya está confirmado");
+  }
+
+  const normalizedRole = (actorRole || "").toLowerCase();
+  const isElevatedAdmin =
+    normalizedRole === String(UserRole.ADMIN) ||
+    normalizedRole === String(UserRole.SUPERADMIN);
+  if (!registration.paymentConfirmed && !isElevatedAdmin) {
+    logger.warn(
+      `Blocked unpaid event registration confirm: id=${sanitizeForLog(registrationId)} actor=${sanitizeForLog(actorId || "unknown")} role=${sanitizeForLog(actorRole || "unknown")}`,
+    );
+    throw new ForbiddenException(
+      "Solo un Administrador o Superadministrador puede confirmar manualmente un registro sin pago verificado.",
+    );
   }
 
   const prevStatus = registration.status;
@@ -120,7 +143,9 @@ export async function executeAdminConfirmRegistration(
       "El estado del registro cambió concurrentemente",
     );
   }
-  logger.log(`Registration admin-confirmed: id=${registrationId}`);
+  logger.log(
+    `Registration admin-confirmed: id=${sanitizeForLog(registrationId)} actor=${sanitizeForLog(actorId || "unknown")}`,
+  );
   return updated;
 }
 
@@ -129,6 +154,7 @@ export async function executeAdminCancelRegistration(
   eventModel: Model<EventDocument>,
   registrationId: string,
   logger: Logger,
+  actorId = "",
 ): Promise<EventRegistrationDocument> {
   // M-05: Atomic cancellation prevents double-decrement of registeredCount.
   const updated = await registrationModel.findOneAndUpdate(
@@ -149,6 +175,8 @@ export async function executeAdminCancelRegistration(
     { $inc: { registeredCount: -1 } },
   );
 
-  logger.log(`Registration admin-cancelled: id=${registrationId}`);
+  logger.log(
+    `Registration admin-cancelled: id=${sanitizeForLog(registrationId)} actor=${sanitizeForLog(actorId || "unknown")}`,
+  );
   return updated;
 }

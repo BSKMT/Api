@@ -1,4 +1,9 @@
-import { BadRequestException, Logger, NotFoundException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ConflictException,
+  Logger,
+  NotFoundException,
+} from "@nestjs/common";
 import { Model } from "mongoose";
 import type { GarageMotorcycleDocument } from "./schemas/garage-motorcycle.schema";
 import {
@@ -14,73 +19,155 @@ import {
   normalizeRuntDocumentNumber,
 } from "../verifik/verifik-runt.helpers";
 
+export function normalizeGaragePlate(plate: string): string {
+  return plate
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "");
+}
+
+function clearRuntVerificationFlags(moto: GarageMotorcycleDocument): void {
+  moto.isRuntVerified = false;
+  moto.runtVerifiedAt = null;
+  moto.runtSoatStatus = null;
+  moto.runtRtmStatus = null;
+}
+
+function clearAllPlateDiagnostics(moto: GarageMotorcycleDocument): void {
+  clearRuntVerificationFlags(moto);
+  moto.runtCdaName = null;
+  moto.fasecoldaCode = null;
+  moto.fasecoldaValue = null;
+  moto.sibgaValuation = null;
+  moto.valuationDetails = null;
+  moto.finesCount = 0;
+  moto.finesTotalAmount = 0;
+  moto.finesStatus = null;
+  moto.finesLastCheckedAt = null;
+  moto.finesDetails = [];
+  moto.taxesStatus = null;
+  moto.taxesPendingYears = [];
+  moto.sinisterCount = 0;
+  moto.sinisterStatus = null;
+  moto.sinisterDetails = [];
+  moto.fullDiagnosticLastSyncedAt = null;
+}
+
+function areDatesEqual(
+  current: Date | null | undefined,
+  next: Date | null,
+): boolean {
+  if (!current && !next) return true;
+  if (!current || !next) return false;
+  return new Date(current).getTime() === next.getTime();
+}
+
 export function applyBasicSpecsUpdates(
   moto: GarageMotorcycleDocument,
   dto: UpdateMotorcycleDto,
 ): void {
-  if (dto.brand !== undefined) moto.brand = dto.brand.trim();
-  if (dto.modelLine !== undefined) moto.modelLine = dto.modelLine.trim();
-  if (dto.year !== undefined) moto.year = dto.year;
-  if (dto.displacementCc !== undefined)
+  let runtAuthoritativeEdited = false;
+
+  if (dto.brand !== undefined) {
+    const next = dto.brand.trim();
+    if (next !== moto.brand) runtAuthoritativeEdited = true;
+    moto.brand = next;
+  }
+  if (dto.modelLine !== undefined) {
+    const next = dto.modelLine.trim();
+    if (next !== moto.modelLine) runtAuthoritativeEdited = true;
+    moto.modelLine = next;
+  }
+  if (dto.year !== undefined) {
+    if (dto.year !== moto.year) runtAuthoritativeEdited = true;
+    moto.year = dto.year;
+  }
+  if (dto.displacementCc !== undefined) {
+    if (dto.displacementCc !== moto.displacementCc) {
+      runtAuthoritativeEdited = true;
+    }
     moto.displacementCc = dto.displacementCc;
+  }
   if (dto.plate !== undefined) {
-    const newPlate = dto.plate.trim().toUpperCase();
+    const newPlate = normalizeGaragePlate(dto.plate);
+    if (!newPlate) {
+      throw new BadRequestException("La placa proporcionada no es válida");
+    }
     if (newPlate !== moto.plate) {
       moto.plate = newPlate;
-      moto.isRuntVerified = false;
-      moto.runtVerifiedAt = null;
-      moto.runtCdaName = null;
-      moto.runtSoatStatus = null;
-      moto.runtRtmStatus = null;
-      moto.fasecoldaCode = null;
-      moto.fasecoldaValue = null;
-      moto.sibgaValuation = null;
-      moto.valuationDetails = null;
-      moto.finesCount = 0;
-      moto.finesTotalAmount = 0;
-      moto.finesStatus = null;
-      moto.finesLastCheckedAt = null;
-      moto.finesDetails = [];
-      moto.taxesStatus = null;
-      moto.taxesPendingYears = [];
-      moto.sinisterCount = 0;
-      moto.sinisterStatus = null;
-      moto.sinisterDetails = [];
-      moto.fullDiagnosticLastSyncedAt = null;
+      clearAllPlateDiagnostics(moto);
+      runtAuthoritativeEdited = false;
     }
   }
-  if (dto.color !== undefined) moto.color = dto.color.trim();
-  if (dto.motorcycleType !== undefined)
+  if (dto.color !== undefined) {
+    const next = dto.color.trim();
+    if (next !== moto.color) runtAuthoritativeEdited = true;
+    moto.color = next;
+  }
+  if (dto.motorcycleType !== undefined) {
     moto.motorcycleType = dto.motorcycleType.trim();
-  if (dto.usageProfile !== undefined) moto.usageProfile = dto.usageProfile;
+  }
+  if (dto.usageProfile !== undefined) {
+    moto.usageProfile = dto.usageProfile;
+  }
+
+  if (runtAuthoritativeEdited) {
+    clearRuntVerificationFlags(moto);
+  }
 }
 
 export function applyOptionalDetailsUpdates(
   moto: GarageMotorcycleDocument,
   dto: UpdateMotorcycleDto,
 ): void {
+  let runtAuthoritativeEdited = false;
+
   if (dto.vinOrEngineNumber !== undefined) {
-    moto.vinOrEngineNumber = dto.vinOrEngineNumber?.trim() ?? null;
+    const next = dto.vinOrEngineNumber?.trim() || null;
+    if (next !== (moto.vinOrEngineNumber ?? null)) {
+      runtAuthoritativeEdited = true;
+    }
+    moto.vinOrEngineNumber = next;
   }
   if (dto.nickname !== undefined) {
     moto.nickname = dto.nickname?.trim() ?? null;
   }
   if (dto.insuranceCompany !== undefined) {
-    moto.insuranceCompany = dto.insuranceCompany?.trim() ?? null;
+    const next = dto.insuranceCompany?.trim() || null;
+    if (next !== (moto.insuranceCompany ?? null)) {
+      runtAuthoritativeEdited = true;
+    }
+    moto.insuranceCompany = next;
   }
   if (dto.policyNumber !== undefined) {
-    moto.policyNumber = dto.policyNumber?.trim() ?? null;
+    const next = dto.policyNumber?.trim() || null;
+    if (next !== (moto.policyNumber ?? null)) {
+      runtAuthoritativeEdited = true;
+    }
+    moto.policyNumber = next;
   }
   if (dto.runtDocumentType !== undefined) {
-    moto.runtDocumentType = normalizeRuntDocumentType(dto.runtDocumentType);
+    const next = normalizeRuntDocumentType(dto.runtDocumentType);
+    if (next !== (moto.runtDocumentType ?? null)) {
+      runtAuthoritativeEdited = true;
+    }
+    moto.runtDocumentType = next;
   }
   if (dto.runtDocumentHolder !== undefined) {
-    moto.runtDocumentHolder = dto.runtDocumentHolder?.trim()
+    const next = dto.runtDocumentHolder?.trim()
       ? normalizeRuntDocumentNumber(
           moto.runtDocumentType,
           dto.runtDocumentHolder,
         )
       : null;
+    if (next !== (moto.runtDocumentHolder ?? null)) {
+      runtAuthoritativeEdited = true;
+    }
+    moto.runtDocumentHolder = next;
+  }
+
+  if (runtAuthoritativeEdited) {
+    clearRuntVerificationFlags(moto);
   }
 }
 
@@ -89,10 +176,19 @@ export function applyDocumentDateUpdates(
   dto: UpdateMotorcycleDto,
 ): void {
   if (dto.soatExpiryDate !== undefined) {
-    moto.soatExpiryDate = parseDateOrNull(dto.soatExpiryDate);
+    const nextSoat = parseDateOrNull(dto.soatExpiryDate);
+    if (!areDatesEqual(moto.soatExpiryDate, nextSoat)) {
+      clearRuntVerificationFlags(moto);
+    }
+    moto.soatExpiryDate = nextSoat;
   }
   if (dto.rtmExpiryDate !== undefined) {
-    moto.rtmExpiryDate = parseDateOrNull(dto.rtmExpiryDate);
+    const nextRtm = parseDateOrNull(dto.rtmExpiryDate);
+    if (!areDatesEqual(moto.rtmExpiryDate, nextRtm)) {
+      clearRuntVerificationFlags(moto);
+      moto.runtCdaName = null;
+    }
+    moto.rtmExpiryDate = nextRtm;
   }
   if (dto.licenseExpiryDate !== undefined) {
     moto.licenseExpiryDate = parseDateOrNull(dto.licenseExpiryDate);
@@ -119,13 +215,16 @@ export async function executeCreateMotorcycle(
     );
   }
 
-  const normalizedPlate = dto.plate.trim().toUpperCase();
+  const normalizedPlate = normalizeGaragePlate(dto.plate);
+  if (!normalizedPlate) {
+    throw new BadRequestException("La placa proporcionada no es válida");
+  }
   const existing = await motorcycleModel.findOne({
     userId,
     plate: normalizedPlate,
   });
   if (existing) {
-    throw new BadRequestException(
+    throw new ConflictException(
       `Ya tienes una motocicleta registrada con la placa ${normalizedPlate}`,
     );
   }
@@ -159,7 +258,17 @@ export async function executeCreateMotorcycle(
     isPrimary: currentCount === 0,
   });
 
-  const saved = await newMoto.save();
+  let saved: GarageMotorcycleDocument;
+  try {
+    saved = await newMoto.save();
+  } catch (err: unknown) {
+    if ((err as { code?: number })?.code === 11000) {
+      throw new ConflictException(
+        `Ya tienes una motocicleta registrada con la placa ${normalizedPlate}`,
+      );
+    }
+    throw err;
+  }
 
   await odometerModel.create({
     userId,
@@ -212,7 +321,16 @@ export async function executeUpdateMotorcycle(
     });
   }
 
-  return moto.save();
+  try {
+    return await moto.save();
+  } catch (err: unknown) {
+    if ((err as { code?: number })?.code === 11000) {
+      throw new ConflictException(
+        `Ya tienes una motocicleta registrada con la placa ${moto.plate}`,
+      );
+    }
+    throw err;
+  }
 }
 
 export async function executeUpdateOdometer(
@@ -237,13 +355,14 @@ export async function executeUpdateOdometer(
   moto.odometerLastUpdatedAt = new Date();
   await moto.save();
 
+  // AUD-M08: Force server-authoritative manual source and null referenceId on user odometer updates.
   const log = await odometerModel.create({
     userId,
     motorcycleId,
     odometerKm: dto.odometerKm,
     recordedAt: new Date(),
-    source: dto.source ?? OdometerSource.MANUAL_QUICK,
-    referenceId: dto.referenceId ?? null,
+    source: OdometerSource.MANUAL_QUICK,
+    referenceId: null,
   });
 
   return {

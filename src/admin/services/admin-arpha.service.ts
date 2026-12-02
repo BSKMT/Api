@@ -15,16 +15,79 @@ import { AssignArphaRequestDto } from "../dto/assign-arpha-request.dto";
 import { UpdateArphaStatusDto } from "../dto/update-arpha-status.dto";
 import { ensureString } from "../../common/utils/sanitize-query.util";
 import { parsePositiveInt } from "../../common/utils/pagination.util";
+import { sanitizeForLog } from "../../common/utils/log-redact.util";
 
-function validateNotFinalized(
-  request: ArphaRequestDocument,
-  message: string,
-): void {
-  if (
-    request.status === ArphaRequestStatus.COMPLETED ||
-    request.status === ArphaRequestStatus.CANCELLED
-  ) {
-    throw new BadRequestException(message);
+const FINALIZED_ARPHA_STATUSES = [
+  ArphaRequestStatus.COMPLETED,
+  ArphaRequestStatus.CANCELLED,
+];
+
+function getStatusTransitionConflictMessage(
+  status: ArphaRequestStatus,
+): string {
+  switch (status) {
+    case ArphaRequestStatus.EN_CAMINO:
+      return "No se puede reactivar una solicitud finalizada";
+    case ArphaRequestStatus.EN_SITIO:
+      return "No se puede cambiar el estado de una solicitud finalizada";
+    case ArphaRequestStatus.COMPLETED:
+      return "No se puede completar una solicitud cancelada";
+    case ArphaRequestStatus.CANCELLED:
+      return "No se puede cancelar una solicitud completada";
+    default:
+      return "Estado inválido";
+  }
+}
+
+function buildStatusTransitionSpec(
+  id: string,
+  dto: UpdateArphaStatusDto,
+  now: Date,
+): {
+  filter: Record<string, unknown>;
+  update: Record<string, unknown>;
+} {
+  switch (dto.status) {
+    case ArphaRequestStatus.PENDING:
+      throw new BadRequestException(
+        "No se puede revertir a PENDING desde administración",
+      );
+    case ArphaRequestStatus.EN_CAMINO:
+      return {
+        filter: { _id: id, status: { $nin: FINALIZED_ARPHA_STATUSES } },
+        update: { $set: { status: ArphaRequestStatus.EN_CAMINO } },
+      };
+    case ArphaRequestStatus.EN_SITIO:
+      return {
+        filter: { _id: id, status: { $nin: FINALIZED_ARPHA_STATUSES } },
+        update: { $set: { status: ArphaRequestStatus.EN_SITIO } },
+      };
+    case ArphaRequestStatus.COMPLETED:
+      return {
+        filter: { _id: id, status: { $ne: ArphaRequestStatus.CANCELLED } },
+        update: {
+          $set: {
+            status: ArphaRequestStatus.COMPLETED,
+            resolvedAt: now,
+            ...(dto.resolution ? { resolution: dto.resolution } : {}),
+          },
+          $unset: { activeRequestKey: "" },
+        },
+      };
+    case ArphaRequestStatus.CANCELLED:
+      return {
+        filter: { _id: id, status: { $ne: ArphaRequestStatus.COMPLETED } },
+        update: {
+          $set: {
+            status: ArphaRequestStatus.CANCELLED,
+            cancelledAt: now,
+            ...(dto.resolution ? { resolution: dto.resolution } : {}),
+          },
+          $unset: { activeRequestKey: "" },
+        },
+      };
+    default:
+      throw new BadRequestException("Estado inválido");
   }
 }
 
@@ -84,26 +147,33 @@ export class AdminArphaService {
   async assignRequest(
     id: string,
     dto: AssignArphaRequestDto,
+    actorId = "",
   ): Promise<ArphaRequestDocument> {
-    const request = await this.arphaRequestModel.findById(id);
-    if (!request) {
-      throw new NotFoundException("Solicitud no encontrada");
-    }
-
-    validateNotFinalized(
-      request,
-      "No se puede asignar una solicitud completada o cancelada",
-    );
-
+    const setFields: Record<string, unknown> = {};
     if (dto.assignedTechnician !== undefined) {
-      request.assignedTechnician = dto.assignedTechnician;
+      setFields.assignedTechnician = dto.assignedTechnician;
     }
     if (dto.eta !== undefined) {
-      request.eta = dto.eta;
+      setFields.eta = dto.eta;
     }
-    const saved = await request.save();
+
+    const saved = await this.arphaRequestModel.findOneAndUpdate(
+      { _id: id, status: { $nin: FINALIZED_ARPHA_STATUSES } },
+      { $set: setFields },
+      { new: true },
+    );
+    if (!saved) {
+      const exists = await this.arphaRequestModel.exists({ _id: id });
+      if (!exists) {
+        throw new NotFoundException("Solicitud no encontrada");
+      }
+      throw new BadRequestException(
+        "No se puede asignar una solicitud completada o cancelada",
+      );
+    }
+
     this.logger.log(
-      `ARPHA request assigned: id=${id} technician=${dto.assignedTechnician ?? "n/a"}`,
+      `ARPHA request assigned: id=${sanitizeForLog(id)} technician=${sanitizeForLog(dto.assignedTechnician ?? "n/a")} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
     return saved;
   }
@@ -111,63 +181,37 @@ export class AdminArphaService {
   async updateStatus(
     id: string,
     dto: UpdateArphaStatusDto,
+    actorId = "",
   ): Promise<ArphaRequestDocument> {
-    const request = await this.arphaRequestModel.findById(id);
-    if (!request) {
-      throw new NotFoundException("Solicitud no encontrada");
+    const now = new Date();
+    const { filter, update } = buildStatusTransitionSpec(id, dto, now);
+
+    let saved: ArphaRequestDocument | null = null;
+    if (dto.status === ArphaRequestStatus.EN_SITIO) {
+      saved = await this.arphaRequestModel.findOneAndUpdate(
+        { ...filter, arrivedAt: null },
+        { $set: { status: ArphaRequestStatus.EN_SITIO, arrivedAt: now } },
+        { new: true },
+      );
+    }
+    if (!saved) {
+      saved = await this.arphaRequestModel.findOneAndUpdate(filter, update, {
+        new: true,
+      });
     }
 
-    switch (dto.status) {
-      case ArphaRequestStatus.PENDING:
-        throw new BadRequestException(
-          "No se puede revertir a PENDING desde administración",
-        );
-      case ArphaRequestStatus.EN_CAMINO:
-        validateNotFinalized(
-          request,
-          "No se puede reactivar una solicitud finalizada",
-        );
-        request.status = ArphaRequestStatus.EN_CAMINO;
-        break;
-      case ArphaRequestStatus.EN_SITIO:
-        validateNotFinalized(
-          request,
-          "No se puede cambiar el estado de una solicitud finalizada",
-        );
-        request.status = ArphaRequestStatus.EN_SITIO;
-        request.arrivedAt ??= new Date();
-        break;
-      case ArphaRequestStatus.COMPLETED:
-        if (request.status === ArphaRequestStatus.CANCELLED) {
-          throw new BadRequestException(
-            "No se puede completar una solicitud cancelada",
-          );
-        }
-        request.status = ArphaRequestStatus.COMPLETED;
-        request.resolvedAt = new Date();
-        request.activeRequestKey = undefined;
-        request.set("activeRequestKey", undefined);
-        if (dto.resolution) request.resolution = dto.resolution;
-        break;
-      case ArphaRequestStatus.CANCELLED:
-        if (request.status === ArphaRequestStatus.COMPLETED) {
-          throw new BadRequestException(
-            "No se puede cancelar una solicitud completada",
-          );
-        }
-        request.status = ArphaRequestStatus.CANCELLED;
-        request.cancelledAt = new Date();
-        request.activeRequestKey = undefined;
-        request.set("activeRequestKey", undefined);
-        if (dto.resolution) request.resolution = dto.resolution;
-        break;
-      default:
-        throw new BadRequestException("Estado inválido");
+    if (!saved) {
+      const exists = await this.arphaRequestModel.exists({ _id: id });
+      if (!exists) {
+        throw new NotFoundException("Solicitud no encontrada");
+      }
+      throw new BadRequestException(
+        getStatusTransitionConflictMessage(dto.status),
+      );
     }
 
-    const saved = await request.save();
     this.logger.log(
-      `ARPHA request status updated: id=${id} status=${dto.status}`,
+      `ARPHA request status updated: id=${sanitizeForLog(id)} status=${dto.status} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
     return saved;
   }

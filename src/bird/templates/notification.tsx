@@ -1,6 +1,7 @@
 import * as React from "react";
 import { Heading, Text, Button, Section } from "@react-email/components";
 import { EmailLayout } from "./email-layout";
+import { sanitizeUrlProtocol } from "../email.templates";
 
 export interface NotificationEmailProps {
   title: string;
@@ -15,6 +16,7 @@ export const NotificationEmail: React.FC<NotificationEmailProps> = ({
   ctaUrl,
   ctaText,
 }) => {
+  const safeCtaUrl = ctaUrl ? sanitizeUrlProtocol(ctaUrl) : undefined;
   return (
     <EmailLayout
       previewText={`${title} — Notificación oficial de BSK Motorcycle Team`}
@@ -33,9 +35,9 @@ export const NotificationEmail: React.FC<NotificationEmailProps> = ({
           </Text>
         </Section>
 
-        {ctaUrl && (
+        {safeCtaUrl && (
           <Section style={buttonContainerStyle}>
-            <Button href={ctaUrl} style={buttonStyle}>
+            <Button href={safeCtaUrl} style={buttonStyle}>
               {ctaText || "VER EN EL PANEL"}
             </Button>
           </Section>

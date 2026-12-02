@@ -50,8 +50,8 @@ export function extractPhoneFromContacto(
 ): string | null {
   if (!contacto) return null;
   const tel =
-    contacto["telefono"] ??
     contacto["celular"] ??
+    contacto["telefono"] ??
     contacto["whatsapp"] ??
     contacto["phone"];
   if (typeof tel === "string" && tel.trim()) return tel.trim();
@@ -66,12 +66,22 @@ export function syncPhoneIfChanged(
   const rawNewPhone = extractPhoneFromContacto(sanitizedData);
   const newPhone = rawNewPhone ? normalizePhone(rawNewPhone) : null;
   const normalizedOld = oldPhone ? normalizePhone(oldPhone) : null;
+  const normalizedCurrentUserPhone = user.phone
+    ? normalizePhone(user.phone)
+    : null;
 
-  if (newPhone && newPhone !== normalizedOld) {
+  const phoneChanged =
+    Boolean(newPhone) &&
+    (newPhone !== normalizedOld ||
+      (Boolean(normalizedCurrentUserPhone) &&
+        newPhone !== normalizedCurrentUserPhone));
+
+  if (phoneChanged && newPhone) {
     user.phone = newPhone;
     user.phoneVerified = false;
     user.phoneVerifiedAt = null;
     user.pendingPhone = null;
+    user.pendingPhoneVerificationId = null;
     if (typeof sanitizedData["celular"] === "string") {
       sanitizedData["celular"] = newPhone;
     }

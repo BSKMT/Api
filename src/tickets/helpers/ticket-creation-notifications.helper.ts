@@ -36,12 +36,21 @@ async function dispatchCreationEmail(
 
   const isUrgent = ticket.priority === TicketPriority.URGENTE;
   const slaHours = isUrgent ? "2 horas" : "24 a 48 horas";
-  try {
-    const emailBody = `Hola ${ticket.customer.name},\n\nHemos recibido tu solicitud de soporte #${ticket.ticketNumber} con asunto: "${ticket.subject}".\n\nNuestro equipo de Concierge y Atención al Cliente se encuentra procesándola. Tiempo estimado de primera respuesta: <${slaHours}.\n\nPuedes responder a este correo, escribirnos por WhatsApp (+57 316 958 8444) o ingresar a tu panel en https://dash.bskmt.com/soporte para ver el estado de tu trámite.`;
+  const isUnauthenticatedWebContact =
+    ticket.channel === TicketChannel.WEB_CONTACT && !ticket.customer.userId;
 
+  const emailTitle = isUnauthenticatedWebContact
+    ? `[Ticket #${ticket.ticketNumber}] Confirmación de solicitud recibida — BSKMT`
+    : `[Ticket #${ticket.ticketNumber}] Solicitud Recibida: ${ticket.subject}`;
+
+  const emailBody = isUnauthenticatedWebContact
+    ? `Hemos recibido tu solicitud de soporte #${ticket.ticketNumber}.\n\nNuestro equipo de Concierge y Atención al Cliente se encuentra procesándola. Tiempo estimado de primera respuesta: <${slaHours}.\n\nPuedes responder a este correo, escribirnos por WhatsApp (+57 316 958 8444) o ingresar a tu panel en https://dash.bskmt.com/soporte para ver el estado de tu trámite.`
+    : `Hola ${ticket.customer.name},\n\nHemos recibido tu solicitud de soporte #${ticket.ticketNumber} con asunto: "${ticket.subject}".\n\nNuestro equipo de Concierge y Atención al Cliente se encuentra procesándola. Tiempo estimado de primera respuesta: <${slaHours}.\n\nPuedes responder a este correo, escribirnos por WhatsApp (+57 316 958 8444) o ingresar a tu panel en https://dash.bskmt.com/soporte para ver el estado de tu trámite.`;
+
+  try {
     await birdEmailService.sendNotificationEmail({
       to: ticket.customer.email,
-      title: `[Ticket #${ticket.ticketNumber}] Solicitud Recibida: ${ticket.subject}`,
+      title: emailTitle,
       message: emailBody,
     });
     logger.log(
@@ -142,11 +151,12 @@ export async function sendTicketCreationNotifications(
 
   await dispatchCreationEmail(birdEmailService, ticket, logger);
 
-  // H-01: Prevent unauthenticated SMS/WhatsApp pumping on public web contact forms
+  // H-01 / AUD-09: Prevent unauthenticated SMS/WhatsApp pumping on web contact forms and avoid paid SMS on panel ticket creation
   const isUnauthenticatedContact =
     ticket.channel === TicketChannel.WEB_CONTACT && !ticket.customer.userId;
+  const isPanelChannel = ticket.channel === TicketChannel.PANEL;
 
-  if (!isUnauthenticatedContact) {
+  if (!isUnauthenticatedContact && !isPanelChannel) {
     const normalizedPhone = normalizePhoneNumberHelper(ticket.customer.phone);
     if (normalizedPhone && birdWhatsappService) {
       await dispatchCreationWhatsapp(

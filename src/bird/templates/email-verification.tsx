@@ -1,6 +1,7 @@
 import * as React from "react";
 import { Heading, Text, Button, Section, Link } from "@react-email/components";
 import { EmailLayout } from "./email-layout";
+import { sanitizeUrlProtocol } from "../email.templates";
 
 export interface EmailVerificationEmailProps {
   name: string;
@@ -11,6 +12,7 @@ export const EmailVerificationEmail: React.FC<EmailVerificationEmailProps> = ({
   name,
   verificationUrl,
 }) => {
+  const safeVerificationUrl = sanitizeUrlProtocol(verificationUrl);
   return (
     <EmailLayout previewText="Confirma tu correo electrónico para activar tu cuenta en BSK Motorcycle Team">
       <Section style={sectionStyle}>
@@ -28,7 +30,7 @@ export const EmailVerificationEmail: React.FC<EmailVerificationEmailProps> = ({
         </Text>
 
         <Section style={buttonContainerStyle}>
-          <Button href={verificationUrl} style={buttonStyle}>
+          <Button href={safeVerificationUrl} style={buttonStyle}>
             VERIFICAR MI CORREO
           </Button>
         </Section>
@@ -38,8 +40,8 @@ export const EmailVerificationEmail: React.FC<EmailVerificationEmailProps> = ({
             Si el botón no funciona, copia y pega este enlace seguro en tu
             navegador:
           </Text>
-          <Link href={verificationUrl} style={rawLinkStyle}>
-            {verificationUrl}
+          <Link href={safeVerificationUrl} style={rawLinkStyle}>
+            {safeVerificationUrl}
           </Link>
         </Section>
 

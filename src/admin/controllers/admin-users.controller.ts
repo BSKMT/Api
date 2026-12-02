@@ -12,6 +12,7 @@ import {
   HttpCode,
   HttpStatus,
   BadRequestException,
+  ForbiddenException,
   NotFoundException,
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
@@ -84,13 +85,24 @@ export class AdminUsersController {
 
   @Post(":id/sync-crm")
   @HttpCode(HttpStatus.OK)
-  async syncUserToCrm(@Param("id", ParseObjectIdPipe) id: string) {
+  @Throttle({ default: { ttl: 60000, limit: 10 } })
+  async syncUserToCrm(
+    @Req() req: AuthenticatedAdminRequest,
+    @Param("id", ParseObjectIdPipe) id: string,
+  ) {
     if (!this.birdContactService) {
       throw new BadRequestException("Servicio de Bird CRM no disponible");
     }
     const user = await this.usersService.findById(id);
     if (!user) {
       throw new NotFoundException("Usuario no encontrado");
+    }
+    const isSuperAdmin =
+      (req.user?.role || "").toLowerCase() === String(UserRole.SUPERADMIN);
+    if (!isSuperAdmin && (user.role as UserRole) === UserRole.SUPERADMIN) {
+      throw new ForbiddenException(
+        "No tienes permisos para sincronizar una cuenta de Superadministrador.",
+      );
     }
     const result = await this.birdContactService.syncUser(user);
     return {
@@ -104,6 +116,7 @@ export class AdminUsersController {
   @Post(":id/subrol")
   @HttpCode(HttpStatus.OK)
   async updateSubrol(
+    @Req() req: AuthenticatedAdminRequest,
     @Param("id", ParseObjectIdPipe) id: string,
     @Body() dto: UpdateSubrolDto,
   ) {
@@ -116,7 +129,12 @@ export class AdminUsersController {
         `Subrol inválido. Opciones válidas: ${Object.values(UserSubrole).join(", ")} o null`,
       );
     }
-    const updated = await this.usersService.updateSubrol(id, subrol);
+    const updated = await this.usersService.updateSubrol(
+      id,
+      subrol,
+      req.user.userId,
+      req.user.role,
+    );
     return {
       message: "Subrol actualizado exitosamente",
       user: {

@@ -21,9 +21,7 @@ import {
 } from "../dto/savings-plan.dto";
 
 const ALLOWED_REFUND_PLAN_STATUSES = new Set<SavingsPlanStatus>([
-  SavingsPlanStatus.ACTIVE,
   SavingsPlanStatus.GRACE_PERIOD_1,
-  SavingsPlanStatus.EXTENSION_REQUESTED,
   SavingsPlanStatus.GRACE_PERIOD_2,
   SavingsPlanStatus.LAPSED_TEMPORARY,
 ]);
@@ -85,60 +83,75 @@ export async function executeRequestRefund(
   }
 
   const now = new Date();
-  const radicadoSeq = randomInt(1000, 10000);
-  const radicadoNumber = `RAD-BSK-FIN-${claimedPlan.seasonYear}-${radicadoSeq}`;
-
   const totalSavedAmount = claimedPlan.totalAmountSaved;
   const retentionPercentage = 20;
   const retentionAmount = Math.round(totalSavedAmount * 0.2);
   const netRefundAmount = totalSavedAmount - retentionAmount;
 
-  let refundRequest: SavingsRefundRequestDocument;
+  let radicadoNumber = "";
+  let refundRequest: SavingsRefundRequestDocument | null = null;
   try {
-    refundRequest = await refundRequestModel.create({
-      radicadoNumber,
-      userId,
-      savingsPlanId: String(claimedPlan._id),
-      totalSavedAmount,
-      retentionPercentage,
-      retentionAmount,
-      netRefundAmount,
-      bankDetails: {
-        bankName: dto.bankName,
-        accountType: dto.accountType,
-        accountNumber: dto.accountNumber,
-        accountHolderName: dto.accountHolderName,
-        identificationType: dto.identificationType,
-        identificationNumber: dto.identificationNumber,
-      },
-      status: SavingsRefundStatus.PENDING_CONSOLE_REVIEW,
-      consoleReview: {
-        status: "none",
-        notes: "",
-        reviewedBy: "",
-        reviewedAt: null,
-      },
-      financeReview: {
-        status: "none",
-        notes: "",
-        reviewedBy: "",
-        reviewedAt: null,
-        radicadoDocument: "",
-      },
-      appealCount: 0,
-      maxAppeals: 3,
-      appeals: [],
-      legalEscalation: { decision: "none" },
-      timeline: [
-        {
-          timestamp: now,
-          actor: "USUARIO",
-          action: "RADICACION_INICIAL",
-          details: `Radicación inicial de reembolso por ${netRefundAmount.toLocaleString("es-CO")} COP (80% de ${totalSavedAmount.toLocaleString("es-CO")} COP ahorrados).`,
-          radicado: radicadoNumber,
-        },
-      ],
-    });
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const radicadoSeq = randomInt(100000, 1000000);
+      radicadoNumber = `RAD-BSK-FIN-${claimedPlan.seasonYear}-${radicadoSeq}`;
+      try {
+        refundRequest = await refundRequestModel.create({
+          radicadoNumber,
+          userId,
+          savingsPlanId: String(claimedPlan._id),
+          totalSavedAmount,
+          retentionPercentage,
+          retentionAmount,
+          netRefundAmount,
+          bankDetails: {
+            bankName: dto.bankName,
+            accountType: dto.accountType,
+            accountNumber: dto.accountNumber,
+            accountHolderName: dto.accountHolderName,
+            identificationType: dto.identificationType,
+            identificationNumber: dto.identificationNumber,
+          },
+          status: SavingsRefundStatus.PENDING_CONSOLE_REVIEW,
+          consoleReview: {
+            status: "none",
+            notes: "",
+            reviewedBy: "",
+            reviewedAt: null,
+          },
+          financeReview: {
+            status: "none",
+            notes: "",
+            reviewedBy: "",
+            reviewedAt: null,
+            radicadoDocument: "",
+          },
+          appealCount: 0,
+          maxAppeals: 3,
+          appeals: [],
+          legalEscalation: { decision: "none" },
+          timeline: [
+            {
+              timestamp: now,
+              actor: "USUARIO",
+              action: "RADICACION_INICIAL",
+              details: `Radicación inicial de reembolso por ${netRefundAmount.toLocaleString("es-CO")} COP (80% de ${totalSavedAmount.toLocaleString("es-CO")} COP ahorrados).`,
+              radicado: radicadoNumber,
+            },
+          ],
+        });
+        break;
+      } catch (innerErr: unknown) {
+        if ((innerErr as { code?: number })?.code === 11000 && attempt < 4) {
+          continue;
+        }
+        throw innerErr;
+      }
+    }
+    if (!refundRequest) {
+      throw new BadRequestException(
+        "No se pudo generar el radicado de reembolso. Intenta nuevamente.",
+      );
+    }
   } catch (err) {
     await savingsPlanModel
       .updateOne(
@@ -291,38 +304,57 @@ export async function executeEscalateToLegal(
   }
 
   const now = new Date();
-  req.status = SavingsRefundStatus.LEGAL_ESCALATED;
-  req.legalEscalation = {
+  const legalEscalation = {
     escalatedAt: now,
     userStatement: dto.statement,
-    decision: "none",
+    decision: "none" as const,
     committeeNotes: "",
     committeeRadicado: "",
     decisionDate: null,
   };
 
-  req.timeline.push({
-    timestamp: now,
-    actor: "USUARIO",
-    action: "ESCALAMIENTO_COMITE_LEGAL",
-    details: dto.statement,
-    radicado: req.radicadoNumber,
-  });
-
-  await req.save();
+  const updated = await refundRequestModel.findOneAndUpdate(
+    {
+      _id: req._id,
+      userId,
+      status: SavingsRefundStatus.REJECTED,
+      appealCount: { $gte: req.maxAppeals },
+    },
+    {
+      $set: {
+        status: SavingsRefundStatus.LEGAL_ESCALATED,
+        legalEscalation,
+      },
+      $push: {
+        timeline: {
+          timestamp: now,
+          actor: "USUARIO",
+          action: "ESCALAMIENTO_COMITE_LEGAL",
+          details: dto.statement,
+          radicado: req.radicadoNumber,
+        },
+      },
+    },
+    { new: true },
+  );
+  if (!updated) {
+    throw new BadRequestException(
+      "Tu solicitud ya fue escalada al Comité Legal o cambió de estado concurrentemente.",
+    );
+  }
 
   await notificationsService.create({
     userId,
     type: NotificationType.MEMBERSHIP_GRACE_PERIOD,
     title: "Caso escalado al Comité Legal BSKMT",
-    message: `Tu solicitud ${req.radicadoNumber} fue formalmente remitida al Comité de Asuntos Legales y Protección del Consumidor de BSKMT para resolución de última instancia.`,
+    message: `Tu solicitud ${updated.radicadoNumber} fue formalmente remitida al Comité de Asuntos Legales y Protección del Consumidor de BSKMT para resolución de última instancia.`,
     priority: NotificationPriority.HIGH,
     notifyCategory: "Membresia y pagos",
   });
 
   return {
     success: true,
-    status: req.status,
-    legalEscalation: req.legalEscalation,
+    status: updated.status,
+    legalEscalation: updated.legalEscalation,
   };
 }

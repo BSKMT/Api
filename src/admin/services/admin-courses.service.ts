@@ -19,8 +19,12 @@ import {
 } from "../../events/schemas/course-enrollment.schema";
 import { CreateCourseDto } from "../dto/create-course.dto";
 import { UpdateCourseDto } from "../dto/update-course.dto";
-import { ensureString } from "../../common/utils/sanitize-query.util";
+import {
+  ensureString,
+  sanitizeQuery,
+} from "../../common/utils/sanitize-query.util";
 import { parsePositiveInt } from "../../common/utils/pagination.util";
+import { sanitizeForLog } from "../../common/utils/log-redact.util";
 
 @Injectable()
 export class AdminCoursesService {
@@ -85,22 +89,36 @@ export class AdminCoursesService {
     return course;
   }
 
-  async createCourse(dto: CreateCourseDto): Promise<CourseDocument> {
+  async createCourse(
+    dto: CreateCourseDto,
+    actorId = "",
+  ): Promise<CourseDocument> {
     const existing = await this.courseModel.findOne({ slug: dto.slug });
     if (existing) {
       throw new ConflictException("Ya existe un curso con ese slug");
     }
 
+    const sanitizedPayload: Record<string, unknown> = { ...dto };
+    delete sanitizedPayload._id;
+    if (dto.metadata) {
+      sanitizedPayload.metadata = sanitizeQuery(dto.metadata);
+    }
+    const sanitizedItinerary = dto.itinerary
+      ? dto.itinerary.map((item) => sanitizeQuery(item))
+      : [];
+
     const created = await this.courseModel.create({
-      ...dto,
+      ...sanitizedPayload,
       date: dto.date ? new Date(dto.date) : null,
       endDate: dto.endDate ? new Date(dto.endDate) : null,
-      itinerary: dto.itinerary ?? [],
+      itinerary: sanitizedItinerary,
       status: dto.status ?? CourseStatus.DRAFT,
       enrolledCount: 0,
     });
 
-    this.logger.log(`Course created: slug=${dto.slug} by admin`);
+    this.logger.log(
+      `Course created: slug=${sanitizeForLog(dto.slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
+    );
     await this.invalidateCourseCache();
     return created;
   }
@@ -108,9 +126,14 @@ export class AdminCoursesService {
   async updateCourse(
     slug: string,
     dto: UpdateCourseDto,
+    actorId = "",
   ): Promise<CourseDocument> {
     const updateFields: Record<string, unknown> = { ...dto };
+    delete updateFields._id;
     delete updateFields.slug;
+    if (dto.metadata) {
+      updateFields.metadata = sanitizeQuery(dto.metadata);
+    }
     if (dto.date) updateFields.date = new Date(dto.date);
     else if (dto.date === null || (dto.date as unknown) === "")
       updateFields.date = null;
@@ -121,7 +144,9 @@ export class AdminCoursesService {
       updateFields.endDate = null;
     else if (dto.endDate === undefined) delete updateFields.endDate;
 
-    if (dto.itinerary !== undefined) updateFields.itinerary = dto.itinerary;
+    if (dto.itinerary !== undefined) {
+      updateFields.itinerary = dto.itinerary.map((item) => sanitizeQuery(item));
+    }
 
     const updated = await this.courseModel.findOneAndUpdate(
       { slug },
@@ -131,12 +156,14 @@ export class AdminCoursesService {
     if (!updated) {
       throw new NotFoundException("Curso no encontrado");
     }
-    this.logger.log(`Course updated: slug=${slug}`);
+    this.logger.log(
+      `Course updated: slug=${sanitizeForLog(slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
+    );
     await this.invalidateCourseCache(slug);
     return updated;
   }
 
-  async deleteCourse(slug: string): Promise<{ message: string }> {
+  async deleteCourse(slug: string, actorId = ""): Promise<{ message: string }> {
     const enrollmentsCount = await this.enrollmentModel.countDocuments({
       courseSlug: slug,
       status: { $ne: "CANCELLED" },
@@ -151,12 +178,18 @@ export class AdminCoursesService {
     if (result.deletedCount === 0) {
       throw new NotFoundException("Curso no encontrado");
     }
-    this.logger.log(`Course deleted: slug=${slug}`);
+    this.logger.log(
+      `Course deleted: slug=${sanitizeForLog(slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
+    );
     await this.invalidateCourseCache(slug);
     return { message: "Curso eliminado exitosamente" };
   }
 
-  async setStatus(slug: string, status: CourseStatus): Promise<CourseDocument> {
+  async setStatus(
+    slug: string,
+    status: CourseStatus,
+    actorId = "",
+  ): Promise<CourseDocument> {
     const course = await this.courseModel.findOneAndUpdate(
       { slug },
       { $set: { status } },
@@ -165,7 +198,9 @@ export class AdminCoursesService {
     if (!course) {
       throw new NotFoundException("Curso no encontrado");
     }
-    this.logger.log(`Course status set: slug=${slug} status=${status}`);
+    this.logger.log(
+      `Course status set: slug=${sanitizeForLog(slug)} status=${status} actor=${sanitizeForLog(actorId || "unknown")}`,
+    );
     await this.invalidateCourseCache(slug);
     return course;
   }
@@ -197,7 +232,7 @@ export class AdminCoursesService {
     };
   }
 
-  async adminCancelEnrollment(enrollmentId: string) {
+  async adminCancelEnrollment(enrollmentId: string, actorId = "") {
     // M-05: Atomic status transition prevents double-decrement of enrolledCount.
     const enrollment = await this.enrollmentModel.findOneAndUpdate(
       { _id: enrollmentId, status: { $ne: "CANCELLED" } },
@@ -217,7 +252,9 @@ export class AdminCoursesService {
       { $inc: { enrolledCount: -1 } },
     );
 
-    this.logger.log(`Enrollment admin-cancelled: id=${enrollmentId}`);
+    this.logger.log(
+      `Enrollment admin-cancelled: id=${sanitizeForLog(enrollmentId)} actor=${sanitizeForLog(actorId || "unknown")}`,
+    );
     return enrollment;
   }
 }

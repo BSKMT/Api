@@ -10,6 +10,7 @@ import {
 export class B2bContactDto {
   @IsOptional()
   @IsString()
+  @MaxLength(4096)
   turnstileToken?: string;
 
   @IsString({ message: "El nombre de la empresa debe ser texto" })

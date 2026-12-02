@@ -1,9 +1,13 @@
 import {
   IsString,
   MinLength,
+  MaxLength,
+  Matches,
   IsIn,
   IsOptional,
   IsNumber,
+  Min,
+  Max,
   IsEnum,
 } from "class-validator";
 import { Transform } from "class-transformer";
@@ -11,26 +15,35 @@ import { ArphaRequestStatus } from "../../arpha/schemas/arpha-request.schema";
 
 export class AssignArphaDto {
   @IsString()
-  @MinLength(1)
+  @Matches(/^[a-fA-F0-9]{24}$/, {
+    message: "gestorId debe ser un ObjectId válido",
+  })
   gestorId!: string;
 
+  @IsOptional()
   @IsString()
   @MinLength(1)
-  gestorName!: string;
+  @MaxLength(120)
+  gestorName?: string;
 
   @IsIn(["campo", "mesa"])
   assignedType!: "campo" | "mesa";
 
   @IsOptional()
   @IsString()
+  @MaxLength(64)
   eta?: string;
 }
 
 export class UpdateGestorLocationDto {
   @IsNumber()
+  @Min(-90)
+  @Max(90)
   lat!: number;
 
   @IsNumber()
+  @Min(-180)
+  @Max(180)
   lng!: number;
 }
 
@@ -51,5 +64,6 @@ export class UpdateGestionStatusDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(1000)
   resolution?: string;
 }

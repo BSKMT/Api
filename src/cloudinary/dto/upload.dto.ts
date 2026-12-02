@@ -3,6 +3,7 @@ import {
   IsIn,
   IsInt,
   IsNotEmpty,
+  IsObject,
   IsOptional,
   IsString,
   IsArray,
@@ -54,6 +55,7 @@ export class UploadBase64Dto {
 
 export class GenerateSignatureDto {
   @IsOptional()
+  @IsObject()
   paramsToSign?: Record<string, unknown>;
 }
 

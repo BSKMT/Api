@@ -1,4 +1,5 @@
 import {
+  Body,
   Controller,
   Get,
   Post,
@@ -13,10 +14,28 @@ import {
   HttpStatus,
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
+import { Type } from "class-transformer";
+import { IsInt, Matches, Max, Min } from "class-validator";
 import type { Request } from "express";
 import { SessionGuard } from "../auth/session.guard";
+import { Public } from "../common/decorators";
+import { InternalEdgeSecretGuard } from "../common/guards/internal-edge-secret.guard";
 import { NotificationsService } from "./notifications.service";
 import { ParseObjectIdPipe } from "../common/pipes/parse-object-id.pipe";
+
+class RenewalReminderDto {
+  @Matches(/^[a-fA-F0-9]{24}$/, { message: "userId inválido" })
+  userId!: string;
+
+  @Matches(/^[a-zA-Z0-9_-]{1,64}$/, { message: "membershipId inválido" })
+  membershipId!: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(365)
+  daysLeft!: number;
+}
 
 interface AuthenticatedRequest extends Request {
   user: { userId: string };
@@ -69,6 +88,19 @@ export class NotificationsController {
   ) {
     const { userId } = req.user;
     return this.notificationsService.markAsRead(userId, notificationId);
+  }
+
+  @Public()
+  @UseGuards(InternalEdgeSecretGuard)
+  @Post("renewal-reminder")
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { ttl: 60000, limit: 30 } })
+  async sendRenewalReminder(@Body() dto: RenewalReminderDto) {
+    return this.notificationsService.sendRenewalReminder(
+      dto.userId,
+      dto.membershipId,
+      dto.daysLeft,
+    );
   }
 
   @Delete(":id")

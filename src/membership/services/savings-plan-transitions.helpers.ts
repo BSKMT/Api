@@ -62,7 +62,16 @@ export async function evaluateSavingsPlanTransitions(
 
     const demoted = await userModel.findOneAndUpdate(
       { _id: userId, role: UserRole.MEMBER },
-      { $set: { role: UserRole.USER, membershipExpired: true } },
+      {
+        $set: {
+          role: UserRole.USER,
+          membershipLevel: null,
+          membershipExpiryDate: null,
+          membershipExpired: true,
+          installmentsPaid: 0,
+          renewalInstallmentsPaid: 0,
+        },
+      },
       { new: true },
     );
     if (demoted?.betterAuthId && onUserDemoted) {

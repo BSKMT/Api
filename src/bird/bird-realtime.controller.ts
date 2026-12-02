@@ -9,6 +9,7 @@ import {
   Logger,
   ForbiddenException,
   BadRequestException,
+  ServiceUnavailableException,
   Inject,
   Optional,
   UseGuards,
@@ -17,6 +18,7 @@ import {
 import { Throttle } from "@nestjs/throttler";
 import type { Request } from "express";
 import { SessionGuard } from "../auth/session.guard";
+import { getMongoDb } from "../auth/better-auth";
 import { BirdRealtimeService } from "./bird-realtime.service";
 import { BirdService } from "./bird.service";
 import { TicketsService } from "../tickets/tickets.service";
@@ -39,12 +41,22 @@ export { AuthMemberDto, AuthChannelDto };
 
 const WEBHOOK_DEDUP_TTL_SECONDS = 86_400; // 24 hours
 const MAX_LOCAL_DEDUP_ENTRIES = 500;
+const BIRD_WEBHOOK_DEDUP_COLLECTION = "bird_webhook_dedup";
+
+function isDuplicateKeyError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    (err as { code?: unknown }).code === 11000
+  );
+}
 
 @Controller()
 @UseGuards(SessionGuard)
 export class BirdRealtimeController {
   private readonly logger = new Logger(BirdRealtimeController.name);
   private readonly seenWebhookIds = new Map<string, number>();
+  private dedupIndexesReady: Promise<void> | null = null;
 
   constructor(
     private readonly realtimeService: BirdRealtimeService,
@@ -66,15 +78,62 @@ export class BirdRealtimeController {
     return trimmed.length > 0 && trimmed.length <= 128 ? trimmed : null;
   }
 
-  private async isDuplicateWebhook(webhookId: string): Promise<boolean> {
+  private ensureDedupIndexes(): Promise<void> {
+    this.dedupIndexesReady ??= (async () => {
+      try {
+        const col = getMongoDb().collection(BIRD_WEBHOOK_DEDUP_COLLECTION);
+        await col.createIndexes([
+          { key: { webhookId: 1 }, unique: true },
+          { key: { expiresAt: 1 }, expireAfterSeconds: 0 },
+        ]);
+      } catch (err: unknown) {
+        this.dedupIndexesReady = null;
+        this.logger.warn(
+          `Bird webhook dedup index setup deferred: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
+        );
+      }
+    })();
+    return this.dedupIndexesReady;
+  }
+
+  /**
+   * AUD-09: Atomic cross-instance deduplication via MongoDB unique index (with graceful
+   * KV + local fallback when MongoDB is unavailable in isolated unit tests).
+   */
+  private async claimWebhookDedup(
+    webhookId: string,
+  ): Promise<"claimed" | "duplicate"> {
     const now = Date.now();
     const localExp = this.seenWebhookIds.get(webhookId);
     if (localExp && localExp > now) {
-      return true;
+      return "duplicate";
     }
     if (localExp) {
       this.seenWebhookIds.delete(webhookId);
     }
+
+    if (process.env.MONGODB_URI) {
+      try {
+        await this.ensureDedupIndexes();
+        const col = getMongoDb().collection(BIRD_WEBHOOK_DEDUP_COLLECTION);
+        await col.insertOne({
+          webhookId,
+          createdAt: new Date(now),
+          expiresAt: new Date(now + WEBHOOK_DEDUP_TTL_SECONDS * 1000),
+        });
+        this.rememberLocalWebhookId(webhookId);
+        return "claimed";
+      } catch (err: unknown) {
+        if (isDuplicateKeyError(err)) {
+          this.rememberLocalWebhookId(webhookId);
+          return "duplicate";
+        }
+        this.logger.warn(
+          `MongoDB webhook dedup fallback to KV/local: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
+        );
+      }
+    }
+
     if (this.kvCache) {
       try {
         const seen = await this.kvCache.get<boolean>(
@@ -83,13 +142,18 @@ export class BirdRealtimeController {
         );
         if (seen === true) {
           this.rememberLocalWebhookId(webhookId);
-          return true;
+          return "duplicate";
         }
+        await this.kvCache
+          .set(`bird:wh:${webhookId}`, true, WEBHOOK_DEDUP_TTL_SECONDS, true)
+          .catch(() => {});
       } catch {
         // Degrade gracefully when KV is unavailable
       }
     }
-    return false;
+
+    this.rememberLocalWebhookId(webhookId);
+    return "claimed";
   }
 
   private rememberLocalWebhookId(webhookId: string): void {
@@ -105,12 +169,16 @@ export class BirdRealtimeController {
     );
   }
 
-  private async markWebhookProcessed(webhookId: string): Promise<void> {
-    this.rememberLocalWebhookId(webhookId);
-    if (this.kvCache) {
-      await this.kvCache
-        .set(`bird:wh:${webhookId}`, true, WEBHOOK_DEDUP_TTL_SECONDS, true)
+  private async releaseWebhookDedup(webhookId: string): Promise<void> {
+    this.seenWebhookIds.delete(webhookId);
+    if (process.env.MONGODB_URI) {
+      await getMongoDb()
+        .collection(BIRD_WEBHOOK_DEDUP_COLLECTION)
+        .deleteOne({ webhookId })
         .catch(() => {});
+    }
+    if (this.kvCache) {
+      await this.kvCache.delete(`bird:wh:${webhookId}`, true).catch(() => {});
     }
   }
 
@@ -269,7 +337,7 @@ export class BirdRealtimeController {
   @Post("internal/webhooks/bird/realtime")
   @HttpCode(HttpStatus.OK)
   async handleWebhook(
-    @Req() req: Request & { rawBody?: Buffer; requestId?: string },
+    @Req() req: Request & { rawBody?: Buffer; id?: string; requestId?: string },
   ): Promise<{ received: boolean; duplicate?: boolean }> {
     const rawBody = req.rawBody;
     if (!rawBody || rawBody.length === 0) {
@@ -284,9 +352,18 @@ export class BirdRealtimeController {
       req.headers,
     );
 
+    const headerReqId = req.headers["x-request-id"];
+    const correlationId =
+      req.id ||
+      req.requestId ||
+      (typeof headerReqId === "string" && headerReqId.trim()
+        ? headerReqId.trim()
+        : undefined) ||
+      "bird-webhook";
+
     if (!event) {
       void this.securityAuditService?.recordEvent({
-        requestId: req.requestId || "bird-webhook",
+        requestId: correlationId,
         eventType: "BIRD_WEBHOOK_INVALID_SIGNATURE",
         severity: AuditSeverity.WARN,
         clientIp: req.ip || "unknown",
@@ -299,14 +376,16 @@ export class BirdRealtimeController {
     }
 
     const webhookId = this.extractWebhookId(req);
-    if (webhookId && (await this.isDuplicateWebhook(webhookId))) {
+    if (
+      webhookId &&
+      (await this.claimWebhookDedup(webhookId)) === "duplicate"
+    ) {
       this.logger.debug(
         `Bird webhook duplicate skipped (webhook-id=${sanitizeForLog(webhookId)})`,
       );
       return { received: true, duplicate: true };
     }
 
-    let processedOk = false;
     try {
       await processBirdWebhookEvent(
         this.logger,
@@ -315,15 +394,17 @@ export class BirdRealtimeController {
         (inboundId: string) =>
           this.realtimeService.fetchInboundEmailBody(inboundId),
       );
-      processedOk = true;
     } catch (err: unknown) {
+      if (webhookId) {
+        await this.releaseWebhookDedup(webhookId);
+      }
       this.logger.error(
-        `processWebhookEvent failed (type=${event.type}): ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
+        `processWebhookEvent failed (type=${sanitizeForLog(event.type ?? "")}): ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
       );
-    }
-
-    if (processedOk && webhookId) {
-      await this.markWebhookProcessed(webhookId);
+      // AUD-09: Return 5xx so Bird retries transient processing failures instead of dropping inbound messages.
+      throw new ServiceUnavailableException(
+        "Temporary webhook processing failure",
+      );
     }
 
     return { received: true };

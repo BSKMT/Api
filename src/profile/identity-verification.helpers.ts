@@ -19,6 +19,13 @@ import {
 import { toVerifikDate } from "./identity-verification-checks";
 import type { KvCacheService } from "../kv/kv-cache.service";
 
+const IN_FLIGHT_LOCK_TTL_SECONDS = 60;
+const IN_FLIGHT_LOCK_MAX_AGE_MS = 30_000;
+
+interface InFlightLockRecord {
+  lockedAt: number;
+}
+
 export class IdentityAttemptThrottle {
   private readonly logger = new Logger(IdentityAttemptThrottle.name);
   private readonly windowMs = 10 * 60 * 1000;
@@ -27,6 +34,20 @@ export class IdentityAttemptThrottle {
   private readonly inFlight = new Set<string>();
 
   constructor(private readonly kvCache?: KvCacheService) {}
+
+  private isKvLockActive(
+    existing: InFlightLockRecord | boolean | null,
+  ): boolean {
+    if (existing === true) return true;
+    if (
+      existing &&
+      typeof existing === "object" &&
+      typeof existing.lockedAt === "number"
+    ) {
+      return Date.now() - existing.lockedAt < IN_FLIGHT_LOCK_MAX_AGE_MS;
+    }
+    return false;
+  }
 
   async acquireInFlight(userId: string): Promise<void> {
     if (this.inFlight.has(userId)) {
@@ -37,16 +58,21 @@ export class IdentityAttemptThrottle {
     }
     if (this.kvCache?.isAvailable()) {
       const existing = await this.kvCache
-        .get<boolean>(`lock:id:${userId}`, true)
+        .get<InFlightLockRecord | boolean>(`lock:id:${userId}`, true)
         .catch(() => null);
-      if (existing) {
+      if (this.isKvLockActive(existing)) {
         throw new HttpException(
           "Ya hay una verificación de identidad en curso. Espera unos segundos.",
           HttpStatus.TOO_MANY_REQUESTS,
         );
       }
       await this.kvCache
-        .set(`lock:id:${userId}`, true, 30, true)
+        .set(
+          `lock:id:${userId}`,
+          { lockedAt: Date.now() },
+          IN_FLIGHT_LOCK_TTL_SECONDS,
+          true,
+        )
         .catch(() => {});
     }
     this.inFlight.add(userId);

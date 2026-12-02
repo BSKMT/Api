@@ -109,6 +109,7 @@ export class SavingsPlanService {
     const plan = await this.getOrCreateUserSavingsPlan(userId);
     return executeRequestExtension(
       plan,
+      this.savingsPlanModel,
       this.notificationsService,
       userId,
       dto,

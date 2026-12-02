@@ -9,7 +9,10 @@ import {
 } from "../schemas/ticket.schema";
 import { CreateTicketDto } from "../dto/create-ticket.dto";
 import { computeInitialSLA } from "./ticket-sla.helper";
-import { generateTicketNumber } from "./ticket-actions.helper";
+import {
+  generateTicketNumber,
+  isDuplicateTicketNumberError,
+} from "./ticket-actions.helper";
 import {
   syncTicketCustomerWithBird,
   sendTicketCreationNotifications,
@@ -38,7 +41,6 @@ export async function executeCreateTicket(
   actor?: { userId?: string; name?: string; email?: string },
   clientIp?: string,
 ): Promise<TicketDocument> {
-  const ticketNumber = await generateTicketNumber(ctx.ticketModel);
   const priority = dto.priority || TicketPriority.MEDIA;
   const sla = computeInitialSLA(priority);
 
@@ -75,36 +77,52 @@ export async function executeCreateTicket(
     createdAt: new Date(),
   };
 
-  const ticket = new ctx.ticketModel({
-    ticketNumber,
-    subject: dto.subject,
-    description: dto.description,
-    category: dto.category,
-    priority,
-    status: TicketStatus.NUEVO,
-    channel: dto.channel || TicketChannel.WEB_CONTACT,
-    customer: {
-      name: customerName,
-      email: customerEmail,
-      phone: dto.customerPhone || null,
-      userId: customerUserId || null,
-      birdContactId: birdContactId || null,
-    },
-    messages: [initialMessage],
-    auditLog: [
-      {
-        action: "ticket_created",
-        performedBy: customerName,
-        details: { channel: dto.channel, priority, category: dto.category },
-        timestamp: new Date(),
+  let saved: TicketDocument | null = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const ticketNumber = await generateTicketNumber(ctx.ticketModel);
+    const ticket = new ctx.ticketModel({
+      ticketNumber,
+      subject: dto.subject,
+      description: dto.description,
+      category: dto.category,
+      priority,
+      status: TicketStatus.NUEVO,
+      channel: dto.channel || TicketChannel.WEB_CONTACT,
+      customer: {
+        name: customerName,
+        email: customerEmail,
+        phone: dto.customerPhone || null,
+        userId: customerUserId || null,
+        birdContactId: birdContactId || null,
       },
-    ],
-    tags: dto.tags || [],
-    sla,
-    metadata: { clientIp },
-  });
+      messages: [initialMessage],
+      auditLog: [
+        {
+          action: "ticket_created",
+          performedBy: customerName,
+          details: { channel: dto.channel, priority, category: dto.category },
+          timestamp: new Date(),
+        },
+      ],
+      tags: dto.tags || [],
+      sla,
+      metadata: { clientIp },
+    });
 
-  const saved = await ticket.save();
+    try {
+      saved = await ticket.save();
+      break;
+    } catch (err: unknown) {
+      if (!isDuplicateTicketNumberError(err) || attempt === 4) {
+        throw err;
+      }
+    }
+  }
+
+  if (!saved) {
+    throw new BadRequestException("No fue posible generar el número de ticket");
+  }
+
   void sendTicketCreationNotifications(
     {
       birdEmailService: ctx.birdEmailService,

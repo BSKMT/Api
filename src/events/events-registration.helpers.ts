@@ -37,7 +37,14 @@ export function determineMembershipStatus(
     return event.membersFree ? "active-member" : "member-paid";
   }
   const hasNonMemberPrice = (event.nonMemberPrice ?? 0) > 0;
-  if (hasNonMemberPrice || dto.registrationType === "managed") {
+  // AUD-L04: Non-members registering with a companion on an event that charges companionPrice must pay.
+  const hasCompanionPrice =
+    dto.attendanceMode === "with-companion" && (event.companionPrice ?? 0) > 0;
+  if (
+    hasNonMemberPrice ||
+    hasCompanionPrice ||
+    dto.registrationType === "managed"
+  ) {
     return "non-member-paid";
   }
   return "non-member-free";
@@ -105,7 +112,8 @@ export async function updateCancelledRegistration(
   logger: Logger,
 ): Promise<EventRegistrationDocument> {
   const { dto, status, membershipStatus, userId, event } = state;
-  const checkInCode = existing.checkInCode || generateCheckInCode("EVT");
+  // AUD-L03/H04: Issue a fresh CSPRNG checkInCode & signed QR so any cancelled ticket is invalidated.
+  const checkInCode = generateCheckInCode("EVT");
   const qrCodeData = buildQrTicketPayload("EVENT", {
     registrationId: String(existing._id),
     slug: dto.eventSlug,
@@ -126,12 +134,15 @@ export async function updateCancelledRegistration(
         paymentConfirmed: false,
         waiverAccepted: false,
         waiverAcceptedAt: null,
+        waiverAcceptedIp: null,
         transactionReference: null,
         companionData: null,
         attendanceConfirmed: false,
         attendedAt: null,
         checkedInBy: null,
         checkedInByName: null,
+        confirmationEmailSent: false,
+        confirmationEmailSentAt: null,
         checkInCode,
         qrCodeData,
       },
@@ -185,7 +196,17 @@ export async function createNewRegistration(
     userId,
   });
 
-  const saved = await registration.save();
+  let saved: EventRegistrationDocument;
+  try {
+    saved = await registration.save();
+  } catch (err: unknown) {
+    // AUD-L03: Convert concurrent duplicate-key E11000 into HTTP 409 Conflict.
+    if (err && typeof err === "object" && "code" in err && err.code === 11000) {
+      throw new ConflictException("Ya estás registrado para este evento");
+    }
+    throw err;
+  }
+
   try {
     await incrementEventRegisteredCount(eventModel, dto.eventSlug, event);
   } catch (err) {

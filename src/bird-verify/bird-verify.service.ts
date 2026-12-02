@@ -137,6 +137,7 @@ export class BirdVerifyService {
   async checkEmailVerification(
     email: string,
     code: string,
+    expectedVerificationId?: string,
   ): Promise<BirdCheckResult> {
     const normalizedEmail = normalizeVerifyEmail(email);
     const normalizedCode = normalizeOtpCode(code);
@@ -147,12 +148,22 @@ export class BirdVerifyService {
     };
     const result: BirdVerificationCheckResult =
       await client.verify.verifications.check(params);
+    const returnedId = result.verification?.id ?? "";
+    const returnedStatus = result.verification?.status ?? "pending";
+    const idMatches =
+      !expectedVerificationId ||
+      (Boolean(returnedId) && returnedId === expectedVerificationId);
+    const verified =
+      result.success === true && returnedStatus === "verified" && idMatches;
     return {
-      success: result.success,
-      reason: result.reason ?? null,
+      success: verified,
+      reason:
+        result.success === true && !idMatches
+          ? "verification_mismatch"
+          : (result.reason ?? null),
       attemptsRemaining: result.attempts_remaining ?? 0,
-      status: result.verification?.status ?? "pending",
-      verificationId: result.verification?.id ?? "",
+      status: returnedStatus,
+      verificationId: returnedId,
     };
   }
 
@@ -205,6 +216,7 @@ export class BirdVerifyService {
   async checkPhoneVerification(
     phone: string,
     code: string,
+    expectedVerificationId?: string,
   ): Promise<BirdCheckResult> {
     const normalizedPhone = (phone ?? "").trim();
     if (!E164_PATTERN.test(normalizedPhone)) {
@@ -220,12 +232,22 @@ export class BirdVerifyService {
     };
     const result: BirdVerificationCheckResult =
       await client.verify.verifications.check(params);
+    const returnedId = result.verification?.id ?? "";
+    const returnedStatus = result.verification?.status ?? "pending";
+    const idMatches =
+      !expectedVerificationId ||
+      (Boolean(returnedId) && returnedId === expectedVerificationId);
+    const verified =
+      result.success === true && returnedStatus === "verified" && idMatches;
     return {
-      success: result.success,
-      reason: result.reason ?? null,
+      success: verified,
+      reason:
+        result.success === true && !idMatches
+          ? "verification_mismatch"
+          : (result.reason ?? null),
       attemptsRemaining: result.attempts_remaining ?? 0,
-      status: result.verification?.status ?? "pending",
-      verificationId: result.verification?.id ?? "",
+      status: returnedStatus,
+      verificationId: returnedId,
     };
   }
 }

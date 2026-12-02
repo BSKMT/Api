@@ -64,3 +64,17 @@ export const ServiceCreditTransactionSchema = SchemaFactory.createForClass(
 
 ServiceCreditTransactionSchema.index({ userId: 1, createdAt: -1 });
 ServiceCreditTransactionSchema.index({ creditSource: 1 });
+ServiceCreditTransactionSchema.index(
+  { userId: 1, transactionType: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { "metadata.status": "pending-admin-approval" },
+  },
+);
+ServiceCreditTransactionSchema.index(
+  { userId: 1, "metadata.idempotencyKey": 1 },
+  {
+    unique: true,
+    partialFilterExpression: { "metadata.idempotencyKey": { $type: "string" } },
+  },
+);

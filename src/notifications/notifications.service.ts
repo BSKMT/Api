@@ -5,11 +5,13 @@ import {
   Notification,
   NotificationDocument,
   NotificationPriority,
+  NotificationType,
 } from "./schemas/notification.schema";
 import { BirdNotifyService } from "../bird/bird-notify.service";
 import { BirdRealtimeService } from "../bird/bird-realtime.service";
 import { UsersService } from "../users/users.service";
 import { sanitizeForLog } from "../common/utils/log-redact.util";
+import { isActiveMember } from "../common/utils/membership-access.util";
 
 /**
  * NotificationsService - Crea, consulta y marca como leidas las
@@ -60,7 +62,7 @@ export class NotificationsService {
       });
     } catch (err: unknown) {
       this.logger.warn(
-        `Failed to create notification: ${err instanceof Error ? err.message : String(err)}`,
+        `Failed to create notification: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
       );
     }
 
@@ -171,5 +173,53 @@ export class NotificationsService {
       throw new NotFoundException("Notificación no encontrada");
     }
     return { deleted: true };
+  }
+
+  /**
+   * MED-06: Idempotent internal renewal reminder invoked by Cloudflare MembershipWorkflow.
+   * Verifies the user holds an active membership and deduplicates by (userId, type, relatedReference).
+   */
+  async sendRenewalReminder(
+    userId: string,
+    membershipId: string,
+    daysLeft: number,
+  ): Promise<{ sent: boolean; deduplicated?: boolean; reason?: string }> {
+    const user = await this.usersService.findById(
+      userId,
+      "role membershipLevel membershipExpiryDate membershipExpired isActive",
+    );
+    if (!user || !isActiveMember(user)) {
+      return { sent: false, reason: "membership_not_active" };
+    }
+
+    const relatedReference = `renewal-reminder:${membershipId}:${daysLeft}d`;
+    const existing = await this.notificationModel
+      .findOne({
+        userId,
+        type: NotificationType.MEMBERSHIP_RENEWAL_REMINDER,
+        relatedReference,
+      })
+      .lean();
+    if (existing) {
+      return { sent: false, deduplicated: true };
+    }
+
+    const dayLabel = daysLeft === 1 ? "1 día" : `${daysLeft} días`;
+    const created = await this.create({
+      userId,
+      type: NotificationType.MEMBERSHIP_RENEWAL_REMINDER,
+      title: "Tu membresía BSKMT está próxima a vencer",
+      message: `Tu membresía vence en ${dayLabel}. Renueva a tiempo desde tu panel para conservar todos tus beneficios activos.`,
+      priority:
+        daysLeft <= 7 ? NotificationPriority.HIGH : NotificationPriority.MEDIUM,
+      metadata: {
+        membershipId,
+        daysLeft,
+      },
+      relatedReference,
+      notifyCategory: "Membresia y pagos",
+    });
+
+    return { sent: Boolean(created) };
   }
 }

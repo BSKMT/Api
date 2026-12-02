@@ -79,9 +79,9 @@ export function normalizeStaffPayload(
   const cargo = (dto.cargo || dto.position || defaultCargo).trim();
   const area = (dto.area || dto.department || defaultArea).trim();
   const password = (dto.password || "").trim();
-  if (!password || password.length < 8) {
+  if (!password || password.length < 12) {
     throw new BadRequestException(
-      "La contraseña debe contener al menos 8 caracteres.",
+      "La contraseña debe contener al menos 12 caracteres.",
     );
   }
 
@@ -159,10 +159,6 @@ export function buildStaffContractorInfo(
     telefono: norm.telefono,
     cargo: norm.cargo,
     area: norm.area,
-    address: norm.address,
-    bloodType: norm.bloodType,
-    emergencyContactName: norm.emergencyContactName,
-    emergencyContactPhone: norm.emergencyContactPhone,
     subrol,
     tipoContrato,
     createdBy,

@@ -46,7 +46,7 @@ export class ArphaController {
   @UseGuards(IdentityVerifiedGuard)
   @Post("request")
   @HttpCode(HttpStatus.CREATED)
-  @Throttle({ default: { ttl: 60000, limit: 10 } })
+  @Throttle({ default: { ttl: 60000, limit: 3 } })
   async createRequest(
     @Req() req: AuthenticatedRequest,
     @Body() dto: CreateArphaRequestDto,

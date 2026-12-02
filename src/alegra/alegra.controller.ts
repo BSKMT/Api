@@ -10,7 +10,7 @@ import {
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
 import { ConfigService } from "@nestjs/config";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { AlegraService } from "./alegra.service";
 import { Public } from "../common/decorators";
 import type { AlegraWebhookPayload } from "./alegra.interfaces";
@@ -75,13 +75,9 @@ export class AlegraController {
       ? authHeader.slice("Bearer ".length).trim()
       : undefined;
     const provided = (headerToken?.trim() || bearer || "").trim();
-    const secretBuf = Buffer.from(configuredSecret, "utf8");
-    const providedBuf = Buffer.from(provided, "utf8");
-    if (
-      providedBuf.length === 0 ||
-      providedBuf.length !== secretBuf.length ||
-      !timingSafeEqual(providedBuf, secretBuf)
-    ) {
+    const secretHash = createHash("sha256").update(configuredSecret).digest();
+    const providedHash = createHash("sha256").update(provided).digest();
+    if (!provided || !timingSafeEqual(providedHash, secretHash)) {
       this.logger.warn(
         "Alegra webhook rejected: invalid or missing secret token",
       );

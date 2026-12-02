@@ -9,6 +9,7 @@ import { dispatchConfirmedEventTicketNotification } from "./events-ticket-notifi
 import {
   generateCheckInCode,
   buildQrTicketPayload,
+  isSignedQrPayload,
 } from "./events-checkin.helpers";
 
 export function ensureRegistrationCheckInCode(
@@ -27,12 +28,23 @@ export function ensureRegistrationCheckInCode(
     });
     return true;
   }
+  // AUD-H04: Automatically upgrade legacy unsigned QR payloads on read.
+  if (!isSignedQrPayload(reg.qrCodeData)) {
+    reg.qrCodeData = buildQrTicketPayload("EVENT", {
+      registrationId: String(reg._id),
+      slug,
+      checkInCode: reg.checkInCode,
+      userId,
+    });
+    return true;
+  }
   return false;
 }
 
 export function dispatchEventTicketIfEligible(
   registration: EventRegistrationDocument,
   eventModel: Model<EventDocument>,
+  eventRegistrationModel: Model<EventRegistrationDocument>,
   userModel: Model<UserDocument>,
   birdEmailService: BirdEmailService,
   configService: ConfigService,
@@ -58,6 +70,7 @@ export function dispatchEventTicketIfEligible(
         await dispatchConfirmedEventTicketNotification(
           registration,
           event,
+          eventRegistrationModel,
           userModel,
           birdEmailService,
           panelUrl,

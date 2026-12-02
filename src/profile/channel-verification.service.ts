@@ -120,23 +120,36 @@ export class ChannelVerificationService {
       );
     }
 
+    // MED-04: Enforce rate limits BEFORE uniqueness checks to prevent email enumeration oracle.
+    await this.emailThrottle.enforce(normalizedEmail, this.logger);
+    await this.emailThrottle.enforce(`user:${userId}`, this.logger);
+
     const existing = await this.userModel
-      .findOne({ email: normalizedEmail })
+      .findOne({
+        $or: [
+          { email: normalizedEmail },
+          { "contractorInfo.correoInstitucional": normalizedEmail },
+        ],
+      })
       .lean();
     if (existing) {
+      await this.emailThrottle.record(normalizedEmail);
+      await this.emailThrottle.record(`user:${userId}`);
       throw new ConflictException(
         "No se pudo completar la solicitud. Intenta con otro correo.",
       );
     }
 
-    await this.emailThrottle.enforce(normalizedEmail, this.logger);
-    await this.emailThrottle.enforce(`user:${userId}`, this.logger);
-
+    let birdVerificationId: string | null = null;
     try {
-      await this.birdVerifyService.createEmailVerification(normalizedEmail, {
-        userId,
-        channel: "email-change",
-      });
+      const birdRes = await this.birdVerifyService.createEmailVerification(
+        normalizedEmail,
+        {
+          userId,
+          channel: "email-change",
+        },
+      );
+      birdVerificationId = birdRes?.id ?? null;
     } catch (err: unknown) {
       this.logger.error(
         `initiateEmailChange: Bird error for ${maskEmail(normalizedEmail)}: ${sanitizeForLog(
@@ -152,6 +165,7 @@ export class ChannelVerificationService {
     }
 
     user.pendingEmail = normalizedEmail;
+    user.pendingEmailVerificationId = birdVerificationId;
     await user.save();
 
     await sendEmailChangeSecurityAlert(
@@ -189,6 +203,7 @@ export class ChannelVerificationService {
       result = await this.birdVerifyService.checkEmailVerification(
         normalizedEmail,
         code,
+        user.pendingEmailVerificationId ?? undefined,
       );
     } catch (err: unknown) {
       this.logger.error(
@@ -201,17 +216,25 @@ export class ChannelVerificationService {
       );
     }
 
-    handleVerifyCheckResult(result, async () => {
+    await handleVerifyCheckResult(result, async () => {
       user.pendingEmail = null;
+      user.pendingEmailVerificationId = null;
       await user.save();
     });
 
-    // F-10: Re-check email uniqueness immediately before mutating Better-Auth & MongoDB.
+    // F-10 / MED-04: Re-check email & institutional email uniqueness immediately before mutating Better-Auth & MongoDB.
     const conflict = await this.userModel
-      .findOne({ email: normalizedEmail, _id: { $ne: user._id } })
+      .findOne({
+        $or: [
+          { email: normalizedEmail },
+          { "contractorInfo.correoInstitucional": normalizedEmail },
+        ],
+        _id: { $ne: user._id },
+      })
       .lean();
     if (conflict) {
       user.pendingEmail = null;
+      user.pendingEmailVerificationId = null;
       await user.save();
       throw new ConflictException(
         "No se pudo completar el cambio de correo. Intenta con otro correo.",
@@ -227,6 +250,7 @@ export class ChannelVerificationService {
     user.email = normalizedEmail;
     user.emailVerified = true;
     user.pendingEmail = null;
+    user.pendingEmailVerificationId = null;
     await user.save();
 
     // F-10: Invalidate auth KV cache and revoke other sessions on email change.

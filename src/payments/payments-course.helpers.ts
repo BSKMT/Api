@@ -11,6 +11,7 @@ import {
 } from "./payments-creation.helpers";
 import type { EventCoursePaymentDeps } from "./payments-event-course.helpers";
 import { isActiveMember } from "../common/utils/membership-access.util";
+import { maskReference, maskUserId } from "../common/utils/log-redact.util";
 
 export async function createCoursePaymentHelper(
   deps: EventCoursePaymentDeps,
@@ -35,6 +36,11 @@ export async function createCoursePaymentHelper(
   if (!enrollment) {
     throw new BadRequestException(
       "Debes inscribirte en el curso antes de proceder al pago.",
+    );
+  }
+  if (enrollment.status === "CANCELLED") {
+    throw new BadRequestException(
+      "Tu inscripción en este curso fue cancelada. Inscríbete nuevamente antes de pagar.",
     );
   }
   if (enrollment.paymentConfirmed) {
@@ -108,12 +114,15 @@ export async function createCoursePaymentHelper(
 
   if (amount === 0) {
     transaction.status = "APPROVED";
+    transaction.benefitGranted = true;
     await transaction.save();
     deps.logger.log(
-      `Free course payment auto-approved: ${reference} for user ${userId}`,
+      `Free course payment auto-approved: ${maskReference(reference)} for user ${maskUserId(userId)}`,
     );
-    await deps.linkPaymentByPurpose(transaction);
-    await deps.processAlegraInvoicing(transaction);
+    const linked = await deps.linkPaymentByPurpose(transaction);
+    if (linked) {
+      await deps.processAlegraInvoicing(transaction);
+    }
     return {
       reference,
       amount,

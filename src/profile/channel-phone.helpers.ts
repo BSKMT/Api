@@ -48,6 +48,10 @@ export async function executeInitiatePhoneVerification(
     throw new BadRequestException("Este teléfono ya está verificado.");
   }
 
+  // MED-04: Enforce rate limits BEFORE uniqueness checks to avoid phone enumeration oracle.
+  await phoneThrottle.enforce(normalizedPhone, logger);
+  await phoneThrottle.enforce(`user:${userId}`, logger);
+
   const existingPhoneUser = await userModel
     .findOne({
       $or: [
@@ -60,16 +64,16 @@ export async function executeInitiatePhoneVerification(
     })
     .lean();
   if (existingPhoneUser) {
+    await phoneThrottle.record(normalizedPhone);
+    await phoneThrottle.record(`user:${userId}`);
     throw new ConflictException(
-      "Este número de teléfono ya se encuentra verificado en otra cuenta.",
+      "No se pudo iniciar la verificación con este número de teléfono.",
     );
   }
 
-  await phoneThrottle.enforce(normalizedPhone, logger);
-  await phoneThrottle.enforce(`user:${userId}`, logger);
-
+  let birdVerificationId: string | null = null;
   try {
-    await birdVerifyService.createPhoneVerification(
+    const birdRes = await birdVerifyService.createPhoneVerification(
       normalizedPhone,
       {
         userId,
@@ -80,6 +84,7 @@ export async function executeInitiatePhoneVerification(
         language: "es",
       },
     );
+    birdVerificationId = birdRes?.id ?? null;
   } catch (err: unknown) {
     logger.error(
       `initiatePhoneVerification: Bird error for ${maskPhone(normalizedPhone)}: ${sanitizeForLog(
@@ -95,6 +100,7 @@ export async function executeInitiatePhoneVerification(
   }
 
   user.pendingPhone = normalizedPhone;
+  user.pendingPhoneVerificationId = birdVerificationId;
   user.phoneVerified = false;
   await user.save();
 
@@ -117,19 +123,21 @@ export async function executeVerifyPhone(
     throw new BadRequestException("Usuario no encontrado");
   }
 
-  if (user.pendingPhone !== normalizedPhone && user.phone !== normalizedPhone) {
+  // MED-04: Strictly require an active pendingPhone matching the submitted phone.
+  if (!user.pendingPhone || user.pendingPhone !== normalizedPhone) {
     throw new BadRequestException(
       "No hay una verificación pendiente para este teléfono.",
     );
   }
 
-  const targetPhone = user.pendingPhone || normalizedPhone;
+  const targetPhone = user.pendingPhone;
 
   let result;
   try {
     result = await birdVerifyService.checkPhoneVerification(
       targetPhone,
       code.trim(),
+      user.pendingPhoneVerificationId ?? undefined,
     );
   } catch (err: unknown) {
     logger.error(
@@ -142,15 +150,34 @@ export async function executeVerifyPhone(
     );
   }
 
-  handleVerifyCheckResult(result, async () => {
+  await handleVerifyCheckResult(result, async () => {
     user.pendingPhone = null;
+    user.pendingPhoneVerificationId = null;
     await user.save();
   });
+
+  // MED-04: Re-check verified phone uniqueness immediately before persisting.
+  const conflict = await userModel
+    .findOne({
+      phone: targetPhone,
+      phoneVerified: true,
+      _id: { $ne: user._id },
+    })
+    .lean();
+  if (conflict) {
+    user.pendingPhone = null;
+    user.pendingPhoneVerificationId = null;
+    await user.save();
+    throw new ConflictException(
+      "Este número de teléfono ya se encuentra verificado en otra cuenta.",
+    );
+  }
 
   user.phone = targetPhone;
   user.phoneVerified = true;
   user.phoneVerifiedAt = new Date();
   user.pendingPhone = null;
+  user.pendingPhoneVerificationId = null;
 
   if (user.profile) {
     const profile = user.profile;
@@ -162,7 +189,20 @@ export async function executeVerifyPhone(
     user.markModified("profile");
   }
 
-  await user.save();
+  try {
+    await user.save();
+  } catch (err: unknown) {
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      (err as { code?: number }).code === 11000
+    ) {
+      throw new ConflictException(
+        "Este número de teléfono ya se encuentra verificado en otra cuenta.",
+      );
+    }
+    throw err;
+  }
 
   logger.log(
     `Phone ${maskPhone(targetPhone)} verified via WhatsApp for user ${userId}`,

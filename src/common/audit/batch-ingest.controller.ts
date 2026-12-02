@@ -11,7 +11,7 @@ import {
 } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { Throttle } from "@nestjs/throttler";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import {
   ArrayMaxSize,
   IsArray,
@@ -28,7 +28,29 @@ import { Type } from "class-transformer";
 import { Public } from "../decorators";
 import { InternalEdgeSecretGuard } from "../guards/internal-edge-secret.guard";
 import { SecurityAuditService, AuditSeverity } from "./security-audit.service";
+import { sanitizeQuery } from "../utils/sanitize-query.util";
+import { sanitizeForLog } from "../utils/log-redact.util";
 import type { EnvironmentConfig } from "../../config/config.interface";
+
+const MAX_METADATA_JSON_BYTES = 4096;
+
+function sanitizeBatchMetadata(
+  raw?: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const cleaned = sanitizeQuery(raw);
+  try {
+    const serialized = JSON.stringify(cleaned);
+    if (Buffer.byteLength(serialized, "utf8") > MAX_METADATA_JSON_BYTES) {
+      return { truncated: true };
+    }
+    return cleaned;
+  } catch {
+    return undefined;
+  }
+}
 
 class IngestEventDto {
   @IsOptional()
@@ -96,9 +118,9 @@ class IngestPayloadDto {
 }
 
 function isConstantTimeEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+  const hashA = createHash("sha256").update(a, "utf8").digest();
+  const hashB = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(hashA, hashB);
 }
 
 function parseAuditSeverity(val?: string): AuditSeverity {
@@ -138,30 +160,35 @@ export class BatchIngestController {
       throw new UnauthorizedException("Unauthorized edge request");
     }
 
+    const auditEvents = payload.events.filter(
+      (evt) => evt.type === "SECURITY_AUDIT" || evt.type === "AUDIT_LOG",
+    );
+
     const results = await Promise.allSettled(
-      payload.events.map(async (evt) => {
-        if (evt.type === "SECURITY_AUDIT" || evt.type === "AUDIT_LOG") {
-          await this.auditService.recordEvent({
-            requestId: evt.requestId || `edge-${Date.now()}`,
-            eventType: evt.action || evt.eventType || "EDGE_EVENT",
-            severity: parseAuditSeverity(evt.severity),
-            clientIp: evt.clientIp || "edge",
-            method: evt.method || "QUEUE",
-            path: evt.path || "/edge-queue",
-            statusCode:
-              typeof evt.statusCode === "number" ? evt.statusCode : 200,
-            userId: typeof evt.userId === "string" ? evt.userId : null,
-            details: evt.metadata,
-          });
-        }
+      auditEvents.map(async (evt) => {
+        const record = await this.auditService.recordEvent({
+          requestId: sanitizeForLog(evt.requestId || `edge-${Date.now()}`),
+          eventType: sanitizeForLog(
+            evt.action || evt.eventType || "EDGE_EVENT",
+          ),
+          severity: parseAuditSeverity(evt.severity),
+          clientIp: sanitizeForLog(evt.clientIp || "edge"),
+          method: sanitizeForLog(evt.method || "QUEUE"),
+          path: sanitizeForLog((evt.path || "/edge-queue").split("?")[0]),
+          statusCode: typeof evt.statusCode === "number" ? evt.statusCode : 200,
+          userId:
+            typeof evt.userId === "string" ? sanitizeForLog(evt.userId) : null,
+          details: sanitizeBatchMetadata(evt.metadata),
+        });
+        return record !== null;
       }),
     );
 
     let ingested = 0;
     for (const res of results) {
-      if (res.status === "fulfilled") {
+      if (res.status === "fulfilled" && res.value) {
         ingested++;
-      } else {
+      } else if (res.status === "rejected") {
         this.logger.warn(
           `Failed to record batched event: ${res.reason instanceof Error ? res.reason.message : String(res.reason)}`,
         );

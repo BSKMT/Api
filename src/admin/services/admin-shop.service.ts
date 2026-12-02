@@ -23,6 +23,7 @@ import { CreateProductDto } from "../dto/create-product.dto";
 import { UpdateProductDto } from "../dto/update-product.dto";
 import { UpdateOrderStatusDto } from "../dto/update-order-status.dto";
 import { ensureString } from "../../common/utils/sanitize-query.util";
+import { sanitizeForLog } from "../../common/utils/log-redact.util";
 import {
   clampPagination,
   invalidateProductCacheHelper,
@@ -84,7 +85,10 @@ export class AdminShopService {
     return product;
   }
 
-  async createProduct(dto: CreateProductDto): Promise<ProductDocument> {
+  async createProduct(
+    dto: CreateProductDto,
+    actorId = "",
+  ): Promise<ProductDocument> {
     const existing = await this.productModel.findOne({ slug: dto.slug });
     if (existing) {
       throw new ConflictException("Ya existe un producto con ese slug");
@@ -107,7 +111,9 @@ export class AdminShopService {
       ])
     )[0] as unknown as ProductDocument;
 
-    this.logger.log(`Product created: slug=${dto.slug} by admin`);
+    this.logger.log(
+      `Product created: slug=${sanitizeForLog(dto.slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
+    );
     await invalidateProductCacheHelper(this.kvCache);
     return created;
   }
@@ -115,8 +121,11 @@ export class AdminShopService {
   async updateProduct(
     slug: string,
     dto: UpdateProductDto,
+    actorId = "",
   ): Promise<ProductDocument> {
     const updateFields: Record<string, unknown> = { ...dto };
+    delete updateFields._id;
+    delete updateFields.slug;
     if (dto.collectionName !== undefined || dto.collection !== undefined) {
       updateFields.collectionName = dto.collectionName ?? dto.collection;
       delete updateFields.collection;
@@ -134,12 +143,17 @@ export class AdminShopService {
     if (!updated) {
       throw new NotFoundException("Producto no encontrado");
     }
-    this.logger.log(`Product updated: slug=${slug}`);
+    this.logger.log(
+      `Product updated: slug=${sanitizeForLog(slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
+    );
     await invalidateProductCacheHelper(this.kvCache, slug);
     return updated;
   }
 
-  async deleteProduct(slug: string): Promise<{ message: string }> {
+  async deleteProduct(
+    slug: string,
+    actorId = "",
+  ): Promise<{ message: string }> {
     const ordersWithProduct = await this.orderModel.countDocuments({
       "items.productSlug": slug,
       status: { $nin: [OrderStatus.CANCELLED, OrderStatus.DELIVERED] },
@@ -154,7 +168,9 @@ export class AdminShopService {
     if (result.deletedCount === 0) {
       throw new NotFoundException("Producto no encontrado");
     }
-    this.logger.log(`Product deleted: slug=${slug}`);
+    this.logger.log(
+      `Product deleted: slug=${sanitizeForLog(slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
+    );
     await invalidateProductCacheHelper(this.kvCache, slug);
     return { message: "Producto eliminado exitosamente" };
   }
@@ -162,6 +178,7 @@ export class AdminShopService {
   async setProductStatus(
     slug: string,
     status: ProductStatus,
+    actorId = "",
   ): Promise<ProductDocument> {
     const product = await this.productModel.findOneAndUpdate(
       { slug },
@@ -171,7 +188,9 @@ export class AdminShopService {
     if (!product) {
       throw new NotFoundException("Producto no encontrado");
     }
-    this.logger.log(`Product status set: slug=${slug} status=${status}`);
+    this.logger.log(
+      `Product status set: slug=${sanitizeForLog(slug)} status=${status} actor=${sanitizeForLog(actorId || "unknown")}`,
+    );
     await invalidateProductCacheHelper(this.kvCache, slug);
     return product;
   }
@@ -190,6 +209,7 @@ export class AdminShopService {
     const [rawItems, total] = await Promise.all([
       this.orderModel
         .find(filter)
+        .select("-shippingAddress")
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)

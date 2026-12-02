@@ -1,4 +1,11 @@
-import { IsEnum, IsString, IsArray } from "class-validator";
+import {
+  IsEnum,
+  IsString,
+  IsArray,
+  IsMongoId,
+  ArrayMaxSize,
+  MaxLength,
+} from "class-validator";
 import { TicketStatus, TicketPriority } from "../schemas/ticket.schema";
 
 export class UpdateTicketStatusDto {
@@ -12,12 +19,14 @@ export class UpdateTicketPriorityDto {
 }
 
 export class AssignTicketDto {
-  @IsString()
+  @IsMongoId()
   assignedToUserId!: string;
 }
 
 export class UpdateTicketTagsDto {
   @IsArray()
+  @ArrayMaxSize(20)
   @IsString({ each: true })
+  @MaxLength(50, { each: true })
   tags!: string[];
 }

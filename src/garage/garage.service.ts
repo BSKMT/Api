@@ -5,6 +5,7 @@ import {
   Logger,
   HttpException,
   HttpStatus,
+  Optional,
 } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
@@ -53,7 +54,9 @@ import {
 import {
   executeCreateMaintenance,
   executeRecordAlliedServiceOrder,
+  type AlliedOrderAuditContext,
 } from "./garage-maintenance.helpers";
+import { SecurityAuditService } from "../common/audit/security-audit.service";
 import {
   executeVerifyMotorcycleWithRunt,
   executeSyncMotorcycleWithVerifik,
@@ -306,6 +309,8 @@ export class GarageService {
     private readonly usersService: UsersService,
     private readonly verifikService: VerifikService,
     private readonly kvCache: KvCacheService,
+    @Optional()
+    private readonly securityAuditService?: SecurityAuditService,
   ) {}
 
   private async enforceRuntUserThrottle(userId: string): Promise<void> {
@@ -478,19 +483,28 @@ export class GarageService {
     );
   }
 
-  async recordAlliedServiceOrder(dto: AlliedServiceOrderDto) {
+  async recordAlliedServiceOrder(
+    dto: AlliedServiceOrderDto,
+    authenticatedWorkshopName?: string,
+    auditContext?: AlliedOrderAuditContext,
+  ) {
     return executeRecordAlliedServiceOrder(
       this.motorcycleModel,
       this.maintenanceModel,
       this.odometerModel,
       dto,
       this.logger,
+      authenticatedWorkshopName,
+      this.securityAuditService,
+      auditContext,
     );
   }
 
   async getAlliedWorkshops() {
     const list = await this.alliedWorkshopModel
       .find({ isActive: true })
+      .select("-__v")
+      .limit(100)
       .lean()
       .exec();
     return list.length > 0 ? list : ALLIED_WORKSHOPS;
@@ -505,16 +519,23 @@ export class GarageService {
     }
     if (this.kvCache?.isAvailable()) {
       const existing = await this.kvCache
-        .get<boolean>(`lock:runt:${userId}`, true)
+        .get<{ acquiredAt?: number } | boolean>(`lock:runt:${userId}`, true)
         .catch(() => null);
-      if (existing) {
+      const isActiveLock =
+        existing === true ||
+        (typeof existing === "object" &&
+          existing !== null &&
+          typeof existing.acquiredAt === "number" &&
+          Date.now() - existing.acquiredAt < 30_000);
+      if (isActiveLock) {
         throw new HttpException(
           "Ya hay una consulta RUNT en curso para tu cuenta. Espera unos segundos.",
           HttpStatus.TOO_MANY_REQUESTS,
         );
       }
+      // AUD-H06: Cloudflare KV requires TTL >= 60s; logical 30s lock expiry is tracked inside payload.
       await this.kvCache
-        .set(`lock:runt:${userId}`, true, 30, true)
+        .set(`lock:runt:${userId}`, { acquiredAt: Date.now() }, 60, true)
         .catch(() => {});
     }
     this.runtInFlight.add(userId);
@@ -593,7 +614,7 @@ export class GarageService {
       );
     }
 
-    const cacheKey = `runt:plate:${userId}:${cleanPlate}`;
+    const cacheKey = `runt:plate:${userId}:${cleanPlate}:${cleanDocType}:${cleanDocNumber ? "doc" : "plate"}`;
     if (this.kvCache?.isAvailable()) {
       const cached = await this.kvCache
         .get<VerifikRuntVehicleRecord>(cacheKey, true)
@@ -612,10 +633,21 @@ export class GarageService {
     if (!res.ok) {
       throw new BadRequestException(res.message);
     }
+    // AUD-H07: Redact sensitive vehicle identifiers on unverified (plate-only) lookups.
+    const record: VerifikRuntVehicleRecord = res.ownershipVerified
+      ? res.record
+      : {
+          ...res.record,
+          vinOrChassis: null,
+          engineNumber: null,
+          soat: res.record.soat
+            ? { ...res.record.soat, policyNumber: null }
+            : null,
+        };
     if (this.kvCache?.isAvailable()) {
-      await this.kvCache.set(cacheKey, res.record, 600, true).catch(() => {});
+      await this.kvCache.set(cacheKey, record, 600, true).catch(() => {});
     }
-    return res.record;
+    return record;
   }
 
   async getMotorcycleDiagnostic(userId: string, motorcycleId: string) {
@@ -627,6 +659,13 @@ export class GarageService {
       userId,
     });
     if (!moto) throw new NotFoundException("Motocicleta no encontrada");
+
+    // AUD-H07: Gate secondary paid Verifik diagnostics on prior RUNT verification.
+    if (!moto.isRuntVerified) {
+      throw new BadRequestException(
+        "Debes verificar primero la motocicleta con el RUNT antes de consultar el diagnóstico completo.",
+      );
+    }
 
     const cacheKey = `diag:verifik:${userId}:${moto.plate}`;
     if (this.kvCache?.isAvailable()) {
@@ -799,7 +838,8 @@ export class GarageService {
         if (
           docResult.ok ||
           isVerifikAuthFailure(docResult.reason) ||
-          docResult.reason === "invalid_input"
+          docResult.reason === "invalid_input" ||
+          docResult.reason === "not_found"
         ) {
           return docResult;
         }
@@ -838,6 +878,7 @@ export class GarageService {
     cleanDocNumber: string,
     cleanDocType: string,
     runtVerified: boolean,
+    isLegend: boolean,
   ): Promise<GarageMotorcycleDocument> {
     await this.motorcycleModel.updateMany(
       { userId, plate: { $ne: record.plate }, isPrimary: true },
@@ -849,11 +890,33 @@ export class GarageService {
       plate: record.plate,
     });
     if (!moto) {
-      moto = new this.motorcycleModel({
-        userId,
-        plate: record.plate,
-        isPrimary: true,
-      });
+      // AUD-M08: Enforce Free (1) / Legend (10) motorcycle limits in syncPrimaryMotorcycle.
+      const count =
+        typeof this.motorcycleModel.countDocuments === "function"
+          ? await this.motorcycleModel.countDocuments({ userId })
+          : 0;
+      if (!isLegend && count >= 1) {
+        const existingPrimary =
+          (await this.motorcycleModel.findOne({ userId, isPrimary: true })) ??
+          (await this.motorcycleModel.findOne({ userId }));
+        if (existingPrimary) {
+          moto = existingPrimary;
+          moto.plate = record.plate;
+          moto.isPrimary = true;
+        }
+      } else if (isLegend && count >= 10) {
+        throw new BadRequestException(
+          "Has alcanzado el límite máximo de 10 motocicletas en tu garaje Legend.",
+        );
+      }
+
+      if (!moto) {
+        moto = new this.motorcycleModel({
+          userId,
+          plate: record.plate,
+          isPrimary: true,
+        });
+      }
     } else {
       moto.isPrimary = true;
     }
@@ -973,6 +1036,7 @@ export class GarageService {
       cleanDocNumber,
       cleanDocType,
       runtVerified,
+      isActiveLegendMember(user),
     );
 
     let message: string;

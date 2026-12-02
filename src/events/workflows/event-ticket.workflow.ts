@@ -45,6 +45,7 @@ export class EventTicketWorkflow {
       await dispatchConfirmedEventTicketNotification(
         registration,
         event,
+        this.registrationModel,
         this.userModel,
         this.birdEmailService,
         panelUrl,

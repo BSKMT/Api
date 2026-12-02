@@ -26,7 +26,11 @@ import {
   executeAdminConfirmRegistration,
   executeAdminCancelRegistration,
 } from "./admin-events.helpers";
-import { ensureString } from "../../common/utils/sanitize-query.util";
+import {
+  ensureString,
+  sanitizeQuery,
+} from "../../common/utils/sanitize-query.util";
+import { sanitizeForLog } from "../../common/utils/log-redact.util";
 
 @Injectable()
 export class AdminEventsService {
@@ -84,40 +88,67 @@ export class AdminEventsService {
     return event;
   }
 
-  async createEvent(dto: CreateEventDto): Promise<EventDocument> {
+  async createEvent(dto: CreateEventDto, actorId = ""): Promise<EventDocument> {
     const existing = await this.eventModel.findOne({ slug: dto.slug });
     if (existing) {
       throw new ConflictException("Ya existe un evento con ese slug");
     }
 
+    const sanitizedPayload: Record<string, unknown> = { ...dto };
+    delete sanitizedPayload._id;
+    if (dto.routeData) {
+      sanitizedPayload.routeData = sanitizeQuery(dto.routeData);
+    }
+    if (dto.metadata) {
+      sanitizedPayload.metadata = sanitizeQuery(dto.metadata);
+    }
+    const sanitizedItinerary = dto.itinerary
+      ? dto.itinerary.map((item) => sanitizeQuery(item))
+      : [];
+
     const created = await this.eventModel.create({
-      ...dto,
+      ...sanitizedPayload,
       date: new Date(dto.date),
       endDate: dto.endDate ? new Date(dto.endDate) : null,
-      itinerary: dto.itinerary ?? [],
+      itinerary: sanitizedItinerary,
       status: dto.status ?? EventStatus.DRAFT,
       registeredCount: 0,
     });
 
-    this.logger.log(`Event created: slug=${dto.slug} by admin`);
+    this.logger.log(
+      `Event created: slug=${sanitizeForLog(dto.slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
+    );
     await invalidateEventCacheHelper(this.kvCache);
     return created;
   }
 
-  async updateEvent(slug: string, dto: UpdateEventDto): Promise<EventDocument> {
+  async updateEvent(
+    slug: string,
+    dto: UpdateEventDto,
+    actorId = "",
+  ): Promise<EventDocument> {
     const event = await this.eventModel.findOne({ slug });
     if (!event) {
       throw new NotFoundException("Evento no encontrado");
     }
 
     const update: Record<string, unknown> = { ...dto };
+    delete update._id;
     delete update.slug;
+    if (dto.routeData) {
+      update.routeData = sanitizeQuery(dto.routeData);
+    }
+    if (dto.metadata) {
+      update.metadata = sanitizeQuery(dto.metadata);
+    }
     if (dto.date) update.date = new Date(dto.date);
     if (dto.endDate) update.endDate = new Date(dto.endDate);
     else if (dto.endDate === null || (dto.endDate as unknown) === "")
       update.endDate = null;
     else if (dto.endDate === undefined) delete update.endDate;
-    if (dto.itinerary !== undefined) update.itinerary = dto.itinerary;
+    if (dto.itinerary !== undefined) {
+      update.itinerary = dto.itinerary.map((item) => sanitizeQuery(item));
+    }
 
     const updated = await this.eventModel.findOneAndUpdate(
       { slug },
@@ -125,12 +156,14 @@ export class AdminEventsService {
       { new: true },
     );
 
-    this.logger.log(`Event updated: slug=${slug}`);
+    this.logger.log(
+      `Event updated: slug=${sanitizeForLog(slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
+    );
     await invalidateEventCacheHelper(this.kvCache, slug);
     return updated as EventDocument;
   }
 
-  async deleteEvent(slug: string): Promise<{ message: string }> {
+  async deleteEvent(slug: string, actorId = ""): Promise<{ message: string }> {
     const registrationsCount = await this.registrationModel.countDocuments({
       eventSlug: slug,
     });
@@ -144,12 +177,18 @@ export class AdminEventsService {
     if (result.deletedCount === 0) {
       throw new NotFoundException("Evento no encontrado");
     }
-    this.logger.log(`Event deleted: slug=${slug}`);
+    this.logger.log(
+      `Event deleted: slug=${sanitizeForLog(slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
+    );
     await invalidateEventCacheHelper(this.kvCache, slug);
     return { message: "Evento eliminado exitosamente" };
   }
 
-  async setStatus(slug: string, status: EventStatus): Promise<EventDocument> {
+  async setStatus(
+    slug: string,
+    status: EventStatus,
+    actorId = "",
+  ): Promise<EventDocument> {
     const event = await this.eventModel.findOneAndUpdate(
       { slug },
       { $set: { status } },
@@ -158,7 +197,9 @@ export class AdminEventsService {
     if (!event) {
       throw new NotFoundException("Evento no encontrado");
     }
-    this.logger.log(`Event status set: slug=${slug} status=${status}`);
+    this.logger.log(
+      `Event status set: slug=${sanitizeForLog(slug)} status=${status} actor=${sanitizeForLog(actorId || "unknown")}`,
+    );
     await invalidateEventCacheHelper(this.kvCache, slug);
     return event;
   }
@@ -212,21 +253,28 @@ export class AdminEventsService {
     };
   }
 
-  async adminConfirmRegistration(registrationId: string) {
+  async adminConfirmRegistration(
+    registrationId: string,
+    actorId = "",
+    actorRole = "",
+  ) {
     return executeAdminConfirmRegistration(
       this.registrationModel,
       this.eventModel,
       registrationId,
       this.logger,
+      actorId,
+      actorRole,
     );
   }
 
-  async adminCancelRegistration(registrationId: string) {
+  async adminCancelRegistration(registrationId: string, actorId = "") {
     return executeAdminCancelRegistration(
       this.registrationModel,
       this.eventModel,
       registrationId,
       this.logger,
+      actorId,
     );
   }
 }

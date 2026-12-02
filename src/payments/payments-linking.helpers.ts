@@ -1,3 +1,4 @@
+import * as crypto from "node:crypto";
 import { Logger } from "@nestjs/common";
 import { TransactionDocument } from "./schemas/transaction.schema";
 import { ShopService } from "../shop/shop.service";
@@ -5,13 +6,22 @@ import { ArphaService } from "../arpha/arpha.service";
 import { EventsService } from "../events/events.service";
 import { AlegraService } from "../alegra/alegra.service";
 import type { AlegraBillingContext } from "../alegra/alegra.interfaces";
-import { maskReference } from "../common/utils/log-redact.util";
+import {
+  AuditSeverity,
+  type SecurityAuditService,
+} from "../common/audit/security-audit.service";
+import {
+  maskReference,
+  maskUserId,
+  sanitizeForLog,
+} from "../common/utils/log-redact.util";
 
 export interface PaymentsLinkingDeps {
   shopService: ShopService;
   arphaService: ArphaService;
   eventsService: EventsService;
   logger: Logger;
+  auditService?: SecurityAuditService;
 }
 
 export interface AlegraInvoicingDeps {
@@ -20,10 +30,99 @@ export interface AlegraInvoicingDeps {
   logger: Logger;
 }
 
+function recordLinkFailureAudit(
+  deps: PaymentsLinkingDeps,
+  transaction: TransactionDocument,
+  reason: string,
+): void {
+  const safeRef = maskReference(transaction.reference);
+  const safeUser = maskUserId(transaction.userId);
+  const safeReason = sanitizeForLog(reason);
+  deps.logger.error(
+    `CRITICAL FINANCIAL EVENT: Failed to link approved payment ref=${safeRef} user=${safeUser} purpose=${sanitizeForLog(transaction.purpose)}: ${safeReason}`,
+  );
+  deps.auditService
+    ?.recordEvent({
+      requestId: crypto.randomUUID(),
+      eventType: "APPROVED_PAYMENT_LINK_FAILED",
+      severity: AuditSeverity.CRITICAL,
+      clientIp: "payment-linking",
+      method: "POST",
+      path: "/api/payments/link",
+      statusCode: 409,
+      userId: transaction.userId,
+      details: {
+        reference: safeRef,
+        purpose: transaction.purpose,
+        relatedReference: transaction.relatedReference
+          ? maskReference(transaction.relatedReference)
+          : null,
+        amount: transaction.amount,
+        reason: safeReason,
+      },
+    })
+    .catch(() => {});
+}
+
+async function linkEventOrCoursePayment(
+  deps: PaymentsLinkingDeps,
+  transaction: TransactionDocument,
+): Promise<boolean> {
+  if (transaction.purpose === "course") {
+    if (typeof deps.eventsService.getEnrollmentByUserAndCourse === "function") {
+      const existing = await deps.eventsService.getEnrollmentByUserAndCourse(
+        transaction.userId,
+        transaction.eventSlug,
+      );
+      if (existing?.status === "CANCELLED") {
+        recordLinkFailureAudit(
+          deps,
+          transaction,
+          "Course enrollment was CANCELLED before payment approval",
+        );
+        return false;
+      }
+    }
+    await deps.eventsService.linkCoursePayment(
+      transaction.userId,
+      transaction.eventSlug,
+      transaction.reference,
+    );
+    deps.logger.log(
+      `Course payment linked: user=${maskUserId(transaction.userId)} course=${sanitizeForLog(transaction.eventSlug)} ref=${maskReference(transaction.reference)}`,
+    );
+    return true;
+  }
+
+  if (typeof deps.eventsService.getRegistration === "function") {
+    const existing = await deps.eventsService.getRegistration(
+      transaction.userId,
+      transaction.eventSlug,
+    );
+    if (existing?.status === "CANCELLED") {
+      recordLinkFailureAudit(
+        deps,
+        transaction,
+        "Event registration was CANCELLED before payment approval",
+      );
+      return false;
+    }
+  }
+  await deps.eventsService.linkPayment(
+    transaction.userId,
+    transaction.eventSlug,
+    transaction.reference,
+  );
+  deps.logger.log(
+    `Event registration payment linked: user=${maskUserId(transaction.userId)} event=${sanitizeForLog(transaction.eventSlug)} ref=${maskReference(transaction.reference)}`,
+  );
+  return true;
+}
+
 export async function linkPaymentByPurposeHelper(
   deps: PaymentsLinkingDeps,
   transaction: TransactionDocument,
-): Promise<void> {
+): Promise<boolean> {
   try {
     if (transaction.purpose === "shop" && transaction.relatedReference) {
       await deps.shopService.linkOrderPayment(
@@ -31,9 +130,11 @@ export async function linkPaymentByPurposeHelper(
         transaction.reference,
       );
       deps.logger.log(
-        `Shop order payment linked: order=${transaction.relatedReference} ref=${transaction.reference}`,
+        `Shop order payment linked: order=${maskReference(transaction.relatedReference)} ref=${maskReference(transaction.reference)}`,
       );
-    } else if (transaction.purpose === "arpha") {
+      return true;
+    }
+    if (transaction.purpose === "arpha") {
       await deps.arphaService.linkArphaPayment(
         transaction.userId,
         transaction.eventSlug,
@@ -41,31 +142,15 @@ export async function linkPaymentByPurposeHelper(
         transaction.amount,
       );
       deps.logger.log(
-        `ARPHA payment linked: user=${transaction.userId} request=${transaction.eventSlug}`,
+        `ARPHA payment linked: user=${maskUserId(transaction.userId)} request=${maskReference(transaction.eventSlug)} ref=${maskReference(transaction.reference)}`,
       );
-    } else if (transaction.purpose === "course") {
-      await deps.eventsService.linkCoursePayment(
-        transaction.userId,
-        transaction.eventSlug,
-        transaction.reference,
-      );
-      deps.logger.log(
-        `Course payment linked: user=${transaction.userId} course=${transaction.eventSlug}`,
-      );
-    } else {
-      await deps.eventsService.linkPayment(
-        transaction.userId,
-        transaction.eventSlug,
-        transaction.reference,
-      );
-      deps.logger.log(
-        `Event registration payment linked: user=${transaction.userId} event=${transaction.eventSlug}`,
-      );
+      return true;
     }
+    return await linkEventOrCoursePayment(deps, transaction);
   } catch (err: unknown) {
-    deps.logger.warn(
-      `Failed to link payment: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    const reason = err instanceof Error ? err.message : String(err);
+    recordLinkFailureAudit(deps, transaction, reason);
+    return false;
   }
 }
 

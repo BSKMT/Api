@@ -18,39 +18,53 @@ import type { KvCacheService } from "../kv/kv-cache.service";
 
 const SAFE_TX_REF_REGEX = /^[A-Za-z0-9_-]{3,128}$/;
 
+const COMPANION_ALLOWED_STATUSES = ["PENDING", "PROCESSING", "APPROVED"];
+
 export async function submitCompanionDataHelper(
   deps: { transactionModel: Model<TransactionDocument>; logger: Logger },
   userId: string,
   reference: string,
   dto: SubmitCompanionDto,
 ) {
-  const transaction = await deps.transactionModel.findOne({
-    userId,
-    reference,
-  });
+  const updated = await deps.transactionModel.findOneAndUpdate(
+    {
+      userId,
+      reference,
+      hasCompanion: true,
+      status: { $in: COMPANION_ALLOWED_STATUSES },
+      $or: [{ companionData: null }, { companionData: { $exists: false } }],
+    },
+    {
+      $set: {
+        companionData: {
+          fullName: dto.fullName,
+          documentId: dto.documentId,
+          phone: dto.phone,
+          email: dto.email,
+        },
+      },
+    },
+    { new: true },
+  );
 
-  if (!transaction) {
-    throw new NotFoundException("Transacción no encontrada");
-  }
-
-  if (!transaction.hasCompanion) {
-    throw new BadRequestException("Esta transacción no incluye acompañante");
-  }
-
-  if (transaction.companionData) {
-    throw new ConflictException(
-      "Los datos del acompañante ya fueron registrados",
+  if (!updated) {
+    const existing = await deps.transactionModel.findOne({ userId, reference });
+    if (!existing) {
+      throw new NotFoundException("Transacción no encontrada");
+    }
+    if (!existing.hasCompanion) {
+      throw new BadRequestException("Esta transacción no incluye acompañante");
+    }
+    if (existing.companionData) {
+      throw new ConflictException(
+        "Los datos del acompañante ya fueron registrados",
+      );
+    }
+    throw new BadRequestException(
+      "No se pueden registrar datos de acompañante para una transacción en este estado",
     );
   }
 
-  transaction.companionData = {
-    fullName: dto.fullName,
-    documentId: dto.documentId,
-    phone: dto.phone,
-    email: dto.email,
-  };
-
-  await transaction.save();
   deps.logger.log(
     `Companion data submitted for reference: ${maskReference(reference)}`,
   );
@@ -68,6 +82,7 @@ export async function getTransactionsByUserHelper(
   const transactions = await deps.transactionModel
     .find({ userId })
     .sort({ createdAt: -1 })
+    .limit(200)
     .select("-webhookEvents -__v");
 
   const alegraInvoices = await deps.alegraService.getInvoicesForUser(userId);
@@ -124,7 +139,7 @@ export async function cancelPendingTransactionHelper(
     {
       userId,
       reference,
-      status: { $in: ["PENDING", "PROCESSING"] },
+      status: "PENDING",
     },
     { $set: { status: "VOIDED" } },
     { new: true },
@@ -136,7 +151,7 @@ export async function cancelPendingTransactionHelper(
       throw new NotFoundException("Transacción no encontrada");
     }
     throw new BadRequestException(
-      "Solo se pueden cancelar transacciones pendientes o en proceso",
+      "Solo se pueden cancelar transacciones pendientes",
     );
   }
 

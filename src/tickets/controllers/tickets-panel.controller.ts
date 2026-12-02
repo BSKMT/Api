@@ -8,8 +8,9 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
-  ForbiddenException,
+  NotFoundException,
 } from "@nestjs/common";
+import { Throttle } from "@nestjs/throttler";
 import type { Request } from "express";
 import { SessionGuard } from "../../auth/session.guard";
 import { TicketsService } from "../tickets.service";
@@ -23,10 +24,7 @@ import {
 } from "../schemas/ticket.schema";
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe";
 import { UsersService } from "../../users/users.service";
-import {
-  extractUserName,
-  extractUserPhone,
-} from "../helpers/ticket-actions.helper";
+import { extractUserName } from "../helpers/ticket-actions.helper";
 
 interface AuthenticatedMemberRequest extends Request {
   user: { userId: string; email: string };
@@ -60,6 +58,7 @@ export class TicketsPanelController {
   }
 
   @Post()
+  @Throttle({ default: { ttl: 60000, limit: 3 } })
   @HttpCode(HttpStatus.CREATED)
   async createMyTicket(
     @Body() memberDto: CreateMemberTicketDto,
@@ -71,7 +70,10 @@ export class TicketsPanelController {
       name: extractUserName(fullUser, req.user.email),
       email: req.user.email,
     };
-    const phone = extractUserPhone(fullUser);
+    const verifiedPhone =
+      fullUser?.phoneVerified === true && fullUser.phone
+        ? fullUser.phone
+        : undefined;
     // H-08: Construct authoritative DTO server-side; ignore client priority/phone/tags/channel.
     const dto: CreateTicketDto = {
       subject: memberDto.subject,
@@ -81,7 +83,7 @@ export class TicketsPanelController {
       channel: TicketChannel.PANEL,
       customerName: actor.name,
       customerEmail: actor.email,
-      customerPhone: phone ?? undefined,
+      customerPhone: verifiedPhone,
       tags: [],
     };
     const created = await this.ticketsService.createTicket(dto, actor);
@@ -95,14 +97,13 @@ export class TicketsPanelController {
   ) {
     const ticket = await this.ticketsService.findById(id, false);
     if (!isTicketOwner(ticket, req.user)) {
-      throw new ForbiddenException(
-        "No tienes autorización para ver este ticket",
-      );
+      throw new NotFoundException("Ticket no encontrado");
     }
     return ticket;
   }
 
   @Post(":id/reply")
+  @Throttle({ default: { ttl: 60000, limit: 10 } })
   async replyMyTicket(
     @Param("id", ParseObjectIdPipe) id: string,
     @Body() dto: TicketReplyDto,
@@ -110,9 +111,7 @@ export class TicketsPanelController {
   ) {
     const ticket = await this.ticketsService.findById(id, false);
     if (!isTicketOwner(ticket, req.user)) {
-      throw new ForbiddenException(
-        "No tienes autorización para responder a este ticket",
-      );
+      throw new NotFoundException("Ticket no encontrado");
     }
     const fullUser = await this.usersService.findById(req.user.userId);
     const actor = {

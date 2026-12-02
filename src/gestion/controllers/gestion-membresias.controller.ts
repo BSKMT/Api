@@ -17,6 +17,7 @@ import {
   Logger,
 } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
+import { Throttle } from "@nestjs/throttler";
 import { Model } from "mongoose";
 import type { Request } from "express";
 import { SessionGuard } from "../../auth/session.guard";
@@ -31,6 +32,7 @@ import {
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe";
 import { ensureString } from "../../common/utils/sanitize-query.util";
 import { parsePositiveInt } from "../../common/utils/pagination.util";
+import { maskUserId } from "../../common/utils/log-redact.util";
 import { KvCacheService } from "../../kv/kv-cache.service";
 import {
   SecurityAuditService,
@@ -59,23 +61,42 @@ export class GestionMembresiasController {
     @Optional() private readonly securityAudit?: SecurityAuditService,
   ) {}
 
+  private buildMemberScopeFilter(callerRole?: string): Record<string, unknown> {
+    // AUD-H08 / AUD-M07: Exclude staff and superadmin accounts from membership gestor listings.
+    if (callerRole === (UserRole.SUPERADMIN as string)) {
+      return {
+        role: {
+          $in: [
+            UserRole.USER,
+            UserRole.MEMBER,
+            UserRole.GESTOR,
+            UserRole.ADMIN,
+            UserRole.SUPERADMIN,
+          ],
+        },
+      };
+    }
+    if (callerRole === (UserRole.ADMIN as string)) {
+      return {
+        role: { $in: [UserRole.USER, UserRole.MEMBER, UserRole.GESTOR] },
+      };
+    }
+    return {
+      role: { $in: [UserRole.USER, UserRole.MEMBER] },
+      subrol: null,
+    };
+  }
+
   @Get("members")
   async listMembers(
+    @Req() req: AuthenticatedRequest,
     @Query("search") search?: unknown,
     @Query("limit") limit?: unknown,
     @Query("page") page?: unknown,
   ) {
-    const filter: Record<string, unknown> = {
-      role: {
-        $in: [
-          UserRole.USER,
-          UserRole.MEMBER,
-          UserRole.GESTOR,
-          UserRole.ADMIN,
-          UserRole.SUPERADMIN,
-        ],
-      },
-    };
+    const filter: Record<string, unknown> = this.buildMemberScopeFilter(
+      req.user.role,
+    );
 
     const safeSearch = ensureString(search);
     if (safeSearch) {
@@ -98,7 +119,7 @@ export class GestionMembresiasController {
     const pg = parsePositiveInt(page, 1, 10000);
     const skip = (pg - 1) * lim;
 
-    // F-09: Proyección estricta de solo los campos necesarios para gestión de membresías
+    // F-09 / AUD-M07: Strict projection of only required personal/membership subfields
     const [members, total] = await Promise.all([
       this.userModel
         .find(filter)
@@ -106,7 +127,7 @@ export class GestionMembresiasController {
         .skip(skip)
         .limit(lim)
         .select(
-          "_id email role subrol membershipLevel membershipStartDate membershipExpiryDate profile.datos-personales profile.membresia-ecosistema identityVerified phone createdAt",
+          "_id email role subrol membershipLevel membershipStartDate membershipExpiryDate profile.datos-personales.primerNombre profile.datos-personales.segundoNombre profile.datos-personales.primerApellido profile.datos-personales.segundoApellido profile.datos-personales.tipoDocumento profile.datos-personales.numeroDocumento profile.membresia-ecosistema.numeroMiembro identityVerified phone createdAt",
         )
         .lean(),
       this.userModel.countDocuments(filter),
@@ -122,22 +143,28 @@ export class GestionMembresiasController {
   }
 
   @Get("verifications")
-  async listPendingVerifications() {
+  async listPendingVerifications(@Req() req: AuthenticatedRequest) {
+    const scopeFilter = this.buildMemberScopeFilter(req.user.role);
     const pending = await this.userModel
       .find({
+        ...scopeFilter,
         identityVerified: false,
         profileCompleted: true,
+        isActive: { $ne: false },
+        accountDeletionRequested: { $ne: true },
       })
       .sort({ updatedAt: -1 })
       .limit(50)
       .select(
-        "_id email role subrol profile.datos-personales phone identityVerified createdAt",
+        "_id email role subrol profile.datos-personales.primerNombre profile.datos-personales.segundoNombre profile.datos-personales.primerApellido profile.datos-personales.segundoApellido profile.datos-personales.tipoDocumento profile.datos-personales.numeroDocumento phone identityVerified createdAt",
       )
       .lean();
 
     return { pending };
   }
 
+  @RequireSubroles(UserSubrole.LIDER_MEMBRESIAS)
+  @Throttle({ default: { ttl: 60000, limit: 5 } })
   @Post("verify/:id")
   @Put("verify/:id")
   @Patch("verify/:id")
@@ -170,6 +197,23 @@ export class GestionMembresiasController {
       );
     }
 
+    // AUD-H08: Reject already-verified, inactive, deletion-requested, or incomplete accounts.
+    if (user.identityVerified) {
+      throw new BadRequestException(
+        "La identidad de este usuario ya se encuentra verificada.",
+      );
+    }
+    if (user.isActive === false || user.accountDeletionRequested === true) {
+      throw new BadRequestException(
+        "No se puede verificar una cuenta inactiva o con eliminación solicitada.",
+      );
+    }
+    if (!user.profileCompleted) {
+      throw new BadRequestException(
+        "El usuario debe completar su perfil antes de la verificación manual.",
+      );
+    }
+
     const existingKyc = user.identityVerification;
     const personal = user.profile?.["datos-personales"] as
       Record<string, unknown> | undefined;
@@ -179,14 +223,14 @@ export class GestionMembresiasController {
       existingKyc?.fullName ||
       `${primerNombre} ${primerApellido}`.trim() ||
       "Verificado Manual";
-    const docNumber = (
+    const rawDocNumber =
       existingKyc?.documentNumber ||
       (personal?.numeroDocumento as string) ||
-      ""
-    ).trim();
-    if (!docNumber) {
+      "";
+    const docNumber = rawDocNumber.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+    if (docNumber.length < 5) {
       throw new BadRequestException(
-        "El usuario debe registrar primero su número de documento en Datos Personales antes de la verificación manual.",
+        "El usuario debe registrar primero un número de documento válido (mín. 5 caracteres) en Datos Personales antes de la verificación manual.",
       );
     }
 
@@ -203,8 +247,9 @@ export class GestionMembresiasController {
       );
     }
 
-    const docType =
+    const rawDocType =
       existingKyc?.documentType || (personal?.tipoDocumento as string) || "CC";
+    const docType = rawDocType.trim().toUpperCase() || "CC";
 
     user.identityVerified = true;
     user.identityVerifiedAt = new Date();
@@ -259,7 +304,7 @@ export class GestionMembresiasController {
     }
 
     this.logger.log(
-      `Identity manually verified for user ${id} by gestor ${req.user.userId}`,
+      `Identity manually verified for user ${maskUserId(id)} by gestor ${maskUserId(req.user.userId)}`,
     );
 
     return {

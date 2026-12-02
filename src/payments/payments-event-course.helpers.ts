@@ -17,7 +17,7 @@ export interface EventCoursePaymentDeps {
     purpose: string,
     slug: string,
   ) => Promise<void>;
-  linkPaymentByPurpose: (transaction: TransactionDocument) => Promise<void>;
+  linkPaymentByPurpose: (transaction: TransactionDocument) => Promise<boolean>;
   processAlegraInvoicing: (transaction: TransactionDocument) => Promise<void>;
 }
 

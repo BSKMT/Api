@@ -71,7 +71,10 @@ export async function autoSeedFromProfile(
     modelLine: (profileMoto.lineaMoto || "").trim(),
     year: validYear,
     displacementCc: validCc,
-    plate: profileMoto.placaMoto.trim().toUpperCase(),
+    plate: profileMoto.placaMoto
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, ""),
     color: (profileMoto.colorMoto || "").trim(),
     motorcycleType: (profileMoto.tipoMoto || "").trim(),
     usageProfile: UsageProfile.DAILY_URBAN,
@@ -96,6 +99,8 @@ export async function calculateClubTelemetry(
 ) {
   const confirmedRegistrations = await eventRegistrationModel
     .find({ userId, status: "CONFIRMED" })
+    .sort({ createdAt: -1 })
+    .limit(500)
     .lean();
 
   let totalClubRideKm = 0;
@@ -128,6 +133,8 @@ export async function calculateClubTelemetry(
       userId,
       status: { $in: [OrderStatus.PAID, OrderStatus.DELIVERED] },
     })
+    .sort({ createdAt: -1 })
+    .limit(500)
     .lean();
 
   let platformOrdersCount = 0;

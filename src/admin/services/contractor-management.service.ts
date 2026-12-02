@@ -73,7 +73,9 @@ export class ContractorManagementService {
     );
     await this.ensureEmailNotRegistered(norm.email);
 
-    const subrol = dto.subrol || dto.role || null;
+    const subrol =
+      dto.subrol ??
+      (dto.role && dto.role !== (UserRole.ADMIN as string) ? dto.role : null);
     const adminPermissions = Array.isArray(dto.adminPermissions)
       ? dto.adminPermissions
       : [];
@@ -127,7 +129,28 @@ export class ContractorManagementService {
     };
   }
 
-  private formatStaffRecord(user: Record<string, unknown>) {
+  private sanitizeContractorInfo(
+    info?: Record<string, unknown> | null,
+  ): Record<string, unknown> | null {
+    if (!info) return null;
+    const {
+      bloodType: _bloodType,
+      emergencyContactName: _emergencyContactName,
+      emergencyContactPhone: _emergencyContactPhone,
+      address: _address,
+      ...safeInfo
+    } = info;
+    return {
+      ...safeInfo,
+      position: safeInfo.position ?? safeInfo.cargo ?? undefined,
+      department: safeInfo.department ?? safeInfo.area ?? undefined,
+    };
+  }
+
+  private formatStaffRecord(
+    user: Record<string, unknown>,
+    options: { omitPeerAdminMeta?: boolean } = {},
+  ) {
     const info =
       (user.contractorInfo as Record<string, unknown> | null | undefined) ??
       undefined;
@@ -148,13 +171,7 @@ export class ContractorManagementService {
     const resolvedName =
       contractorName || profileName || email.split("@")[0] || "Staff BSKMT";
 
-    const normalizedInfo = info
-      ? {
-          ...info,
-          position: info.position ?? info.cargo ?? undefined,
-          department: info.department ?? info.area ?? undefined,
-        }
-      : null;
+    const normalizedInfo = this.sanitizeContractorInfo(info);
 
     let internalCode: string | undefined;
     if (typeof user.internalCode === "string" && user.internalCode.trim()) {
@@ -163,19 +180,24 @@ export class ContractorManagementService {
       internalCode = membershipEco.numeroMiembro;
     }
 
-    return {
+    const baseRecord: Record<string, unknown> = {
       _id: user._id,
       name: resolvedName,
       email: user.email,
-      username: user.username,
       role: user.role,
       subrol: user.subrol ?? null,
       internalCode,
-      adminPermissions: user.adminPermissions,
       contractorInfo: normalizedInfo,
       isActive: user.isActive,
       createdAt: user.createdAt,
     };
+
+    if (!options.omitPeerAdminMeta) {
+      baseRecord.username = user.username;
+      baseRecord.adminPermissions = user.adminPermissions;
+    }
+
+    return baseRecord;
   }
 
   /**
@@ -213,20 +235,23 @@ export class ContractorManagementService {
   async listAdministrators(callerRole?: string) {
     const isSuperAdmin =
       (callerRole || "").toLowerCase() === String(UserRole.SUPERADMIN);
+    const selectFields = isSuperAdmin
+      ? "email username role subrol adminPermissions contractorInfo profile.datos-personales profile.membresia-ecosistema isActive createdAt"
+      : "email role subrol contractorInfo profile.datos-personales profile.membresia-ecosistema isActive createdAt";
     const users = await this.userModel
       .find({
         role: isSuperAdmin
           ? { $in: [UserRole.ADMIN, UserRole.SUPERADMIN] }
           : UserRole.ADMIN,
       })
-      .select(
-        "email username role subrol adminPermissions contractorInfo profile.datos-personales profile.membresia-ecosistema isActive createdAt",
-      )
+      .select(selectFields)
       .sort({ createdAt: -1 })
       .limit(500)
       .lean();
     return users.map((u) =>
-      this.formatStaffRecord(u as unknown as Record<string, unknown>),
+      this.formatStaffRecord(u as unknown as Record<string, unknown>, {
+        omitPeerAdminMeta: !isSuperAdmin,
+      }),
     );
   }
 

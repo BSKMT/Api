@@ -5,6 +5,8 @@ import {
   IsNumber,
   IsInt,
   IsBoolean,
+  IsUrl,
+  Matches,
   MinLength,
   MaxLength,
   Min,
@@ -16,6 +18,7 @@ export class CreateProductDto {
   @IsString()
   @MinLength(2)
   @MaxLength(120)
+  @Matches(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
   slug!: string;
 
   @IsString()
@@ -35,12 +38,13 @@ export class CreateProductDto {
   @IsOptional()
   description?: string;
 
-  @IsString()
+  @IsUrl({ protocols: ["https"], require_protocol: true })
   @IsOptional()
   image?: string;
 
   @IsNumber()
   @Min(0)
+  @Max(100_000_000)
   publicPrice!: number;
 
   @IsNumber()
@@ -51,6 +55,7 @@ export class CreateProductDto {
 
   @IsNumber()
   @Min(0)
+  @Max(100_000)
   @IsInt()
   @IsOptional()
   stock?: number;

@@ -4,7 +4,11 @@ import {
   NotFoundException,
 } from "@nestjs/common";
 import { Model } from "mongoose";
-import type { Event, EventDocument } from "../../events/schemas/event.schema";
+import {
+  EventStatus,
+  type Event,
+  type EventDocument,
+} from "../../events/schemas/event.schema";
 import type { EventRegistrationDocument } from "../../events/schemas/event-registration.schema";
 import {
   UserRole,
@@ -147,22 +151,55 @@ export async function fetchEnrichedEventRegistrations(
   };
 }
 
+export function isEventLeaderOrAdmin(user: GestionActor): boolean {
+  return (
+    user.role === (UserRole.ADMIN as string) ||
+    user.role === (UserRole.SUPERADMIN as string) ||
+    (user.subrol as string | null) === (UserSubrole.LIDER_EVENTOS as string)
+  );
+}
+
 export function validateEventCheckInPrerequisites(
-  event: EventDocument | { membersFree?: boolean },
+  event:
+    | EventDocument
+    | {
+        status?: string;
+        membersFree?: boolean;
+        nonMemberPrice?: number | null;
+        companionPrice?: number | null;
+      },
   reg: EventRegistrationDocument,
 ): void {
+  // AUD-H02: Immediately reject CANCELLED registrations and non-PUBLISHED events.
+  if (reg.status === "CANCELLED") {
+    throw new BadRequestException(
+      "No se puede confirmar asistencia de una inscripción cancelada.",
+    );
+  }
+  if (event.status !== EventStatus.PUBLISHED) {
+    throw new BadRequestException(
+      "No se puede confirmar asistencia: el evento no se encuentra publicado.",
+    );
+  }
+
   if (!reg.waiverAccepted) {
     throw new BadRequestException(
       "No se puede confirmar asistencia: el participante no ha aceptado la exoneración de responsabilidad (waiver).",
     );
   }
 
-  const isPaidEvent =
-    (!event.membersFree && reg.membershipStatus === "member") ||
-    reg.membershipStatus !== "member" ||
-    reg.registrationType === "with-companion";
+  // AUD-H02: Accurate payment predicate aligned with actual schema membershipStatus & attendanceMode values.
+  const companionPrice =
+    event.companionPrice ?? Math.round((event.nonMemberPrice ?? 0) * 0.5);
+  const isFreeTier =
+    reg.membershipStatus === "active-member" ||
+    reg.membershipStatus === "non-member-free" ||
+    (reg.membershipStatus === "member" && Boolean(event.membersFree));
+  const requiresPayment =
+    !isFreeTier ||
+    (reg.attendanceMode === "with-companion" && companionPrice > 0);
 
-  if (isPaidEvent && !reg.paymentConfirmed) {
+  if (requiresPayment && !reg.paymentConfirmed) {
     throw new BadRequestException(
       "No se puede confirmar asistencia: el pago de la inscripción aún no ha sido confirmado.",
     );
@@ -170,30 +207,43 @@ export function validateEventCheckInPrerequisites(
 }
 
 export async function applyEventCheckIn(
+  registrationModel: Model<EventRegistrationDocument>,
   reg: EventRegistrationDocument,
   user: GestionActor,
-): Promise<string> {
+): Promise<{
+  updated: EventRegistrationDocument | null;
+  checkedByName: string;
+}> {
   const checkedByName = getGestionActorName(user);
+  const attendedAt = new Date();
 
-  reg.attendanceConfirmed = true;
-  reg.attendedAt = new Date();
-  reg.checkedInBy = user.userId;
-  reg.checkedInByName = checkedByName;
-  reg.status = "CONFIRMED";
-  await reg.save();
+  // AUD-M06: Atomic check-in guard prevents duplicate check-in TOCTOU races and cancelled ticket entry.
+  const updated = await registrationModel.findOneAndUpdate(
+    {
+      _id: reg._id,
+      attendanceConfirmed: { $ne: true },
+      status: { $ne: "CANCELLED" },
+    },
+    {
+      $set: {
+        attendanceConfirmed: true,
+        attendedAt,
+        checkedInBy: user.userId,
+        checkedInByName: checkedByName,
+        status: "CONFIRMED",
+      },
+    },
+    { new: true },
+  );
 
-  return checkedByName;
+  return { updated, checkedByName };
 }
 
 export function authorizeEventCoordinator(
   event: EventDocument | (Event & { _id: unknown }),
   user: GestionActor,
 ): void {
-  const isSuper =
-    user.role === (UserRole.ADMIN as string) ||
-    user.role === (UserRole.SUPERADMIN as string) ||
-    (user.subrol as string | null) === (UserSubrole.LIDER_EVENTOS as string);
-  if (isSuper) return;
+  if (isEventLeaderOrAdmin(user)) return;
 
   if (!event.coordinatorId) {
     throw new BadRequestException(

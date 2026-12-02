@@ -58,7 +58,7 @@ export function isStaffRole(requester: AuthenticatedRequestUser): boolean {
 export async function validateRequesterAccess(
   requester: AuthenticatedRequestUser | undefined,
   usersService: UsersService,
-): Promise<{ isStaff: boolean }> {
+): Promise<{ isStaff: boolean; requesterMemberNumber: string | null }> {
   if (!requester?.userId) {
     throw new UnauthorizedException(
       "Acceso restringido: Debes estar registrado e iniciar sesión en BSK para consultar perfiles de la comunidad.",
@@ -66,17 +66,23 @@ export async function validateRequesterAccess(
   }
 
   const isStaff = isStaffRole(requester);
+  let requesterMemberNumber: string | null = null;
 
   if (!isStaff) {
-    const requesterDoc = await usersService.findById(requester.userId);
+    const requesterDoc = await usersService.findById(
+      requester.userId,
+      "profileCompleted profile.membresia-ecosistema.numeroMiembro",
+    );
     if (requesterDoc && !requesterDoc.profileCompleted) {
       throw new ForbiddenException(
         "Debes completar tu propio perfil y aceptar las políticas de tratamiento de datos antes de consultar perfiles de la comunidad.",
       );
     }
+    const memb = requesterDoc?.profile?.["membresia-ecosistema"];
+    requesterMemberNumber = str(memb, "numeroMiembro") || null;
   }
 
-  return { isStaff };
+  return { isStaff, requesterMemberNumber };
 }
 
 export function canBypassSerializedToken(
@@ -181,12 +187,15 @@ export function buildPublicProfileResponse(
   const memberNumber = str(membSection, "numeroMiembro");
   const personalSection = profile["datos-personales"];
 
-  const serializedProfileToken = memberNumber
-    ? serializeProfileIdentifier(memberNumber, String(user._id))
-    : null;
-  const secureQrPayload = serializedProfileToken
-    ? buildSecureQrPayload(serializedProfileToken)
-    : null;
+  const serializedProfileToken =
+    isOwner && memberNumber
+      ? serializeProfileIdentifier(memberNumber, String(user._id))
+      : null;
+  // MED-03: Restrict secureQrPayload strictly to the profile owner.
+  const secureQrPayload =
+    isOwner && serializedProfileToken
+      ? buildSecureQrPayload(serializedProfileToken)
+      : null;
 
   const operationalData = isOwner
     ? null

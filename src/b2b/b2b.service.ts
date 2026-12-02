@@ -3,6 +3,11 @@ import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
 import { B2bContactDto } from "./dto/b2b-contact.dto";
 import { B2bContact, B2bContactDocument } from "./schemas/b2b-contact.schema";
+import { sanitizeForLog } from "../common/utils/log-redact.util";
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 @Injectable()
 export class B2bService {
@@ -16,9 +21,15 @@ export class B2bService {
   async createContact(dto: B2bContactDto): Promise<B2bContact> {
     // EVT-20: Prevent refillable submissions — check for recent identical entry
     const recentThreshold = new Date(Date.now() - 5 * 60 * 1000); // 5 minutes
+    const normalizedCompanyName = dto.companyName.trim();
+    const normalizedEmail = dto.email.trim().toLowerCase();
+    const companyExactRegex = new RegExp(
+      `^${escapeRegex(normalizedCompanyName)}$`,
+      "i",
+    );
     const recent = await this.b2bContactModel.findOne({
-      email: dto.email.toLowerCase(),
-      companyName: dto.companyName,
+      email: normalizedEmail,
+      companyName: companyExactRegex,
       createdAt: { $gte: recentThreshold },
     });
     if (recent) {
@@ -29,14 +40,16 @@ export class B2bService {
 
     // A-15: Explicitly pick only allowed fields to prevent mass assignment
     const contact = new this.b2bContactModel({
-      companyName: dto.companyName,
+      companyName: normalizedCompanyName,
       contactName: dto.contactName,
-      email: dto.email,
+      email: normalizedEmail,
       interest: dto.interest,
       message: dto.message,
     });
     const saved = await contact.save();
-    this.logger.log(`B2B contact received: ${dto.companyName}`);
+    this.logger.log(
+      `B2B contact received: ${sanitizeForLog(normalizedCompanyName)}`,
+    );
     // M-5: Do not log user email in plaintext
     return saved;
   }

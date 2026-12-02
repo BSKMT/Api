@@ -25,6 +25,7 @@ import {
 } from "./arpha.constants";
 import { MapboxService } from "../mapbox/mapbox.service";
 import { SystemPricingConfigService } from "../admin/services/system-pricing-config.service";
+import { maskReference, maskUserId } from "../common/utils/log-redact.util";
 
 export type { ArphaPricingResult };
 
@@ -153,36 +154,52 @@ export class ArphaService {
         isAuthorizedAdmin ||
         callerUser?.subrol === UserSubrole.LIDER_ARPHA);
 
-    const query = isLeaderOrAdmin
+    const allowedCancelStatuses = isLeaderOrAdmin
+      ? {
+          $nin: [ArphaRequestStatus.COMPLETED, ArphaRequestStatus.CANCELLED],
+        }
+      : {
+          $in: [ArphaRequestStatus.PENDING, ArphaRequestStatus.EN_CAMINO],
+        };
+
+    const ownershipQuery = isLeaderOrAdmin
       ? { _id: requestId }
       : { _id: requestId, userId };
 
-    const request = await this.arphaRequestModel.findOne(query);
-    if (!request) throw new NotFoundException("Solicitud no encontrada");
+    // AUD-M01: Atomic conditional cancel prevents TOCTOU race against EN_SITIO/COMPLETED transitions.
+    const cancelled = await this.arphaRequestModel.findOneAndUpdate(
+      { ...ownershipQuery, status: allowedCancelStatuses },
+      {
+        $set: {
+          status: ArphaRequestStatus.CANCELLED,
+          cancelledAt: new Date(),
+        },
+        $unset: { activeRequestKey: 1 },
+      },
+      { new: true },
+    );
 
-    if (
-      request.status === ArphaRequestStatus.COMPLETED ||
-      request.status === ArphaRequestStatus.CANCELLED
-    ) {
-      throw new BadRequestException(
-        "No se puede cancelar una solicitud completada o ya cancelada",
-      );
+    if (!cancelled) {
+      const existing = await this.arphaRequestModel.findOne(ownershipQuery);
+      if (!existing) throw new NotFoundException("Solicitud no encontrada");
+      if (
+        existing.status === ArphaRequestStatus.COMPLETED ||
+        existing.status === ArphaRequestStatus.CANCELLED
+      ) {
+        throw new BadRequestException(
+          "No se puede cancelar una solicitud completada o ya cancelada",
+        );
+      }
+      if (existing.status === ArphaRequestStatus.EN_SITIO && !isLeaderOrAdmin) {
+        throw new ForbiddenException(
+          "La solicitud ya se encuentra marcada en sitio. Solo un líder operativo puede cancelar este auxilio.",
+        );
+      }
+      throw new BadRequestException("No se pudo cancelar la solicitud");
     }
-
-    if (request.status === ArphaRequestStatus.EN_SITIO && !isLeaderOrAdmin) {
-      throw new ForbiddenException(
-        "La solicitud ya se encuentra marcada en sitio. Solo un líder operativo puede cancelar este auxilio.",
-      );
-    }
-
-    request.status = ArphaRequestStatus.CANCELLED;
-    request.cancelledAt = new Date();
-    request.activeRequestKey = undefined;
-    request.set("activeRequestKey", undefined);
-    await request.save();
 
     this.logger.log(
-      `ARPHA request cancelled: id=${requestId} by user=${userId}`,
+      `ARPHA request cancelled: id=${requestId} by user=${maskUserId(userId)}`,
     );
     return { message: "Solicitud cancelada exitosamente" };
   }
@@ -192,22 +209,35 @@ export class ArphaService {
     requestId: string,
     dto: RateArphaRequestDto,
   ): Promise<ArphaRequestDocument> {
-    const request = await this.arphaRequestModel.findOne({
+    // AUD-M01: Atomic single-rating guard prevents concurrent duplicate rating writes.
+    const rated = await this.arphaRequestModel.findOneAndUpdate(
+      {
+        _id: requestId,
+        userId,
+        status: ArphaRequestStatus.COMPLETED,
+        rating: null,
+      },
+      {
+        $set: {
+          rating: dto.rating,
+          comment: dto.comment ?? null,
+        },
+      },
+      { new: true },
+    );
+    if (rated) return rated;
+
+    const existing = await this.arphaRequestModel.findOne({
       _id: requestId,
       userId,
     });
-    if (!request) throw new NotFoundException("Solicitud no encontrada");
-    if (request.status !== ArphaRequestStatus.COMPLETED) {
+    if (!existing) throw new NotFoundException("Solicitud no encontrada");
+    if (existing.status !== ArphaRequestStatus.COMPLETED) {
       throw new BadRequestException(
         "Solo se pueden calificar solicitudes completadas",
       );
     }
-    if (request.rating !== null) {
-      throw new BadRequestException("Ya has calificado esta solicitud");
-    }
-    request.rating = dto.rating;
-    request.comment = dto.comment ?? null;
-    return request.save();
+    throw new BadRequestException("Ya has calificado esta solicitud");
   }
 
   async getMyRequests(userId: string): Promise<{
@@ -261,28 +291,59 @@ export class ArphaService {
       userId,
     });
     if (!existing) throw new NotFoundException("Solicitud no encontrada");
+    if (existing.status === ArphaRequestStatus.CANCELLED) {
+      throw new BadRequestException(
+        "No se puede vincular un pago a una solicitud ARPHA cancelada",
+      );
+    }
+    if (
+      existing.paymentConfirmed &&
+      existing.transactionReference === transactionReference
+    ) {
+      return existing;
+    }
     if (
       typeof paidAmount === "number" &&
       existing.amount > 0 &&
       paidAmount < existing.amount
     ) {
       this.logger.error(
-        `ARPHA payment amount mismatch: id=${requestId} expected=${existing.amount} paid=${paidAmount} ref=${transactionReference}`,
+        `ARPHA payment amount mismatch: id=${requestId} expected=${existing.amount} paid=${paidAmount} ref=${maskReference(transactionReference)}`,
       );
       throw new BadRequestException(
         "El monto pagado no corresponde al valor de la solicitud ARPHA",
       );
     }
 
+    // AUD-M01: Atomic conditional guard prevents linking payment twice or onto cancelled requests.
     const request = await this.arphaRequestModel.findOneAndUpdate(
-      { _id: requestId, userId },
-      { transactionReference, paymentConfirmed: true },
+      {
+        _id: requestId,
+        userId,
+        status: { $ne: ArphaRequestStatus.CANCELLED },
+        paymentConfirmed: { $ne: true },
+      },
+      { $set: { transactionReference, paymentConfirmed: true } },
       { new: true },
     );
-    if (!request) throw new NotFoundException("Solicitud no encontrada");
+    if (!request) {
+      const latest = await this.arphaRequestModel.findOne({
+        _id: requestId,
+        userId,
+      });
+      if (
+        latest?.paymentConfirmed &&
+        latest.transactionReference === transactionReference
+      ) {
+        return latest;
+      }
+      throw new ConflictException(
+        "La solicitud ARPHA ya fue pagada o cancelada",
+      );
+    }
 
     this.logger.log(
-      `ARPHA payment linked: id=${requestId} ref=${transactionReference}`,
+      `ARPHA payment linked: id=${requestId} ref=${maskReference(transactionReference)}`,
     );
     return request;
   }

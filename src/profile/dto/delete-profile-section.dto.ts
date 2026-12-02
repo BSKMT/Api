@@ -8,7 +8,6 @@ const VALID_DELETE_SECTION_IDS = [
   "documentacion-legal",
   "equipamiento",
   "experiencia-motera",
-  "membresia-ecosistema",
 ] as const;
 
 export class DeleteProfileSectionDto {

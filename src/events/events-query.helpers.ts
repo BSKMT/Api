@@ -3,6 +3,9 @@ import type { KvCacheService } from "../kv/kv-cache.service";
 import { type EventDocument, EventStatus } from "./schemas/event.schema";
 import { type CourseDocument, CourseStatus } from "./schemas/course.schema";
 
+// AUD-M03: Never expose internal metadata (e.g. private virtual links) or staff PII on public routes.
+const PUBLIC_CATALOG_PROJECTION = "-metadata -coordinatorId -coordinatorEmail";
+
 export async function queryUpcomingEvents(
   eventModel: Model<EventDocument>,
   kvCache: KvCacheService,
@@ -18,6 +21,7 @@ export async function queryUpcomingEvents(
       status: EventStatus.PUBLISHED,
       date: { $gte: now },
     })
+    .select(PUBLIC_CATALOG_PROJECTION)
     .sort({ date: 1 })
     .limit(limit)
     .lean();
@@ -42,6 +46,7 @@ export async function queryFeaturedEvents(
       featured: true,
       date: { $gte: now },
     })
+    .select(PUBLIC_CATALOG_PROJECTION)
     .sort({ date: 1 })
     .limit(limit)
     .lean();
@@ -61,7 +66,7 @@ export async function queryEventBySlug(
 
   const result = await eventModel
     .findOne({ slug, status: EventStatus.PUBLISHED })
-    .select("-metadata")
+    .select(PUBLIC_CATALOG_PROJECTION)
     .lean();
 
   if (result) await kvCache.set(cacheKey, result, 300);
@@ -79,6 +84,7 @@ export async function queryAvailableCourses(
 
   const result = await courseModel
     .find({ status: CourseStatus.PUBLISHED })
+    .select(PUBLIC_CATALOG_PROJECTION)
     .sort({ featured: -1, title: 1 })
     .limit(limit)
     .lean();
@@ -98,7 +104,7 @@ export async function queryCourseBySlug(
 
   const result = await courseModel
     .findOne({ slug, status: CourseStatus.PUBLISHED })
-    .select("-metadata")
+    .select(PUBLIC_CATALOG_PROJECTION)
     .lean();
 
   if (result) await kvCache.set(cacheKey, result, 300);

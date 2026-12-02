@@ -4,6 +4,13 @@ import type {
   UserProfileData,
 } from "./public-profile-privileged.helpers";
 
+function isFutureExpirationDate(raw: unknown): boolean {
+  if (typeof raw !== "string" && !(raw instanceof Date)) return false;
+  const parsed = raw instanceof Date ? raw : new Date(raw.trim());
+  const ts = parsed.getTime();
+  return Number.isFinite(ts) && ts > Date.now();
+}
+
 export function buildGestorOperationalSection(
   u: UserProfileData,
   targetUser: Record<string, unknown>,
@@ -31,7 +38,7 @@ export function buildGestorOperationalSection(
           marca: str(u.moto, "marcaMoto"),
           linea: str(u.moto, "lineaMoto"),
           cilindraje: num(u.moto, "cilindraje"),
-          soatVigente: Boolean(u.moto?.["soatVigencia"]),
+          soatVigente: isFutureExpirationDate(u.moto?.["soatVigencia"]),
         },
         contingenciaRuta: {
           contactoEmergenciaNombre: str(u.contacto, "contactoEmergenciaNombre"),

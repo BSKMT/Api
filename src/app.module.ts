@@ -39,9 +39,49 @@ import { MapboxModule } from "./mapbox/mapbox.module";
   controllers: [AppController],
   imports: [
     ObserveModule.forRoot({
+      enabled: Boolean(
+        process.env.OBSERVE_APP_KEY?.trim() &&
+        process.env.OBSERVE_APP_SECRET?.trim(),
+      ),
       appKey: process.env.OBSERVE_APP_KEY ?? "",
       appSecret: process.env.OBSERVE_APP_SECRET ?? "",
       serviceId: "bskmt-api",
+      redaction: {
+        enabled: true,
+        keys: [
+          "documentNumber",
+          "documentType",
+          "expeditionDate",
+          "dateOfBirth",
+          "fechaNacimiento",
+          "numeroDocumento",
+          "plate",
+          "placa",
+          "cedula",
+          "phone",
+          "phoneNumber",
+          "celular",
+          "email",
+          "accountNumber",
+        ],
+        patterns: [
+          /b[km]_(?:us1|eu1)_[A-Za-z0-9._-]+/g,
+          /whsec_[A-Za-z0-9+/=_-]+/g,
+        ],
+      },
+      http: {
+        ignore: ["/health", "/robots.txt", "/.well-known/assetlinks.json"],
+        capture: false,
+      },
+      outgoing: {
+        http: {
+          propagateTraceId: false,
+          ignore: (url: string) =>
+            url.includes("verifik.co") ||
+            url.includes("verifik.app") ||
+            url.includes("api.cloudflare.com"),
+        },
+      },
     }),
     ConfigModule.forRoot({
       isGlobal: true,

@@ -36,6 +36,12 @@ export interface UploadSignatureResult {
   apiKey: string;
   cloudName: string;
   overwrite?: string | boolean;
+  folder?: string;
+  allowed_formats?: string;
+  unique_filename?: string;
+  tags?: string;
+  context?: string;
+  upload_preset?: string;
 }
 
 export interface PublicConfigResult {

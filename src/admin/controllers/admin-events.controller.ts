@@ -55,37 +55,56 @@ export class AdminEventsController {
 
   @Post()
   @HttpCode(HttpStatus.CREATED)
-  async create(@Body() dto: CreateEventDto) {
-    return this.adminEventsService.createEvent(dto);
+  async create(@Req() req: AuthenticatedRequest, @Body() dto: CreateEventDto) {
+    return this.adminEventsService.createEvent(dto, req.user.userId);
   }
 
   @Put(":slug")
   @Patch(":slug")
-  async update(@Param("slug") slug: string, @Body() dto: UpdateEventDto) {
-    return this.adminEventsService.updateEvent(slug, dto);
+  async update(
+    @Req() req: AuthenticatedRequest,
+    @Param("slug") slug: string,
+    @Body() dto: UpdateEventDto,
+  ) {
+    return this.adminEventsService.updateEvent(slug, dto, req.user.userId);
   }
 
   @Delete(":slug")
-  async remove(@Param("slug") slug: string) {
-    return this.adminEventsService.deleteEvent(slug);
+  async remove(@Req() req: AuthenticatedRequest, @Param("slug") slug: string) {
+    return this.adminEventsService.deleteEvent(slug, req.user.userId);
   }
 
   @Post(":slug/publish")
   @HttpCode(HttpStatus.OK)
-  async publish(@Param("slug") slug: string) {
-    return this.adminEventsService.setStatus(slug, EventStatus.PUBLISHED);
+  async publish(@Req() req: AuthenticatedRequest, @Param("slug") slug: string) {
+    return this.adminEventsService.setStatus(
+      slug,
+      EventStatus.PUBLISHED,
+      req.user.userId,
+    );
   }
 
   @Post(":slug/cancel")
   @HttpCode(HttpStatus.OK)
-  async cancel(@Param("slug") slug: string) {
-    return this.adminEventsService.setStatus(slug, EventStatus.CANCELLED);
+  async cancel(@Req() req: AuthenticatedRequest, @Param("slug") slug: string) {
+    return this.adminEventsService.setStatus(
+      slug,
+      EventStatus.CANCELLED,
+      req.user.userId,
+    );
   }
 
   @Post(":slug/complete")
   @HttpCode(HttpStatus.OK)
-  async complete(@Param("slug") slug: string) {
-    return this.adminEventsService.setStatus(slug, EventStatus.COMPLETED);
+  async complete(
+    @Req() req: AuthenticatedRequest,
+    @Param("slug") slug: string,
+  ) {
+    return this.adminEventsService.setStatus(
+      slug,
+      EventStatus.COMPLETED,
+      req.user.userId,
+    );
   }
 
   @Get(":slug/registrations")
@@ -108,13 +127,23 @@ export class AdminEventsController {
 
   @Post("registrations/:id/confirm")
   @HttpCode(HttpStatus.OK)
-  async confirmRegistration(@Param("id", ParseObjectIdPipe) id: string) {
-    return this.adminEventsService.adminConfirmRegistration(id);
+  async confirmRegistration(
+    @Req() req: AuthenticatedRequest,
+    @Param("id", ParseObjectIdPipe) id: string,
+  ) {
+    return this.adminEventsService.adminConfirmRegistration(
+      id,
+      req.user.userId,
+      req.user.role ?? "",
+    );
   }
 
   @Post("registrations/:id/cancel")
   @HttpCode(HttpStatus.OK)
-  async cancelRegistration(@Param("id", ParseObjectIdPipe) id: string) {
-    return this.adminEventsService.adminCancelRegistration(id);
+  async cancelRegistration(
+    @Req() req: AuthenticatedRequest,
+    @Param("id", ParseObjectIdPipe) id: string,
+  ) {
+    return this.adminEventsService.adminCancelRegistration(id, req.user.userId);
   }
 }

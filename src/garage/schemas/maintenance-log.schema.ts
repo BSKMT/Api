@@ -83,3 +83,13 @@ export const MaintenanceLogSchema =
 
 MaintenanceLogSchema.index({ userId: 1, motorcycleId: 1, date: -1 });
 MaintenanceLogSchema.index({ motorcycleId: 1, maintenanceType: 1 });
+MaintenanceLogSchema.index(
+  { alliedWorkshopName: 1, invoiceNumber: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      alliedWorkshopName: { $type: "string", $gt: "" },
+      invoiceNumber: { $type: "string", $gt: "" },
+    },
+  },
+);

@@ -94,11 +94,20 @@ export interface CreatePaymentBaseDeps {
 }
 
 export async function createArphaPaymentHelper(
-  deps: CreatePaymentBaseDeps & { arphaService: ArphaService },
+  deps: CreatePaymentBaseDeps & {
+    arphaService: ArphaService;
+    assertNoPendingForPurpose: (
+      userId: string,
+      purpose: string,
+      slug: string,
+    ) => Promise<void>;
+  },
   userId: string,
   dto: CreatePaymentDto,
 ) {
   const requestId = dto.eventSlug;
+  await deps.assertNoPendingForPurpose(userId, "arpha", requestId);
+
   const arphaRequest = await deps.arphaService.findPendingRequestForUser(
     requestId,
     userId,
@@ -154,6 +163,11 @@ export async function createArphaPaymentHelper(
 export async function createShopPaymentHelper(
   deps: CreatePaymentBaseDeps & {
     shopService: ShopService;
+    assertNoPendingForPurpose: (
+      userId: string,
+      purpose: string,
+      slug: string,
+    ) => Promise<void>;
     processAlegraInvoicing: (t: TransactionDocument) => Promise<void>;
   },
   userId: string,
@@ -165,6 +179,8 @@ export async function createShopPaymentHelper(
       "relatedReference (orderNumber) requerido para pagos de tienda",
     );
   }
+
+  await deps.assertNoPendingForPurpose(userId, "shop", orderNumber);
 
   const order = await deps.shopService.getOrderByOrderNumber(
     orderNumber,

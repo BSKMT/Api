@@ -738,17 +738,19 @@ describe("Alegra integration security, DIAN 2.1 compliance and resilience", () =
         ),
       ).resolves.toEqual({ received: true });
 
-      const save = jest.fn(() => Promise.resolve());
+      const findOneAndUpdate = jest.fn(() =>
+        Promise.resolve({ status: "CANCELLED" }),
+      );
       const record = {
         transactionReference: "SHOP-9999",
         alegraInvoiceId: "29",
         status: "PAID",
         stamped: true,
         stampStatus: "STAMPED_AND_ACCEPTED",
-        save,
       };
       const invoiceModel = {
         findOne: jest.fn(() => Promise.resolve(record)),
+        findOneAndUpdate,
       } as unknown as Model<AlegraInvoiceDocument>;
 
       await processInvoiceWebhookEvent(
@@ -760,8 +762,30 @@ describe("Alegra integration security, DIAN 2.1 compliance and resilience", () =
         "edit-invoice",
         logger,
       );
-      expect(record.status).toBe("CANCELLED");
-      expect(save).toHaveBeenCalled();
+      expect(findOneAndUpdate).toHaveBeenCalledWith(
+        { alegraInvoiceId: "29" },
+        { $set: { status: "CANCELLED" } },
+        { new: true },
+      );
+
+      // Stale edit-invoice webhook must never revert a CANCELLED invoice back to PAID
+      findOneAndUpdate.mockClear();
+      const cancelledModel = {
+        findOne: jest.fn(() =>
+          Promise.resolve({ ...record, status: "CANCELLED" }),
+        ),
+        findOneAndUpdate,
+      } as unknown as Model<AlegraInvoiceDocument>;
+      await processInvoiceWebhookEvent(
+        cancelledModel,
+        {
+          subject: "edit-invoice",
+          message: { invoice: { id: "29", status: "closed", balance: 0 } },
+        },
+        "edit-invoice",
+        logger,
+      );
+      expect(findOneAndUpdate).not.toHaveBeenCalled();
     });
   });
 });

@@ -141,21 +141,31 @@ export const configValidationSchema = Joi.object({
     }),
 
   CF_KV_ENABLED: Joi.boolean().default(false),
-  CF_ACCOUNT_ID: Joi.string().allow("").when("CF_KV_ENABLED", {
+  CF_ACCOUNT_ID: Joi.when("CF_KV_ENABLED", {
     is: true,
-    then: Joi.required(),
+    then: Joi.string()
+      .pattern(/^[a-f0-9]{32}$/i)
+      .required(),
+    otherwise: Joi.string().allow("").default(""),
   }),
-  CF_KV_NAMESPACE_ID_PUBLIC: Joi.string().allow("").when("CF_KV_ENABLED", {
+  CF_KV_NAMESPACE_ID_PUBLIC: Joi.when("CF_KV_ENABLED", {
     is: true,
-    then: Joi.required(),
+    then: Joi.string()
+      .pattern(/^[a-f0-9]{32}$/i)
+      .required(),
+    otherwise: Joi.string().allow("").default(""),
   }),
-  CF_KV_NAMESPACE_ID_PRIVATE: Joi.string().allow("").when("CF_KV_ENABLED", {
+  CF_KV_NAMESPACE_ID_PRIVATE: Joi.when("CF_KV_ENABLED", {
     is: true,
-    then: Joi.required(),
+    then: Joi.string()
+      .pattern(/^[a-f0-9]{32}$/i)
+      .required(),
+    otherwise: Joi.string().allow("").default(""),
   }),
-  CF_KV_API_TOKEN: Joi.string().min(32).allow("").when("CF_KV_ENABLED", {
+  CF_KV_API_TOKEN: Joi.when("CF_KV_ENABLED", {
     is: true,
-    then: Joi.required(),
+    then: Joi.string().min(32).required(),
+    otherwise: Joi.string().allow("").default(""),
   }),
 
   // Verifik — KYC / identity verification (Colombia: CC, CE, PPT, PEP) y RUNT/SIMIT/Fasecolda.
@@ -207,15 +217,37 @@ export const configValidationSchema = Joi.object({
   // AlegraService degrades to a no-op and the payment flow continues
   // uninterrupted (OWASP A10 — graceful degradation).
   ALEGRA_ENABLED: Joi.boolean().default(false),
-  ALEGRA_EMAIL: Joi.string().email().allow("").when("ALEGRA_ENABLED", {
+  ALEGRA_EMAIL: Joi.when("ALEGRA_ENABLED", {
     is: true,
-    then: Joi.required(),
+    then: Joi.string().email().required(),
+    otherwise: Joi.string().email().allow("").default(""),
   }),
-  ALEGRA_TOKEN: Joi.string().allow("").when("ALEGRA_ENABLED", {
+  ALEGRA_TOKEN: Joi.when("ALEGRA_ENABLED", {
     is: true,
-    then: Joi.required(),
+    then: Joi.string().min(1).required(),
+    otherwise: Joi.string().allow("").default(""),
   }),
-  ALEGRA_API_URL: Joi.string().uri().default("https://api.alegra.com/api/v1"),
+  ALEGRA_API_URL: Joi.string()
+    .uri({ scheme: ["https", "http"] })
+    .default("https://api.alegra.com/api/v1")
+    .custom((value: string) => {
+      const parsed = new URL(value);
+      const host = parsed.hostname.toLowerCase();
+      const isAllowedHost =
+        host === "api.alegra.com" || host.endsWith(".alegra.com");
+      const isTestLoopback =
+        process.env.NODE_ENV === "test" &&
+        (host === "localhost" || host === "127.0.0.1");
+      if (!isAllowedHost && !isTestLoopback) {
+        throw new Error(
+          "ALEGRA_API_URL debe apuntar únicamente a un dominio oficial de Alegra (api.alegra.com / *.alegra.com)",
+        );
+      }
+      if (!isTestLoopback && parsed.protocol !== "https:") {
+        throw new Error("ALEGRA_API_URL requiere HTTPS obligatorio");
+      }
+      return value;
+    }),
   ALEGRA_TIMEOUT_MS: Joi.number().integer().min(5000).max(60000).default(30000),
   ALEGRA_BANK_ACCOUNT_ID: Joi.string().allow("").default(""),
   ALEGRA_SELLER_ID: Joi.string().allow("").default(""),
@@ -258,8 +290,8 @@ export const configValidationSchema = Joi.object({
   OBSERVE_APP_KEY: Joi.string().allow("").default(""),
   OBSERVE_APP_SECRET: Joi.string().allow("").default(""),
 
-  CF_ORIGIN_SECRET: Joi.string().allow("").default(""),
-  INTERNAL_EDGE_SECRET: Joi.string().allow("").default(""),
+  CF_ORIGIN_SECRET: Joi.string().min(32).allow("").default(""),
+  INTERNAL_EDGE_SECRET: Joi.string().min(32).allow("").default(""),
   ALLOWED_SMS_PREFIXES: Joi.string().allow("").default("+57"),
 });
 

@@ -33,10 +33,12 @@ export function calculateDaysRemaining(
   if (!date) {
     return null;
   }
+  const targetMs = new Date(date).getTime();
+  if (Number.isNaN(targetMs)) {
+    return null;
+  }
   const now = new Date();
-  return Math.ceil(
-    (new Date(date).getTime() - now.getTime()) / (1000 * 60 * 60 * 24),
-  );
+  return Math.ceil((targetMs - now.getTime()) / (1000 * 60 * 60 * 24));
 }
 
 export function parseDateOrNull(
@@ -45,7 +47,8 @@ export function parseDateOrNull(
   if (!val) {
     return null;
   }
-  return new Date(val);
+  const parsed = val instanceof Date ? val : new Date(val);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
 export function hasPartIntervention(

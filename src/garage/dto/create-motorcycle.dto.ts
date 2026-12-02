@@ -1,4 +1,5 @@
 import {
+  IsDateString,
   IsEnum,
   IsInt,
   IsNotEmpty,
@@ -71,15 +72,15 @@ export class CreateMotorcycleDto {
   currentOdometerKm?: number;
 
   @IsOptional()
-  @IsString()
+  @IsDateString()
   soatExpiryDate?: string;
 
   @IsOptional()
-  @IsString()
+  @IsDateString()
   rtmExpiryDate?: string;
 
   @IsOptional()
-  @IsString()
+  @IsDateString()
   licenseExpiryDate?: string;
 
   @IsOptional()

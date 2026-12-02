@@ -7,29 +7,59 @@ import {
   Post,
   Body,
   BadRequestException,
+  ConflictException,
   ForbiddenException,
+  Optional,
   UseGuards,
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
 import type { Request } from "express";
 import { UsersService } from "../users/users.service";
 import { SessionGuard } from "../auth/session.guard";
+import {
+  SecurityAuditService,
+  AuditSeverity,
+} from "../common/audit/security-audit.service";
 import { SendFriendRequestDto } from "./public-profile.dto";
 import { deriveDisplayName, privacyFlag, str } from "./public-profile.helpers";
 import { isSerializedProfileToken } from "./profile-token.helper";
 import {
   AuthenticatedRequestUser,
+  canBypassSerializedToken,
   validateRequesterAccess,
   validateAntiIdorAccess,
   findUserByIdentifierHelper,
   buildPublicProfileResponse,
 } from "./public-profile-access.helpers";
+import type { OperationalSection } from "./public-profile-privileged.helpers";
 
 export { SendFriendRequestDto };
 
+const SENSITIVE_OPERATIONAL_SCOPES = new Set<string>([
+  "superadmin",
+  "gestor_arpha",
+  "gestor_eventos",
+  "gestor_cursos",
+]);
+
+function hasSensitiveOperationalData(
+  op: OperationalSection | undefined,
+): boolean {
+  if (!op) return false;
+  if (SENSITIVE_OPERATIONAL_SCOPES.has(op.scope)) return true;
+  return Boolean(
+    op.scope === "admin" &&
+    op.data &&
+    Object.prototype.hasOwnProperty.call(op.data, "saludArphaBasica"),
+  );
+}
+
 @Controller("profile")
 export class PublicProfileController {
-  constructor(private readonly usersService: UsersService) {}
+  constructor(
+    private readonly usersService: UsersService,
+    @Optional() private readonly securityAudit?: SecurityAuditService,
+  ) {}
 
   @Get("public/:identifier")
   @UseGuards(SessionGuard)
@@ -39,12 +69,39 @@ export class PublicProfileController {
     @Req() req: Request & { user?: AuthenticatedRequestUser },
   ) {
     const requester = req.user;
-    const { isStaff } = await validateRequesterAccess(
+    const { isStaff, requesterMemberNumber } = await validateRequesterAccess(
       requester,
       this.usersService,
     );
 
     const isSerialized = isSerializedProfileToken(identifier);
+    const canBypass = canBypassSerializedToken(requester!);
+
+    // MED-02: Prevent 404-vs-403 enumeration oracle by blocking unserialized non-owner
+    // lookups BEFORE querying MongoDB for another user.
+    if (!isSerialized && !canBypass) {
+      const normalizedId = identifier.trim();
+      const upperId = normalizedId.toUpperCase();
+      let ownMemberNumber = requesterMemberNumber;
+      if (ownMemberNumber === null && upperId.startsWith("BSK-")) {
+        const selfDoc = await this.usersService.findById(
+          requester!.userId,
+          "profile.membresia-ecosistema.numeroMiembro",
+        );
+        const memb = selfDoc?.profile?.["membresia-ecosistema"];
+        ownMemberNumber = str(memb, "numeroMiembro") || null;
+      }
+      const matchesOwnId =
+        normalizedId === requester!.userId ||
+        (Boolean(ownMemberNumber) &&
+          upperId === ownMemberNumber!.toUpperCase());
+      if (!matchesOwnId) {
+        throw new ForbiddenException(
+          "Acceso restringido: Para proteger la privacidad y prevenir ataques de enumeración de miembros, debes usar el enlace seguro serializado o escanear el carnet oficial con la cámara.",
+        );
+      }
+    }
+
     const user = await findUserByIdentifierHelper(
       identifier,
       this.usersService,
@@ -65,7 +122,40 @@ export class PublicProfileController {
       user.profileCompleted ?? false,
     );
 
-    return buildPublicProfileResponse(user, requester!, isOwner, isSerialized);
+    const response = buildPublicProfileResponse(
+      user,
+      requester!,
+      isOwner,
+      isSerialized,
+    );
+
+    // MED-03: Audit access whenever decrypted health/legal operational data is returned.
+    const operationalData = response.operationalData as
+      OperationalSection | undefined;
+    if (!isOwner && hasSensitiveOperationalData(operationalData)) {
+      void this.securityAudit?.recordEvent({
+        requestId:
+          (req.headers?.["x-request-id"] as string | undefined) ||
+          "profile-operational-access",
+        eventType: "SENSITIVE_PROFILE_OPERATIONAL_ACCESS",
+        severity: AuditSeverity.INFO,
+        clientIp: req.ip || "unknown",
+        method: req.method || "GET",
+        path: "/api/profile/public/:identifier",
+        statusCode: 200,
+        userId: requester!.userId,
+        userAgent: req.headers?.["user-agent"] ?? null,
+        details: {
+          action: "sensitive_profile_operational_access",
+          targetUserId: String(user._id),
+          scope: operationalData?.scope,
+          authPortal: requester!.authPortal ?? null,
+          viaQrToken: isSerialized,
+        },
+      });
+    }
+
+    return response;
   }
 
   @Post("friend-request")
@@ -154,7 +244,15 @@ export class PublicProfileController {
       createdAt: new Date(),
     };
 
-    await this.usersService.addFriendRequest(String(target._id), newRequest);
+    const added = await this.usersService.addFriendRequest(
+      String(target._id),
+      newRequest,
+    );
+    if (!added) {
+      throw new ConflictException(
+        "Ya tienes una solicitud pendiente o este miembro alcanzó el límite de solicitudes.",
+      );
+    }
 
     return { message: "Solicitud de amistad enviada" };
   }

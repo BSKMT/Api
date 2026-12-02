@@ -34,7 +34,12 @@ export function decryptSessionCookies(
     const iv = Buffer.from(parts[0], "hex");
     const tag = Buffer.from(parts[1], "hex");
     const ct = Buffer.from(parts[2], "hex");
-    const decipher = createDecipheriv("aes-256-gcm", sessionEncKey, iv);
+    if (iv.length !== 12 || tag.length !== 16) {
+      return [];
+    }
+    const decipher = createDecipheriv("aes-256-gcm", sessionEncKey, iv, {
+      authTagLength: 16,
+    });
     decipher.setAuthTag(tag);
     const pt = Buffer.concat([decipher.update(ct), decipher.final()]);
     return JSON.parse(pt.toString("utf8")) as string[];

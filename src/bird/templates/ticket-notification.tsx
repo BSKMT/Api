@@ -1,6 +1,7 @@
 import * as React from "react";
 import { Heading, Text, Button, Section, Img } from "@react-email/components";
 import { EmailLayout } from "./email-layout";
+import { sanitizeQrDataUrl, sanitizeUrlProtocol } from "../email.templates";
 import {
   sectionStyle,
   badgeStyle,
@@ -53,6 +54,8 @@ export const TicketNotificationEmail: React.FC<
   panelUrl,
 }) => {
   const typeLabel = type === "EVENT" ? "Evento BSK" : "Curso / Academia BSK";
+  const safeQrDataUrl = sanitizeQrDataUrl(qrDataUrl);
+  const safePanelUrl = panelUrl ? sanitizeUrlProtocol(panelUrl) : "";
 
   return (
     <EmailLayout
@@ -99,15 +102,17 @@ export const TicketNotificationEmail: React.FC<
         <Section style={ticketContainerStyle}>
           <div style={ticketHeaderStyle}>PASE DIGITAL DE ASISTENCIA</div>
 
-          <div style={qrWrapperStyle}>
-            <Img
-              src={qrDataUrl}
-              width={180}
-              height={180}
-              alt={`QR Asistencia ${checkInCode}`}
-              style={qrImageStyle}
-            />
-          </div>
+          {safeQrDataUrl && (
+            <div style={qrWrapperStyle}>
+              <Img
+                src={safeQrDataUrl}
+                width={180}
+                height={180}
+                alt={`QR Asistencia ${checkInCode}`}
+                style={qrImageStyle}
+              />
+            </div>
+          )}
 
           <Text style={codeTextStyle}>{checkInCode}</Text>
           <Text style={codeSubtextStyle}>
@@ -131,9 +136,9 @@ export const TicketNotificationEmail: React.FC<
         </Section>
 
         {/* Botón CTA al panel */}
-        {panelUrl && (
+        {safePanelUrl && (
           <Section style={buttonContainerStyle}>
-            <Button href={panelUrl} style={buttonStyle}>
+            <Button href={safePanelUrl} style={buttonStyle}>
               VER MI TICKET EN EL PANEL BSK
             </Button>
           </Section>

@@ -118,6 +118,18 @@ function scaleFasecoldaThousandsToCop(val: number): number {
  * Strictly validates official MinTransporte SIBGA certificate URLs
  * (NIST CSF 2.0 PR.PS-01 / PR.DS-02): HTTPS only, allowlisted host, zero PII params.
  */
+const SIBGA_PII_QUERY_KEYS = new Set([
+  "nombre",
+  "documento",
+  "cedula",
+  "documentnumber",
+  "document_number",
+  "email",
+  "correo",
+  "telefono",
+  "celular",
+]);
+
 export function sanitizeSibgaCertificateUrl(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
   let parsed: URL;
@@ -134,6 +146,17 @@ export function sanitizeSibgaCertificateUrl(raw: unknown): string | null {
     !host.endsWith(".mintransporte.gov.co")
   ) {
     return null;
+  }
+  // LOW-01: Strip PII query parameters case-insensitively before normalizing blank nombre/documento.
+  for (const key of Array.from(parsed.searchParams.keys())) {
+    const lower = key.toLowerCase();
+    if (
+      SIBGA_PII_QUERY_KEYS.has(lower) &&
+      key !== "nombre" &&
+      key !== "documento"
+    ) {
+      parsed.searchParams.delete(key);
+    }
   }
   parsed.searchParams.set("nombre", "");
   parsed.searchParams.set("documento", "");

@@ -87,7 +87,9 @@ export class GestionGuard implements CanActivate {
         return true;
       }
       if (!requiredSubroles || requiredSubroles.length === 0) {
-        return true;
+        throw new ForbiddenException(
+          "Acceso denegado: ruta de gestión sin subroles operativos definidos (Fail-Closed)",
+        );
       }
       const hasPerm = requiredSubroles.some((reqSub) => {
         const mod = SUBROLE_TO_ADMIN_MODULE[reqSub];
@@ -101,15 +103,13 @@ export class GestionGuard implements CanActivate {
       );
     }
 
-    const userSubrole = request.user.subrol;
+    const userSubrole =
+      typeof request.user.subrol === "string" ? request.user.subrol.trim() : "";
 
-    // If no specific subroles were tagged, any user with a subrole can access
+    // Fail-closed: require explicit @RequireSubroles metadata on GestionGuard routes
     if (!requiredSubroles || requiredSubroles.length === 0) {
-      if (userSubrole) {
-        return true;
-      }
       throw new ForbiddenException(
-        "Acceso denegado: se requiere un subrol operativo de colaborador",
+        "Acceso denegado: ruta de gestión sin subroles operativos definidos (Fail-Closed)",
       );
     }
 

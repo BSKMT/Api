@@ -85,6 +85,7 @@ export class EventsService {
     dispatchEventTicketIfEligible(
       registration,
       this.eventModel,
+      this.eventRegistrationModel,
       this.userModel,
       this.birdEmailService,
       this.configService,
@@ -110,6 +111,7 @@ export class EventsService {
     dispatchEventTicketIfEligible(
       registration,
       this.eventModel,
+      this.eventRegistrationModel,
       this.userModel,
       this.birdEmailService,
       this.configService,
@@ -166,6 +168,7 @@ export class EventsService {
       dispatchEventTicketIfEligible(
         registration,
         this.eventModel,
+        this.eventRegistrationModel,
         this.userModel,
         this.birdEmailService,
         this.configService,

@@ -17,7 +17,10 @@ import { Throttle } from "@nestjs/throttler";
 import type { Request } from "express";
 import { SessionGuard } from "../auth/session.guard";
 import { IdentityVerifiedGuard } from "../common/guards/identity-verified.guard";
-import { AlliedWorkshopGuard } from "./guards/allied-workshop.guard";
+import {
+  AlliedWorkshopGuard,
+  type AlliedWorkshopRequest,
+} from "./guards/allied-workshop.guard";
 import { Public } from "../common/decorators";
 import { GarageService } from "./garage.service";
 import { CreateMotorcycleDto } from "./dto/create-motorcycle.dto";
@@ -186,8 +189,21 @@ export class GarageController {
   @UseGuards(AlliedWorkshopGuard)
   @HttpCode(HttpStatus.CREATED)
   @Throttle({ default: { ttl: 60000, limit: 10 } })
-  async recordAlliedServiceOrder(@Body() dto: AlliedServiceOrderDto) {
-    return this.garageService.recordAlliedServiceOrder(dto);
+  async recordAlliedServiceOrder(
+    @Req() req: AlliedWorkshopRequest,
+    @Body() dto: AlliedServiceOrderDto,
+  ) {
+    return this.garageService.recordAlliedServiceOrder(
+      dto,
+      req.alliedWorkshopName,
+      {
+        requestId: req.headers?.["x-request-id"] as string | undefined,
+        clientIp: req.ip,
+        method: req.method,
+        path: req.originalUrl || req.url,
+        userAgent: req.headers?.["user-agent"] ?? null,
+      },
+    );
   }
 
   @Public()

@@ -1,7 +1,9 @@
-import { IsString, IsOptional, MaxLength } from "class-validator";
+import { IsNotEmpty, IsString, IsOptional, MaxLength } from "class-validator";
 
 export class AddWishlistDto {
   @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
   productSlug!: string;
 
   @IsString()

@@ -43,16 +43,41 @@ export class UpdateProfileSectionDto {
     return (VALID_SECTION_IDS as readonly string[]).includes(sectionId);
   }
 
-  // M-10: added maxDepth and maxKeys to prevent DoS via deeply nested JSON
+  // M-10 / MED-01: Bound nesting depth, object keys, and array lengths recursively (blocks nested array bypass `[[...]]`).
   private static readonly MAX_DEPTH = 5;
   private static readonly MAX_KEYS = 50;
+  private static readonly MAX_ARRAY_LENGTH = 50;
+  private static readonly FORBIDDEN_KEYS = new Set([
+    "__proto__",
+    "constructor",
+    "prototype",
+  ]);
+
+  private static sanitizeValue(value: unknown, depth: number): unknown {
+    if (Array.isArray(value)) {
+      if (depth >= this.MAX_DEPTH) return [];
+      return (value as unknown[])
+        .slice(0, this.MAX_ARRAY_LENGTH)
+        .map((item) => this.sanitizeValue(item, depth + 1));
+    }
+    if (value && typeof value === "object") {
+      return this.sanitize(
+        value as Record<string, unknown>,
+        undefined,
+        depth + 1,
+      );
+    }
+    if (typeof value === "string") {
+      return value.slice(0, 2000);
+    }
+    return value;
+  }
 
   static sanitize(
     obj: Record<string, unknown>,
     sectionId?: string,
     depth = 0,
   ): Record<string, unknown> {
-    const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
     const extraForbidden = sectionId
       ? (FORBIDDEN_BY_SECTION[sectionId] ?? new Set<string>())
       : new Set<string>();
@@ -62,33 +87,8 @@ export class UpdateProfileSectionDto {
     for (const [key, value] of Object.entries(obj)) {
       if (++keyCount > this.MAX_KEYS) break;
       if (key.startsWith("$") || key.includes(".")) continue;
-      if (FORBIDDEN_KEYS.has(key) || extraForbidden.has(key)) continue;
-      if (Array.isArray(value)) {
-        // ADM-18: Sanitize arrays — sanitize each object element, keep primitives
-        cleaned[key] = (value as unknown[]).map((item: unknown): unknown => {
-          if (item && typeof item === "object" && !Array.isArray(item)) {
-            return UpdateProfileSectionDto.sanitize(
-              item as Record<string, unknown>,
-              undefined,
-              depth + 1,
-            );
-          }
-          if (typeof item === "string") {
-            return item.slice(0, 2000);
-          }
-          return item;
-        });
-      } else if (value && typeof value === "object") {
-        cleaned[key] = UpdateProfileSectionDto.sanitize(
-          value as Record<string, unknown>,
-          undefined,
-          depth + 1,
-        );
-      } else if (typeof value === "string") {
-        cleaned[key] = value.slice(0, 2000);
-      } else {
-        cleaned[key] = value;
-      }
+      if (this.FORBIDDEN_KEYS.has(key) || extraForbidden.has(key)) continue;
+      cleaned[key] = this.sanitizeValue(value, depth);
     }
     return cleaned;
   }

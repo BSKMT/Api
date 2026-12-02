@@ -8,6 +8,7 @@ import {
   HttpCode,
   HttpStatus,
 } from "@nestjs/common";
+import { Throttle } from "@nestjs/throttler";
 import type { Request } from "express";
 import { SessionGuard } from "../../auth/session.guard";
 import { RolesGuard, SuperAdminGuard } from "../../common/guards";
@@ -41,6 +42,7 @@ export class AdminStaffController {
   @Post("collaborators")
   @UseGuards(SessionGuard, RolesGuard)
   @Roles(Role.ADMIN, Role.SUPERADMIN)
+  @Throttle({ default: { ttl: 60000, limit: 5 } })
   @HttpCode(HttpStatus.CREATED)
   async createCollaborator(
     @Body() dto: CreateCollaboratorDto,
@@ -52,6 +54,7 @@ export class AdminStaffController {
   @Post("gestores")
   @UseGuards(SessionGuard, RolesGuard)
   @Roles(Role.ADMIN, Role.SUPERADMIN)
+  @Throttle({ default: { ttl: 60000, limit: 5 } })
   @HttpCode(HttpStatus.CREATED)
   async createGestor(
     @Body() dto: CreateCollaboratorDto,
@@ -83,6 +86,7 @@ export class AdminStaffController {
    */
   @Post("administrators")
   @UseGuards(SessionGuard, SuperAdminGuard)
+  @Throttle({ default: { ttl: 60000, limit: 5 } })
   @HttpCode(HttpStatus.CREATED)
   async createAdministrator(
     @Body() dto: CreateAdministratorDto,
@@ -117,6 +121,7 @@ export class AdminStaffController {
    */
   @Post("superadmins")
   @UseGuards(SessionGuard, SuperAdminGuard)
+  @Throttle({ default: { ttl: 60000, limit: 5 } })
   @HttpCode(HttpStatus.CREATED)
   async createSuperAdmin(
     @Body() dto: CreateSuperAdminDto,

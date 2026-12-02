@@ -19,11 +19,14 @@ export async function executeActivateMembership(
     throw new NotFoundException("Usuario no encontrado");
   }
 
-  // L-01: Never downgrade privileged staff/admin/gestor accounts to MEMBER upon membership activation.
+  // L-01: Never downgrade privileged staff/admin/gestor/operational accounts to MEMBER upon membership activation.
   const privilegedRoles = new Set<string>([
     UserRole.ADMIN,
     UserRole.SUPERADMIN,
     UserRole.GESTOR,
+    UserRole.ROAD_CAPTAIN,
+    UserRole.EVENT_MANAGER,
+    UserRole.MODERATOR,
   ]);
   if (!privilegedRoles.has(String(user.role))) {
     user.role = UserRole.MEMBER;
@@ -69,12 +72,26 @@ export async function executeIncrementPartialPaymentCreditUsedAmount(
   userId: string,
   increment: number,
   expectedUsedAmount: number,
+  expectedType?: CreditType,
 ): Promise<UserDocument | null> {
-  return userModel.findOneAndUpdate(
-    {
-      _id: userId,
-      "partialPaymentCredit.usedAmount": expectedUsedAmount,
+  if (!Number.isFinite(increment) || increment <= 0) {
+    return null;
+  }
+  const filter: Record<string, unknown> = {
+    _id: userId,
+    "partialPaymentCredit.usedAmount": expectedUsedAmount,
+    $expr: {
+      $lte: [
+        { $add: ["$partialPaymentCredit.usedAmount", increment] },
+        "$partialPaymentCredit.amount",
+      ],
     },
+  };
+  if (expectedType) {
+    filter["partialPaymentCredit.type"] = expectedType;
+  }
+  return userModel.findOneAndUpdate(
+    filter,
     { $inc: { "partialPaymentCredit.usedAmount": increment } },
     { new: true },
   );

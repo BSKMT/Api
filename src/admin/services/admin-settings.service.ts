@@ -3,6 +3,7 @@ import {
   Logger,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
   Optional,
 } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
@@ -15,10 +16,14 @@ import {
 } from "../../notifications/schemas/notification.schema";
 import { getMongoDb } from "../../auth/better-auth";
 import { ObjectId } from "mongodb";
-import { maskEmail } from "../../common/utils/log-redact.util";
+import { maskEmail, sanitizeForLog } from "../../common/utils/log-redact.util";
+import { parsePositiveInt } from "../../common/utils/pagination.util";
 import { KvCacheService } from "../../kv/kv-cache.service";
 import { BirdContactService } from "../../bird/bird-contact.service";
 import { BirdRealtimeService } from "../../bird/bird-realtime.service";
+
+const DELETION_LIST_PROJECTION =
+  "email role membershipLevel accountDeletionRequestedAt createdAt profile.datos-personales.primerNombre profile.datos-personales.primerApellido";
 
 @Injectable()
 export class AdminSettingsService {
@@ -32,22 +37,46 @@ export class AdminSettingsService {
     @Optional() private readonly birdRealtimeService?: BirdRealtimeService,
   ) {}
 
-  async listDeletionRequests() {
-    const users = (await this.userModel
-      .find({ accountDeletionRequested: true })
-      .select("email role membershipLevel accountDeletionRequestedAt profile")
-      .lean()) as unknown as {
-      _id: { toString(): string };
-      email: string;
-      role: string;
-      membershipLevel?: string | null;
-      accountDeletionRequestedAt?: Date | null;
-      profile?: Record<string, Record<string, unknown>>;
-      createdAt?: Date;
-    }[];
+  async listDeletionRequests(
+    callerRole?: string,
+    page?: string | number,
+    limit?: string | number,
+  ) {
+    const parsedPage = parsePositiveInt(page, 1, 1000);
+    const parsedLimit = parsePositiveInt(limit, 50, 100);
+    const skip = (parsedPage - 1) * parsedLimit;
+
+    const filter: Record<string, unknown> = { accountDeletionRequested: true };
+    if ((callerRole || "").toLowerCase() !== String(UserRole.SUPERADMIN)) {
+      filter.role = { $ne: UserRole.SUPERADMIN };
+    }
+
+    const [users, total] = await Promise.all([
+      this.userModel
+        .find(filter)
+        .select(DELETION_LIST_PROJECTION)
+        .sort({ accountDeletionRequestedAt: -1 })
+        .skip(skip)
+        .limit(parsedLimit)
+        .lean() as unknown as Promise<
+        {
+          _id: { toString(): string };
+          email: string;
+          role: string;
+          membershipLevel?: string | null;
+          accountDeletionRequestedAt?: Date | null;
+          profile?: Record<string, Record<string, unknown>>;
+          createdAt?: Date;
+        }[]
+      >,
+      this.userModel.countDocuments(filter),
+    ]);
 
     return {
       count: users.length,
+      total,
+      page: parsedPage,
+      limit: parsedLimit,
       requests: users.map((u) => ({
         userId: String(u._id),
         email: u.email,
@@ -97,16 +126,19 @@ export class AdminSettingsService {
   private async deleteBetterAuthUserRecords(
     betterAuthId?: string,
   ): Promise<void> {
+    const cleanId = betterAuthId?.trim();
+    if (!cleanId) {
+      return;
+    }
+
     const db = getMongoDb();
     try {
-      const userFilters: (string | ObjectId)[] = [betterAuthId ?? ""];
-      if (betterAuthId && ObjectId.isValid(betterAuthId)) {
-        userFilters.push(new ObjectId(betterAuthId));
-      }
-
-      const idFilters: Record<string, unknown>[] = [{ id: betterAuthId }];
-      if (betterAuthId && ObjectId.isValid(betterAuthId)) {
-        idFilters.push({ _id: new ObjectId(betterAuthId) });
+      const userFilters: (string | ObjectId)[] = [cleanId];
+      const idFilters: Record<string, unknown>[] = [{ id: cleanId }];
+      if (ObjectId.isValid(cleanId)) {
+        const oid = new ObjectId(cleanId);
+        userFilters.push(oid);
+        idFilters.push({ _id: oid });
       }
 
       await db.collection("user").deleteOne({ $or: idFilters });
@@ -126,28 +158,22 @@ export class AdminSettingsService {
     }
   }
 
-  async approveDeletion(userId: string, actorId: string) {
-    const user = await this.userModel.findById(userId).lean();
-    if (!user) throw new NotFoundException("Usuario no encontrado");
-
-    await this.assertDeletionAllowed(user);
-    await this.deleteBetterAuthUserRecords(user.betterAuthId);
-
+  private async redactUserCollections(userId: string): Promise<void> {
     const db = getMongoDb();
+    const userIdFilter = {
+      userId: {
+        $in: [
+          userId,
+          ...(ObjectId.isValid(userId) ? [new ObjectId(userId)] : []),
+        ],
+      },
+    };
 
-    // M-3: the previous implementation only dropped the Better Auth
-    // user + session; the user's PII persisted in every business
-    // collection (orders, event/couse registrations, transactions,
-    // ARPHA requests, notifications). Ley 1581 / GDPR Art. 17 right
-    // to erasure requires removal of personal data unless retention
-    // is legally required — so we redact PII fields ($unset
-    // payerEmail, companionData, shippingAddress) while KEEPING the
-    // bare-row audit trail keyed by userId (which no longer resolves
-    // to any user document).
     try {
       await db.collection("transactions").updateMany(
         { userId },
         {
+          $set: { webhookEvents: [] },
           $unset: {
             payerEmail: "",
             "companionData.fullName": "",
@@ -157,22 +183,30 @@ export class AdminSettingsService {
           },
         },
       );
-      await db
-        .collection("membershiptransactions")
-        .updateMany({ userId }, { $unset: { payerEmail: "" } });
+      await db.collection("membershiptransactions").updateMany(
+        { userId },
+        {
+          $set: { webhookEvents: [] },
+          $unset: { payerEmail: "" },
+        },
+      );
       await db
         .collection("eventregistrations")
-        .updateMany({ userId }, { $set: { companionData: null } });
+        .updateMany(
+          { userId },
+          { $set: { companionData: null, waiverAcceptedIp: null } },
+        );
       await db
         .collection("courseenrollments")
         .updateMany({ userId }, { $set: { certificateId: null } });
-      await db.collection("arpha_requests").updateMany(
+      await db.collection("arpharequests").updateMany(
         { userId },
         {
-          $unset: {
-            requesterEmail: "",
-            requesterName: "",
-            requesterPhone: "",
+          $set: {
+            location: "[redacted]",
+            coordinates: null,
+            description: null,
+            comment: null,
           },
         },
       );
@@ -186,19 +220,14 @@ export class AdminSettingsService {
           },
         },
       );
-      // Notifications are wholly personal — drop them since they have
-      // no audit value beyond informing the (now-deleted) user.
       await db.collection("notifications").deleteMany({ userId });
-      // Service credit transactions: redact the description since it
-      // may contain PII; keep the amount / reference for audit.
       await db
         .collection("servicecredittransactions")
         .updateMany(
           { userId },
           { $set: { description: "[redacted on account deletion]" } },
         );
-      // M-13: Anonymize PII/bankDetails across support tickets, garage, and savings collections.
-      await db.collection("tickets").updateMany(
+      await db.collection("customer_tickets").updateMany(
         { "customer.userId": userId },
         {
           $set: {
@@ -211,34 +240,63 @@ export class AdminSettingsService {
           },
         },
       );
-      await db.collection("garagemotorcycles").deleteMany({ userId });
-      await db.collection("maintenancelogs").deleteMany({ userId });
-      await db.collection("odometerlogs").deleteMany({ userId });
-      await db
-        .collection("savingsplans")
-        .updateMany({ userId }, { $unset: { "extensionRequest.reason": "" } });
-      await db.collection("savingsrefundrequests").updateMany(
-        { userId },
+      await db.collection("customer_tickets").updateMany(
+        { "customer.userId": userId, messages: { $type: "array", $ne: [] } },
         {
           $set: {
-            bankDetails: {
-              bankName: "[redacted]",
-              accountType: "[redacted]",
-              accountNumber: "[redacted]",
-              accountHolderName: "[redacted]",
-              identificationType: "[redacted]",
-              identificationNumber: "[redacted]",
-            },
+            "messages.$[].senderName": "[redacted]",
+            "messages.$[].senderEmail": null,
+          },
+        },
+      );
+      await db.collection("garage_motorcycles").deleteMany(userIdFilter);
+      await db.collection("garage_maintenance_logs").deleteMany(userIdFilter);
+      await db.collection("garage_odometer_logs").deleteMany(userIdFilter);
+      await db.collection("savingsplans").updateMany(userIdFilter, {
+        $unset: { "extensionRequest.reason": "" },
+      });
+      await db.collection("savingsrefundrequests").updateMany(userIdFilter, {
+        $set: {
+          bankDetails: {
+            bankName: "[redacted]",
+            accountType: "[redacted]",
+            accountNumber: "[redacted]",
+            accountHolderName: "[redacted]",
+            identificationType: "[redacted]",
+            identificationNumber: "[redacted]",
+          },
+        },
+      });
+      await db.collection("savingsrefundrequests").updateMany(
+        { ...userIdFilter, legalEscalation: { $type: "object" } },
+        {
+          $set: {
+            "legalEscalation.userStatement": "[redacted]",
+          },
+        },
+      );
+      await db.collection("savingsrefundrequests").updateMany(
+        { ...userIdFilter, appeals: { $type: "array", $ne: [] } },
+        {
+          $set: {
+            "appeals.$[].userExplanation": "[redacted]",
           },
         },
       );
     } catch (err) {
-      // Best-effort — log loudly but do NOT block the deletion; the
-      // critical step (removing the user record) already succeeded.
       this.logger.error(
         `approveDeletion: PII redaction partial failure for userId=${userId}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+  }
+
+  async approveDeletion(userId: string, actorId: string) {
+    const user = await this.userModel.findById(userId).lean();
+    if (!user) throw new NotFoundException("Usuario no encontrado");
+
+    await this.assertDeletionAllowed(user);
+    await this.deleteBetterAuthUserRecords(user.betterAuthId);
+    await this.redactUserCollections(userId);
 
     await this.userModel.deleteOne({ _id: userId });
     if (user.betterAuthId && this.kvCache) {
@@ -249,7 +307,7 @@ export class AdminSettingsService {
     await this.cleanupExternalBirdState(user, userId);
 
     this.logger.log(
-      `Account permanently deleted by admin: userId=${userId} email=${maskEmail(user.email)} actor=${actorId}`,
+      `Account permanently deleted by admin: userId=${sanitizeForLog(userId)} email=${maskEmail(user.email)} actor=${sanitizeForLog(actorId)}`,
     );
     return { success: true, message: "Cuenta eliminada permanentemente" };
   }
@@ -275,9 +333,17 @@ export class AdminSettingsService {
     }
   }
 
-  async rejectDeletion(userId: string, actorId = "") {
+  async rejectDeletion(userId: string, actorId = "", callerRole?: string) {
     const user = await this.userModel.findById(userId);
     if (!user) throw new NotFoundException("Usuario no encontrado");
+    if (
+      (user.role as UserRole) === UserRole.SUPERADMIN &&
+      (callerRole || "").toLowerCase() !== String(UserRole.SUPERADMIN)
+    ) {
+      throw new ForbiddenException(
+        "No puedes actuar sobre solicitudes de una cuenta de Superadministrador.",
+      );
+    }
     if (!user.accountDeletionRequested) {
       throw new BadRequestException(
         "Este usuario no ha solicitado eliminacion",
@@ -308,7 +374,7 @@ export class AdminSettingsService {
     }
 
     this.logger.log(
-      `Account deletion rejected by admin: userId=${userId} actor=${actorId}`,
+      `Account deletion rejected by admin: userId=${sanitizeForLog(userId)} actor=${sanitizeForLog(actorId)}`,
     );
     return { success: true, message: "Solicitud rechazada, cuenta reactivada" };
   }

@@ -15,10 +15,20 @@ import {
   calculateActivationExpiry,
   calculateExtensionExpiry,
 } from "./admin-membership.helpers";
+import { sanitizeForLog } from "../../common/utils/log-redact.util";
+
+const BLOCKED_ADMIN_ROLES = new Set<string>([
+  UserRole.SUPERADMIN,
+  UserRole.ADMIN,
+]);
 
 const PROTECTED_STAFF_ROLES = new Set<string>([
   UserRole.SUPERADMIN,
   UserRole.ADMIN,
+  UserRole.GESTOR,
+  UserRole.ROAD_CAPTAIN,
+  UserRole.EVENT_MANAGER,
+  UserRole.MODERATOR,
 ]);
 
 export async function executeActivateMembership(
@@ -32,7 +42,8 @@ export async function executeActivateMembership(
   if (!user) {
     throw new NotFoundException("Usuario no encontrado");
   }
-  if (PROTECTED_STAFF_ROLES.has(String(user.role))) {
+  const currentRole = String(user.role);
+  if (BLOCKED_ADMIN_ROLES.has(currentRole)) {
     throw new ForbiddenException(
       "No se puede alterar el rol ni estado de membresía de una cuenta administrativa o de Superadministrador.",
     );
@@ -42,7 +53,9 @@ export async function executeActivateMembership(
     user.membershipExpiryDate,
   );
 
-  user.role = UserRole.MEMBER;
+  if (!PROTECTED_STAFF_ROLES.has(currentRole)) {
+    user.role = UserRole.MEMBER;
+  }
   user.membershipLevel = "Legend";
   user.membershipStartDate = user.membershipStartDate ?? baseDate;
   user.membershipPaymentPlan = user.membershipPaymentPlan ?? "single";
@@ -62,7 +75,7 @@ export async function executeActivateMembership(
   });
 
   logger.log(
-    `Membership admin-activated: user=${userId} expiry=${expiry.toISOString()} actor=${actorId}`,
+    `Membership admin-activated: user=${sanitizeForLog(userId)} expiry=${expiry.toISOString()} actor=${sanitizeForLog(actorId)}`,
   );
   return {
     userId,
@@ -120,7 +133,7 @@ export async function executeExtendMembership(
   });
 
   logger.log(
-    `Membership admin-extended: user=${userId} unit=${unit} newExpiry=${expiry.toISOString()} actor=${actorId}`,
+    `Membership admin-extended: user=${sanitizeForLog(userId)} unit=${sanitizeForLog(unit)} newExpiry=${expiry.toISOString()} actor=${sanitizeForLog(actorId)}`,
   );
   return { userId, membershipExpiryDate: user.membershipExpiryDate };
 }
@@ -136,13 +149,16 @@ export async function executeRevokeMembership(
   if (!user) {
     throw new NotFoundException("Usuario no encontrado");
   }
-  if (PROTECTED_STAFF_ROLES.has(String(user.role))) {
+  const currentRole = String(user.role);
+  if (BLOCKED_ADMIN_ROLES.has(currentRole)) {
     throw new ForbiddenException(
       "No se puede revocar ni degradar el rol de una cuenta administrativa o de Superadministrador.",
     );
   }
 
-  user.role = UserRole.USER;
+  if (!PROTECTED_STAFF_ROLES.has(currentRole)) {
+    user.role = UserRole.USER;
+  }
   user.membershipLevel = null;
   user.membershipStartDate = null;
   user.membershipExpiryDate = null;
@@ -163,6 +179,8 @@ export async function executeRevokeMembership(
     metadata: { adminAction: true },
   });
 
-  logger.log(`Membership admin-revoked: user=${userId} actor=${actorId}`);
+  logger.log(
+    `Membership admin-revoked: user=${sanitizeForLog(userId)} actor=${sanitizeForLog(actorId)}`,
+  );
   return { userId, role: user.role };
 }

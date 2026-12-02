@@ -109,7 +109,7 @@ export class SavingsPlanController {
     );
   }
 
-  @UseGuards(SessionGuard)
+  @UseGuards(SessionGuard, IdentityVerifiedGuard)
   @Throttle({ medium: { ttl: 60000, limit: 5 } })
   @Post("reinstatement")
   @HttpCode(HttpStatus.OK)

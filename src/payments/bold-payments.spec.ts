@@ -215,7 +215,7 @@ describe("Bold Payment Gateway Protocol & Security", () => {
       );
     });
 
-    it("accepts empty-secret Bold test webhook ONLY in non-production sandbox mode", () => {
+    it("accepts empty-secret Bold test webhook ONLY in non-production sandbox mode when explicitly opted in", () => {
       const cfg = makeConfigService({
         BOLD_ENVIRONMENT: "sandbox",
         NODE_ENV: "development",
@@ -223,10 +223,35 @@ describe("Bold Payment Gateway Protocol & Security", () => {
       const logger = makeLoggerMock();
       const rawBody = Buffer.from('{"id":"evt-test","type":"SALE_APPROVED"}');
       const emptySecretSig = signBoldBody(rawBody, "");
+      const prevFlag = process.env.BOLD_ALLOW_SANDBOX_TEST_WEBHOOK;
 
-      expect(() =>
-        verifyBoldWebhookSignatureShared(cfg, logger, rawBody, emptySecretSig),
-      ).not.toThrow();
+      try {
+        delete process.env.BOLD_ALLOW_SANDBOX_TEST_WEBHOOK;
+        expect(() =>
+          verifyBoldWebhookSignatureShared(
+            cfg,
+            logger,
+            rawBody,
+            emptySecretSig,
+          ),
+        ).toThrow(BadRequestException);
+
+        process.env.BOLD_ALLOW_SANDBOX_TEST_WEBHOOK = "true";
+        expect(() =>
+          verifyBoldWebhookSignatureShared(
+            cfg,
+            logger,
+            rawBody,
+            emptySecretSig,
+          ),
+        ).not.toThrow();
+      } finally {
+        if (prevFlag === undefined) {
+          delete process.env.BOLD_ALLOW_SANDBOX_TEST_WEBHOOK;
+        } else {
+          process.env.BOLD_ALLOW_SANDBOX_TEST_WEBHOOK = prevFlag;
+        }
+      }
     });
 
     it("rejects malformed JSON and arrays with 400 BadRequestException", () => {
@@ -262,7 +287,7 @@ describe("Bold Payment Gateway Protocol & Security", () => {
     it("reads top-level total from official Bold voucher response and approves transaction", async () => {
       const cfg = makeConfigService();
       const logger = makeLoggerMock();
-      const linkPaymentByPurpose = jest.fn().mockResolvedValue(undefined);
+      const linkPaymentByPurpose = jest.fn().mockResolvedValue(true);
       const processAlegraInvoicing = jest.fn().mockResolvedValue(undefined);
       const { kvCache } = makeKvMock();
 
@@ -299,6 +324,7 @@ describe("Bold Payment Gateway Protocol & Security", () => {
       } as unknown as TransactionDocument;
 
       const transactionModel = {
+        findOneAndUpdate: jest.fn().mockResolvedValue({ ...tx }),
         updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
       } as unknown as Model<TransactionDocument>;
 
@@ -413,6 +439,7 @@ describe("Bold Payment Gateway Protocol & Security", () => {
 
       const transactionModel = {
         findOne: jest.fn().mockResolvedValue(txDoc),
+        findOneAndUpdate: jest.fn().mockResolvedValue({ ...txDoc }),
         updateOne: jest.fn().mockResolvedValue({ modifiedCount: 0 }),
       } as unknown as Model<TransactionDocument>;
 
@@ -422,7 +449,7 @@ describe("Bold Payment Gateway Protocol & Security", () => {
         kvCache,
         logger,
         auditService,
-        linkPaymentByPurpose: jest.fn().mockResolvedValue(undefined),
+        linkPaymentByPurpose: jest.fn().mockResolvedValue(true),
         processAlegraInvoicing: jest.fn().mockResolvedValue(undefined),
       };
 
@@ -466,6 +493,7 @@ describe("Bold Payment Gateway Protocol & Security", () => {
       expect(recordEvent).toHaveBeenCalledWith(
         expect.objectContaining({
           eventType: "BOLD_APPROVED_PAYMENT_VOIDED",
+          severity: "CRITICAL",
         }),
       );
     });
@@ -491,7 +519,7 @@ describe("Bold Payment Gateway Protocol & Security", () => {
         configService: cfg,
         kvCache,
         logger,
-        linkPaymentByPurpose: jest.fn().mockResolvedValue(undefined),
+        linkPaymentByPurpose: jest.fn().mockResolvedValue(true),
         processAlegraInvoicing: jest.fn().mockResolvedValue(undefined),
         delegateMembershipWebhook,
         getMembershipPayment,

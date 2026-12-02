@@ -42,7 +42,7 @@ export class UpdateCourseProgressDto {
 
   @IsOptional()
   @IsString()
-  @IsIn(["ACTIVE", "COMPLETED", "CANCELLED"])
+  @IsIn(["ACTIVE", "COMPLETED"])
   status?: string;
 }
 
@@ -147,19 +147,34 @@ export async function fetchEnrichedCourseRoster(
 }
 
 export async function applyCourseCheckIn(
+  enrollmentModel: Model<CourseEnrollmentDocument>,
   enrollment: CourseEnrollmentDocument,
   user: GestionActor,
-) {
+): Promise<{
+  updated: CourseEnrollmentDocument | null;
+  checkedByName: string;
+}> {
   const checkedByName = getGestionActorName(user);
-
-  enrollment.attendanceConfirmed = true;
-  enrollment.attendedAt = new Date();
-  enrollment.checkedInBy = user.userId;
-  enrollment.checkedInByName = checkedByName;
+  const updateSet: Record<string, unknown> = {
+    attendanceConfirmed: true,
+    attendedAt: new Date(),
+    checkedInBy: user.userId,
+    checkedInByName: checkedByName,
+  };
   if (enrollment.status === "PENDING") {
-    enrollment.status = "ACTIVE";
+    updateSet.status = "ACTIVE";
   }
-  await enrollment.save();
 
-  return checkedByName;
+  // AUD-M06: Atomic check-in prevents concurrent duplicate check-in and CANCELLED race.
+  const updated = await enrollmentModel.findOneAndUpdate(
+    {
+      _id: enrollment._id,
+      attendanceConfirmed: { $ne: true },
+      status: { $ne: "CANCELLED" },
+    },
+    { $set: updateSet },
+    { new: true },
+  );
+
+  return { updated, checkedByName };
 }

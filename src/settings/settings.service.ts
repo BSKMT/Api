@@ -112,6 +112,7 @@ export class SettingsService {
     userId: string,
     reason?: string,
     password?: string,
+    currentToken = "",
   ) {
     const user = await this.userModel.findById(userId);
     if (!user) throw new NotFoundException("Usuario no encontrado");
@@ -147,10 +148,17 @@ export class SettingsService {
     user.accountDeletionRequested = true;
     user.accountDeletionRequestedAt = new Date();
     await user.save();
-    if (user.betterAuthId) {
+    if (user.betterAuthId?.trim()) {
       await this.kvCache
         .delete(`user:ba:${user.betterAuthId}`, true)
         .catch(() => {});
+      await this.revokeAllOtherSessions(user.betterAuthId, currentToken).catch(
+        (err: unknown) => {
+          this.logger.warn(
+            `No se pudieron revocar otras sesiones tras solicitud de eliminacion (${userId.slice(0, 8)}...): ${err instanceof Error ? err.message : String(err)}`,
+          );
+        },
+      );
     }
 
     this.logger.log(

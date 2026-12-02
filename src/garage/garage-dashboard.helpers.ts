@@ -91,14 +91,23 @@ export async function executeGetDashboard(
     eventModel,
   );
   const [maintenanceLogs, odometerLogs, dbWorkshops] = await Promise.all([
-    maintenanceModel.find({ motorcycleId: motoId }).sort({ date: -1 }).lean(),
+    maintenanceModel
+      .find({ motorcycleId: motoId })
+      .sort({ date: -1 })
+      .limit(200)
+      .lean(),
     odometerModel
       .find({ motorcycleId: motoId })
       .sort({ recordedAt: -1 })
       .limit(10)
       .lean(),
     alliedWorkshopModel
-      ? alliedWorkshopModel.find({ isActive: true }).lean().exec()
+      ? alliedWorkshopModel
+          .find({ isActive: true })
+          .select("-__v")
+          .limit(100)
+          .lean()
+          .exec()
       : Promise.resolve([]),
   ]);
 

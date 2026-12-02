@@ -183,7 +183,11 @@ export async function createBetterAuthMiddleware(auth: AuthInstance) {
           });
         }
       } catch {
-        // Proceed to authHandler if session lookup fails cleanly
+        // Fail closed: never allow a potentially otpPending session through when lookup errors
+        return res.status(503).json({
+          message:
+            "Servicio de autenticación temporalmente no disponible. Intenta de nuevo.",
+        });
       }
     }
 

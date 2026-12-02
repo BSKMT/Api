@@ -6,6 +6,8 @@ import {
   SystemPricingConfigDocument,
 } from "../schemas/system-pricing-config.schema";
 import { UpdateSystemPricingConfigDto } from "../dto/system-pricing-config.dto";
+import { sanitizeQuery } from "../../common/utils/sanitize-query.util";
+import { sanitizeForLog } from "../../common/utils/log-redact.util";
 
 export const DEFAULT_PRICING_CONFIG: Omit<SystemPricingConfig, "updatedBy"> = {
   seasonYear: 2027,
@@ -230,27 +232,35 @@ export class SystemPricingConfigService {
       ...safeDto
     } = dto as unknown as Record<string, unknown>;
 
+    const sanitizedDto = sanitizeQuery(safeDto);
+
     const updated = await this.configModel
       .findOneAndUpdate(
         { seasonYear: dto.seasonYear },
         {
           $set: {
-            ...safeDto,
+            ...sanitizedDto,
             isCurrentSeason: isCurrent,
             updatedBy: adminUserId,
           },
         },
-        { upsert: true, new: true, lean: true },
+        { upsert: true, new: true, lean: true, runValidators: true },
       )
       .exec();
 
     this.logger.log(
-      `Tarifario actualizado por admin ${adminUserId} para la temporada ${dto.seasonYear}`,
+      `Tarifario actualizado por admin ${sanitizeForLog(adminUserId)} para la temporada ${dto.seasonYear}`,
     );
 
-    // Invalidar inmediatamente la caché
-    this.cachedConfig = updated as SystemPricingConfig;
-    this.cacheExpiresAt = Date.now() + this.CACHE_TTL_MS;
+    // Actualizar la caché solo si es la temporada vigente; si coincide con la temporada cacheada, invalidarla
+    const updatedSeasonYear =
+      (updated as SystemPricingConfig | null)?.seasonYear ?? dto.seasonYear;
+    if (isCurrent) {
+      this.cachedConfig = updated as SystemPricingConfig;
+      this.cacheExpiresAt = Date.now() + this.CACHE_TTL_MS;
+    } else if (this.cachedConfig?.seasonYear === updatedSeasonYear) {
+      this.invalidateCache();
+    }
 
     return updated as SystemPricingConfig;
   }

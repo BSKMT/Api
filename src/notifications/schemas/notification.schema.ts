@@ -10,6 +10,7 @@ export enum NotificationType {
   MEMBERSHIP_PAYMENT_REJECTED = "membership_payment_rejected",
   MEMBERSHIP_EXPIRED = "membership_expired",
   MEMBERSHIP_GRACE_PERIOD = "membership_grace_period",
+  MEMBERSHIP_RENEWAL_REMINDER = "membership_renewal_reminder",
   MEMBERSHIP_REVOKED = "membership_revoked",
   PAYMENT_APPROVED = "payment_approved",
   PAYMENT_REJECTED = "payment_rejected",
@@ -68,3 +69,9 @@ export class Notification {
 }
 
 export const NotificationSchema = SchemaFactory.createForClass(Notification);
+
+NotificationSchema.index({ userId: 1, read: 1, createdAt: -1 });
+NotificationSchema.index(
+  { userId: 1, type: 1, relatedReference: 1 },
+  { sparse: true },
+);

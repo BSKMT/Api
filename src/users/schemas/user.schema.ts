@@ -159,7 +159,13 @@ export class User {
   pendingPhone?: string | null;
 
   @Prop({ type: String, default: null })
+  pendingPhoneVerificationId?: string | null;
+
+  @Prop({ type: String, default: null })
   pendingEmail?: string | null;
+
+  @Prop({ type: String, default: null })
+  pendingEmailVerificationId?: string | null;
 
   @Prop({ type: Object, default: {} })
   settings?: Record<string, unknown>;
@@ -202,6 +208,18 @@ UserSchema.index(
     partialFilterExpression: {
       identityVerified: true,
       "identityVerification.documentNumber": { $type: "string", $gt: "" },
+    },
+  },
+);
+
+// Atomic uniqueness of verified E.164 phone numbers (prevents concurrent verification races)
+UserSchema.index(
+  { phone: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      phoneVerified: true,
+      phone: { $type: "string", $gt: "" },
     },
   },
 );
@@ -275,7 +293,9 @@ UserSchema.set("toJSON", {
     const obj = ret as unknown as Record<string, unknown>;
     delete obj["betterAuthId"];
     delete obj["pendingPhone"];
+    delete obj["pendingPhoneVerificationId"];
     delete obj["pendingEmail"];
+    delete obj["pendingEmailVerificationId"];
     if (
       obj["identityVerification"] &&
       typeof obj["identityVerification"] === "object"

@@ -17,8 +17,10 @@ import {
   updateCancelledRegistration,
   createNewRegistration,
   validateConfirmationPrerequisites,
-  incrementEventRegisteredCount,
 } from "./events-registration.helpers";
+
+const CANCELLED_REGISTRATION_MSG =
+  "La inscripción fue cancelada. Debes volver a inscribirte.";
 
 export async function executeRegisterForEvent(
   eventModel: Model<EventDocument>,
@@ -90,6 +92,11 @@ export async function executeConfirmRegistration(
     return registration;
   }
 
+  // AUD-H01: Block CANCELLED -> CONFIRMED resurrection and refund-loop abuse.
+  if (registration.status === "CANCELLED") {
+    throw new BadRequestException(CANCELLED_REGISTRATION_MSG);
+  }
+
   validateConfirmationPrerequisites(registration);
 
   // M-02: Verify event is published and has not ended before confirming registration.
@@ -114,33 +121,19 @@ export async function executeConfirmRegistration(
     );
   }
 
-  const prevStatus = registration.status;
-  if (prevStatus === "CANCELLED") {
-    try {
-      await incrementEventRegisteredCount(eventModel, eventSlug, event);
-    } catch {
-      throw new BadRequestException(
-        "El evento ha alcanzado su capacidad máxima",
-      );
-    }
-  }
-
-  // Atomic transition to avoid double-confirmation / concurrent seat increment races.
+  // Atomic PENDING -> CONFIRMED transition to avoid double-confirmation / cancel races.
   const saved = await eventRegistrationModel.findOneAndUpdate(
-    { _id: registration._id, status: prevStatus },
+    { _id: registration._id, status: "PENDING" },
     { $set: { status: "CONFIRMED", confirmedAt: new Date() } },
     { new: true },
   );
   if (!saved) {
-    if (prevStatus === "CANCELLED") {
-      await eventModel.updateOne(
-        { slug: eventSlug, registeredCount: { $gt: 0 } },
-        { $inc: { registeredCount: -1 } },
-      );
-    }
     const latest = await eventRegistrationModel.findById(registration._id);
     if (latest?.status === "CONFIRMED") {
       return latest;
+    }
+    if (latest?.status === "CANCELLED") {
+      throw new BadRequestException(CANCELLED_REGISTRATION_MSG);
     }
     throw new ConflictException(
       "El estado de la inscripción cambió concurrentemente. Intenta de nuevo.",
@@ -158,17 +151,27 @@ export async function executeAcceptWaiver(
   clientIp?: string,
   logger?: Logger,
 ): Promise<EventRegistrationDocument> {
+  // AUD-H01: Reject CANCELLED registrations atomically.
   const registration = await eventRegistrationModel.findOneAndUpdate(
-    { userId, eventSlug },
+    { userId, eventSlug, status: { $ne: "CANCELLED" } },
     {
-      waiverAccepted: true,
-      waiverAcceptedAt: new Date(),
-      waiverAcceptedIp: clientIp ?? null,
+      $set: {
+        waiverAccepted: true,
+        waiverAcceptedAt: new Date(),
+        waiverAcceptedIp: clientIp ?? null,
+      },
     },
     { new: true },
   );
 
   if (!registration) {
+    const existing = await eventRegistrationModel
+      .findOne({ userId, eventSlug })
+      .select("status")
+      .lean();
+    if (existing?.status === "CANCELLED") {
+      throw new BadRequestException(CANCELLED_REGISTRATION_MSG);
+    }
     throw new NotFoundException("Registro no encontrado");
   }
 
@@ -190,20 +193,52 @@ export async function executeSubmitCompanionData(
   if (!existing) {
     throw new NotFoundException("Registro no encontrado");
   }
-  if (existing.status === "CONFIRMED" && existing.companionData) {
+  // AUD-H01: Reject CANCELLED registrations.
+  if (existing.status === "CANCELLED") {
+    throw new BadRequestException(CANCELLED_REGISTRATION_MSG);
+  }
+  // AUD-H09: Companion data may only be attached to pending with-companion registrations.
+  if (existing.attendanceMode !== "with-companion") {
     throw new BadRequestException(
-      "El acompañante ya fue registrado en una inscripción confirmada. Cancela y vuelve a inscribirte para cambiarlo.",
+      "Esta inscripción no incluye acompañante. Cancela y regístrate nuevamente con acompañante.",
+    );
+  }
+  if (existing.status === "CONFIRMED") {
+    throw new BadRequestException(
+      "No se puede modificar el acompañante de una inscripción confirmada. Cancela y vuelve a inscribirte para cambiarlo.",
     );
   }
 
+  const sanitizedCompanion: NonNullable<
+    EventRegistrationDocument["companionData"]
+  > = {
+    fullName: dto.fullName.trim(),
+    documentId: dto.documentId.trim(),
+    phone: dto.phone.trim(),
+    email: dto.email.trim().toLowerCase(),
+    ...(dto.relationship?.trim()
+      ? { relationship: dto.relationship.trim() }
+      : {}),
+  };
+
   const registration = await eventRegistrationModel.findOneAndUpdate(
-    { userId, eventSlug },
-    { companionData: dto },
+    {
+      _id: existing._id,
+      status: "PENDING",
+      attendanceMode: "with-companion",
+    },
+    { $set: { companionData: sanitizedCompanion } },
     { new: true },
   );
 
+  if (!registration) {
+    throw new ConflictException(
+      "El estado de la inscripción cambió concurrentemente. Intenta de nuevo.",
+    );
+  }
+
   logger.log(`Companion data submitted: user=${userId} event=${eventSlug}`);
-  return registration as EventRegistrationDocument;
+  return registration;
 }
 
 export async function executeLinkPayment(
@@ -215,12 +250,19 @@ export async function executeLinkPayment(
   logger: Logger,
 ): Promise<EventRegistrationDocument> {
   const registration = await eventRegistrationModel.findOneAndUpdate(
-    { userId, eventSlug },
-    { transactionReference, paymentConfirmed: true },
+    { userId, eventSlug, status: { $ne: "CANCELLED" } },
+    { $set: { transactionReference, paymentConfirmed: true } },
     { new: true },
   );
 
   if (!registration) {
+    const existing = await eventRegistrationModel
+      .findOne({ userId, eventSlug })
+      .select("status")
+      .lean();
+    if (existing?.status === "CANCELLED") {
+      throw new BadRequestException(CANCELLED_REGISTRATION_MSG);
+    }
     throw new NotFoundException("Registro no encontrado");
   }
 

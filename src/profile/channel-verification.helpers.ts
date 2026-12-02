@@ -89,17 +89,17 @@ export class ChannelThrottleStore {
   }
 }
 
-export function handleVerifyCheckResult(
+export async function handleVerifyCheckResult(
   result: {
     success: boolean;
     reason?: string | null;
     attemptsRemaining?: number | null;
   },
   onExhausted: () => Promise<void> | void,
-) {
+): Promise<void> {
   if (!result.success) {
     if (result.reason === "expired" || result.reason === "attempts_exhausted") {
-      void onExhausted();
+      await onExhausted();
       throw new HttpException(
         "El codigo ha expirado o se agotaron los intentos. Solicita uno nuevo.",
         HttpStatus.GONE,
@@ -116,13 +116,18 @@ export async function updateBetterAuthEmail(
   normalizedEmail: string,
   logger: Logger,
 ): Promise<void> {
+  if (!betterAuthId?.trim()) {
+    throw new BadRequestException(
+      "No se pudo actualizar el correo: cuenta sin identificador de autenticación.",
+    );
+  }
   try {
     const db = getMongoDb();
     const idFilters: Record<string, unknown>[] = [{ id: betterAuthId }];
-    if (betterAuthId && ObjectId.isValid(betterAuthId)) {
+    if (ObjectId.isValid(betterAuthId)) {
       idFilters.push({ _id: new ObjectId(betterAuthId) });
     }
-    await db.collection("user").updateOne(
+    const res = await db.collection("user").updateOne(
       { $or: idFilters },
       {
         $set: {
@@ -132,7 +137,16 @@ export async function updateBetterAuthEmail(
         },
       },
     );
+    if (!res || res.matchedCount < 1) {
+      logger.error(
+        `verifyEmailChange: Better Auth user not found for betterAuthId=${sanitizeForLog(betterAuthId)}`,
+      );
+      throw new BadRequestException(
+        "No se pudo sincronizar el cambio de correo con el servicio de autenticación.",
+      );
+    }
   } catch (err: unknown) {
+    if (err instanceof BadRequestException) throw err;
     logger.error(
       `verifyEmailChange: Failed to update Better Auth user: ${sanitizeForLog(
         err instanceof Error ? err.message : String(err),

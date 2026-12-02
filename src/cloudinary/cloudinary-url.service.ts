@@ -6,6 +6,7 @@ import {
 import { ConfigService } from "@nestjs/config";
 import { UploadApiResponse, v2 as CloudinaryType } from "cloudinary";
 import { CLOUDINARY } from "./cloudinary.constants";
+import { sanitizeClientTags, sanitizeFolder } from "./cloudinary.utils";
 import type {
   CloudinaryUploadResult,
   UploadOptions,
@@ -13,6 +14,10 @@ import type {
   UploadSignatureResult,
   PublicConfigResult,
 } from "./cloudinary.types";
+
+const SIGNED_ALLOWED_FORMATS = "jpg,jpeg,png,webp,avif,gif";
+const SAFE_USER_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
+const STRICT_PUBLIC_ID_PATTERN = /^bskmt\/[a-zA-Z0-9/_-]{1,200}$/;
 
 export function mapCloudinaryUploadResponse(
   result: UploadApiResponse,
@@ -66,6 +71,7 @@ export class CloudinaryUrlService {
 
   generateUploadSignature(
     paramsToSign: Record<string, unknown> = {},
+    userId?: string,
   ): UploadSignatureResult {
     const apiSecret =
       this.configService.get<string>("CLOUDINARY_API_SECRET") ||
@@ -83,22 +89,55 @@ export class CloudinaryUrlService {
       );
     }
 
-    const safeParams: Record<string, unknown> = {};
+    const folderCategory = sanitizeFolder(
+      typeof paramsToSign.folder === "string" ? paramsToSign.folder : undefined,
+    );
+    const folder = `bskmt/${folderCategory}`;
+
+    const cleanTags = sanitizeClientTags(
+      typeof paramsToSign.tags === "string" || Array.isArray(paramsToSign.tags)
+        ? (paramsToSign.tags as string | string[])
+        : undefined,
+    );
+    if (cleanTags.length === 0) {
+      cleanTags.push("bskmt");
+    }
+
+    const safeUserId =
+      typeof userId === "string" && SAFE_USER_ID_PATTERN.test(userId.trim())
+        ? userId.trim()
+        : undefined;
+    if (safeUserId) {
+      cleanTags.push(`user_${safeUserId}`);
+    }
+
+    const tags = cleanTags.join(",");
+    const context = safeUserId
+      ? `bsk_module=${folderCategory}|bsk_user_id=${safeUserId}`
+      : `bsk_module=${folderCategory}`;
+
+    const safeParams: Record<string, string> = {
+      folder,
+      allowed_formats: SIGNED_ALLOWED_FORMATS,
+      overwrite: "false",
+      unique_filename: "true",
+      tags,
+      context,
+    };
+
     if (
-      typeof paramsToSign.folder === "string" &&
-      /^[a-zA-Z0-9/_-]+$/.test(paramsToSign.folder) &&
-      !paramsToSign.folder.includes("..")
+      typeof paramsToSign.public_id === "string" &&
+      /^[a-zA-Z0-9_-]{1,100}$/.test(paramsToSign.public_id)
     ) {
-      safeParams.folder = paramsToSign.folder.startsWith("bskmt/")
-        ? paramsToSign.folder
-        : `bskmt/${paramsToSign.folder}`;
-    } else {
-      safeParams.folder = "bskmt/general";
+      safeParams.public_id = paramsToSign.public_id;
     }
-    if (typeof paramsToSign.tags === "string") {
-      safeParams.tags = paramsToSign.tags;
+
+    const configuredPreset = this.configService
+      .get<string>("CLOUDINARY_UPLOAD_PRESET")
+      ?.trim();
+    if (configuredPreset) {
+      safeParams.upload_preset = configuredPreset;
     }
-    safeParams.overwrite = "false";
 
     const timestamp = Math.round(Date.now() / 1000);
     const signature = this.cloudinary.utils.api_sign_request(
@@ -111,7 +150,15 @@ export class CloudinaryUrlService {
       timestamp,
       apiKey,
       cloudName,
-      overwrite: safeParams.overwrite as string,
+      folder,
+      overwrite: safeParams.overwrite,
+      allowed_formats: safeParams.allowed_formats,
+      unique_filename: safeParams.unique_filename,
+      tags: safeParams.tags,
+      context: safeParams.context,
+      ...(safeParams.upload_preset
+        ? { upload_preset: safeParams.upload_preset }
+        : {}),
     };
   }
 
@@ -119,31 +166,69 @@ export class CloudinaryUrlService {
     publicIdOrUrl: string,
     options?: OptimizedUrlOptions,
   ): string {
-    if (!publicIdOrUrl) return "";
+    if (typeof publicIdOrUrl !== "string") return "";
+    const trimmed = publicIdOrUrl.trim();
+    if (!trimmed) return "";
 
-    if (publicIdOrUrl.startsWith("http")) {
+    let publicId = trimmed;
+    // Case-insensitive scheme check rejects HTTP://, javascript:, data:, etc.
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+      let parsed: URL;
       try {
-        const parsed = new URL(publicIdOrUrl);
-        if (
-          parsed.protocol !== "https:" ||
-          !(
-            parsed.hostname === "res.cloudinary.com" ||
-            parsed.hostname.endsWith(".cloudinary.com")
-          )
-        ) {
-          return "";
-        }
+        parsed = new URL(trimmed);
       } catch {
         return "";
       }
+      if (
+        parsed.protocol !== "https:" ||
+        parsed.username ||
+        parsed.password ||
+        !(
+          parsed.hostname === "res.cloudinary.com" ||
+          parsed.hostname.endsWith(".cloudinary.com")
+        )
+      ) {
+        return "";
+      }
+
+      const configuredCloudName = (
+        this.configService.get<string>("CLOUDINARY_CLOUD_NAME") ||
+        this.cloudinary.config().cloud_name ||
+        ""
+      ).trim();
+
+      let decodedPath: string;
+      try {
+        decodedPath = decodeURIComponent(parsed.pathname);
+      } catch {
+        return "";
+      }
+
+      if (
+        configuredCloudName &&
+        !decodedPath.startsWith(`/${configuredCloudName}/image/upload/`)
+      ) {
+        return "";
+      }
+
+      const uploadMatch =
+        /^\/[a-zA-Z0-9_-]+\/image\/upload\/(?:[^/]+\/)*?(?:v\d+\/)?(bskmt\/[a-zA-Z0-9/_-]{1,200})(?:\.[a-zA-Z0-9]{1,8})?$/.exec(
+          decodedPath,
+        );
+      if (!uploadMatch) {
+        return "";
+      }
+      publicId = uploadMatch[1];
+    } else {
+      publicId = trimmed.replace(/^\/+/, "").replace(/\.[a-zA-Z0-9]{1,8}$/, "");
     }
 
-    let publicId = publicIdOrUrl;
-    const uploadMatch = /\/upload\/(?:v\d+\/)?(.+?)(?:\.[a-zA-Z0-9]+)?$/.exec(
-      publicIdOrUrl,
-    );
-    if (uploadMatch) {
-      publicId = uploadMatch[1];
+    if (
+      !STRICT_PUBLIC_ID_PATTERN.test(publicId) ||
+      publicId.includes("..") ||
+      publicId.includes("//")
+    ) {
+      return "";
     }
 
     const transformation: Record<string, unknown> = {

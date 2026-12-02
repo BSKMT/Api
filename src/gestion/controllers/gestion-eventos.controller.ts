@@ -31,12 +31,13 @@ import {
   EventRegistrationDocument,
 } from "../../events/schemas/event-registration.schema";
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe";
-import { buildCheckInOrClauses } from "../services/gestion-checkin.helpers";
+import { buildCheckInFilter } from "../services/gestion-checkin.helpers";
 import {
   fetchEnrichedEventRegistrations,
   validateEventCheckInPrerequisites,
   applyEventCheckIn,
   authorizeEventCoordinator,
+  isEventLeaderOrAdmin,
 } from "../services/gestion-eventos.helpers";
 import { processEventScanCheckIn } from "../services/gestion-eventos-scan.helpers";
 import type { GestionActor } from "../services/gestion-cursos.helpers";
@@ -77,9 +78,13 @@ export class GestionEventosController {
   ) {}
 
   @Get("events")
-  async listEvents() {
+  async listEvents(@Req() req: AuthenticatedGestionRequest) {
+    // AUD-L02: Scope event listing to coordinatorId for non-leader gestores.
+    const filter = isEventLeaderOrAdmin(req.user)
+      ? {}
+      : { coordinatorId: req.user.userId };
     const events = await this.eventModel
-      .find()
+      .find(filter)
       .select(
         "_id slug title date endDate location meetingPoint meetingTime departureTime registeredCount maxCapacity coordinatorId coordinatorName coordinatorEmail status",
       )
@@ -111,8 +116,8 @@ export class GestionEventosController {
     @Req() req: AuthenticatedGestionRequest,
     @Body() dto: ScanEventCheckInDto,
   ) {
-    const orClauses = buildCheckInOrClauses(dto.codeOrQr);
-    const reg = await this.registrationModel.findOne({ $or: orClauses });
+    const checkInFilter = buildCheckInFilter(dto.codeOrQr, "EVENT");
+    const reg = await this.registrationModel.findOne(checkInFilter);
     if (!reg) {
       throw new NotFoundException(
         "No se encontró ninguna inscripción con este código o QR.",
@@ -130,13 +135,15 @@ export class GestionEventosController {
       );
     }
 
+    // AUD-M06: Authorize coordinator BEFORE checking eventId mismatch to prevent cross-event title oracle.
+    authorizeEventCoordinator(event, req.user);
+
     if (dto.eventId && String(event._id) !== String(dto.eventId)) {
       throw new BadRequestException(
         `Este ticket pertenece al evento "${event.title}", no al evento seleccionado.`,
       );
     }
 
-    authorizeEventCoordinator(event, req.user);
     validateEventCheckInPrerequisites(event, reg);
 
     const userDoc = await this.userModel
@@ -144,7 +151,12 @@ export class GestionEventosController {
       .select("email profile contractorInfo")
       .lean();
 
-    return processEventScanCheckIn(reg, userDoc, req.user);
+    return processEventScanCheckIn(
+      this.registrationModel,
+      reg,
+      userDoc,
+      req.user,
+    );
   }
 
   @Post("check-in/:id")
@@ -171,12 +183,31 @@ export class GestionEventosController {
 
     authorizeEventCoordinator(event, req.user);
     validateEventCheckInPrerequisites(event, reg);
-    await applyEventCheckIn(reg, req.user);
+    const { updated } = await applyEventCheckIn(
+      this.registrationModel,
+      reg,
+      req.user,
+    );
+    if (!updated) {
+      const latest = await this.registrationModel.findById(reg._id);
+      if (latest?.status === "CANCELLED") {
+        throw new BadRequestException(
+          "No se puede confirmar asistencia de una inscripción cancelada.",
+        );
+      }
+      return {
+        success: false,
+        alreadyCheckedIn: true,
+        message: "La asistencia de este piloto ya fue confirmada previamente.",
+        registration: latest ?? reg,
+      };
+    }
 
     return {
       success: true,
+      alreadyCheckedIn: false,
       message: "Piloto registrado y asistencia confirmada en campo.",
-      registration: reg,
+      registration: updated,
     };
   }
 }

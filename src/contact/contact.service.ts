@@ -1,4 +1,10 @@
-import { Injectable, Logger, BadRequestException } from "@nestjs/common";
+import {
+  Injectable,
+  Logger,
+  BadRequestException,
+  HttpException,
+  HttpStatus,
+} from "@nestjs/common";
 import { BirdEmailService } from "../bird/bird-email.service";
 import { TicketsService } from "../tickets/tickets.service";
 import {
@@ -9,6 +15,9 @@ import {
 import { ContactDto } from "./dto/contact.dto";
 import { maskEmail, sanitizeForLog } from "../common/utils/log-redact.util";
 import { verifyTurnstileToken } from "../common/utils/turnstile.util";
+
+const CONTACT_EMAIL_COOLDOWN_WINDOW_MS = 15 * 60 * 1000;
+const CONTACT_EMAIL_MAX_TICKETS_PER_WINDOW = 2;
 
 /**
  * ContactService - Orquesta el registro de solicitudes de servicio al cliente
@@ -61,6 +70,21 @@ export class ContactService {
   }> {
     if (!edgeTurnstileVerified) {
       await verifyTurnstileToken(dto.captchaToken, clientIp, this.logger);
+    }
+
+    const recentTicketsForEmail =
+      await this.ticketsService.countRecentWebContactTickets(
+        dto.email,
+        CONTACT_EMAIL_COOLDOWN_WINDOW_MS,
+      );
+    if (recentTicketsForEmail >= CONTACT_EMAIL_MAX_TICKETS_PER_WINDOW) {
+      this.logger.warn(
+        `Per-email contact cooldown hit for ${maskEmail(dto.email)} (${recentTicketsForEmail} tickets in 15m)`,
+      );
+      throw new HttpException(
+        "Has enviado demasiadas solicitudes recientemente. Por favor espera 15 minutos antes de intentar nuevamente.",
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
     }
 
     let ticketNumber: string | undefined;

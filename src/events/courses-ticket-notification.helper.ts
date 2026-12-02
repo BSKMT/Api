@@ -6,27 +6,58 @@ import type { CourseDocument } from "./schemas/course.schema";
 import type { UserDocument } from "../users/schemas/user.schema";
 import type { BirdEmailService } from "../bird/bird-email.service";
 import { generateTicketPdf } from "./tickets/ticket-pdf.generator";
-import { buildQrTicketPayload } from "./events-checkin.helpers";
+import {
+  buildQrTicketPayload,
+  isSignedQrPayload,
+} from "./events-checkin.helpers";
 import { deriveRecipientName } from "./events-ticket-common.helper";
+
+async function releaseCourseEmailClaim(
+  courseEnrollmentModel: Model<CourseEnrollmentDocument>,
+  enrollmentId: CourseEnrollmentDocument["_id"],
+): Promise<void> {
+  await courseEnrollmentModel
+    .updateOne(
+      { _id: enrollmentId },
+      { $set: { confirmationEmailSent: false, confirmationEmailSentAt: null } },
+    )
+    .exec();
+}
 
 export async function dispatchConfirmedCourseTicketNotification(
   enrollment: CourseEnrollmentDocument,
   course: CourseDocument,
+  courseEnrollmentModel: Model<CourseEnrollmentDocument>,
   userModel: Model<UserDocument>,
   birdEmailService: BirdEmailService,
   panelBaseUrl: string,
   logger: Logger,
 ): Promise<void> {
-  // Idempotencia: evitar envíos duplicados
-  if (enrollment.confirmationEmailSent) {
+  // AUD-L03: Atomically claim email dispatch so concurrent calls never double-send or overwrite via stale .save().
+  const claimed = await courseEnrollmentModel.findOneAndUpdate(
+    {
+      _id: enrollment._id,
+      status: { $in: ["ACTIVE", "COMPLETED"] },
+      confirmationEmailSent: { $ne: true },
+    },
+    {
+      $set: {
+        confirmationEmailSent: true,
+        confirmationEmailSentAt: new Date(),
+      },
+    },
+    { new: true },
+  );
+  if (!claimed) {
     return;
   }
 
   try {
-    const user = await userModel.findById(enrollment.userId).lean();
+    const user = await userModel.findById(claimed.userId).lean();
     if (!user?.email) {
+      await releaseCourseEmailClaim(courseEnrollmentModel, claimed._id);
       logger.warn(
-        `No se pudo enviar notificación de ticket de curso: usuario ${enrollment.userId} sin correo registrado.`,
+        `No se pudo enviar notificación de ticket de curso: usuario ${claimed.userId} sin correo registrado.`,
       );
       return;
     }
@@ -37,17 +68,18 @@ export async function dispatchConfirmedCourseTicketNotification(
     );
 
     const checkInCode =
-      enrollment.checkInCode ||
-      `CRS-${String(enrollment._id).slice(-8).toUpperCase()}`;
+      claimed.checkInCode ||
+      `CRS-${String(claimed._id).slice(-8).toUpperCase()}`;
 
     const qrPayload =
-      enrollment.qrCodeData ||
-      buildQrTicketPayload("COURSE", {
-        registrationId: String(enrollment._id),
-        slug: course.slug,
-        checkInCode,
-        userId: enrollment.userId,
-      });
+      claimed.qrCodeData && isSignedQrPayload(claimed.qrCodeData)
+        ? claimed.qrCodeData
+        : buildQrTicketPayload("COURSE", {
+            registrationId: String(claimed._id),
+            slug: course.slug,
+            checkInCode,
+            userId: claimed.userId,
+          });
 
     // 1. Generar DataURL de QR
     const qrDataUrl = await QRCode.toDataURL(qrPayload, {
@@ -125,14 +157,16 @@ export async function dispatchConfirmedCourseTicketNotification(
     });
 
     if (sent) {
-      enrollment.confirmationEmailSent = true;
-      enrollment.confirmationEmailSentAt = new Date();
-      await enrollment.save();
       logger.log(
         `Notificación y ticket de curso ${course.slug} enviados exitosamente a ${user.email} (código ${checkInCode})`,
       );
+    } else {
+      await releaseCourseEmailClaim(courseEnrollmentModel, claimed._id);
     }
   } catch (err) {
+    await releaseCourseEmailClaim(courseEnrollmentModel, claimed._id).catch(
+      () => {},
+    );
     logger.error(
       `Fallo inesperado despachando notificación de ticket de curso ${course.slug}: ${
         err instanceof Error ? err.message : String(err)

@@ -74,12 +74,16 @@ export class PaymentsService {
   ) {}
 
   async createPayment(userId: string, dto: CreatePaymentDto) {
+    const assertNoPending = (uId: string, pur: string, slug: string) =>
+      this.assertNoPendingForPurpose(uId, pur, slug);
+
     if (ARPHA_TIERS.has(dto.tier)) {
       return createArphaPaymentHelper(
         {
           transactionModel: this.transactionModel,
           configService: this.configService,
           arphaService: this.arphaService,
+          assertNoPendingForPurpose: assertNoPending,
           logger: this.logger,
         },
         userId,
@@ -93,8 +97,7 @@ export class PaymentsService {
       eventsService: this.eventsService,
       usersService: this.usersService,
       logger: this.logger,
-      assertNoPendingForPurpose: (uId: string, pur: string, slug: string) =>
-        this.assertNoPendingForPurpose(uId, pur, slug),
+      assertNoPendingForPurpose: assertNoPending,
       linkPaymentByPurpose: (t: TransactionDocument) =>
         this.linkPaymentByPurpose(t),
       processAlegraInvoicing: (t: TransactionDocument) =>
@@ -105,13 +108,14 @@ export class PaymentsService {
       return createCoursePaymentHelper(eventCourseDeps, userId, dto);
     }
 
-    if (SHOP_TIERS.has(dto.tier) || dto.productSlug || dto.relatedReference) {
+    if (SHOP_TIERS.has(dto.tier)) {
       return createShopPaymentHelper(
         {
           transactionModel: this.transactionModel,
           configService: this.configService,
           logger: this.logger,
           shopService: this.shopService,
+          assertNoPendingForPurpose: assertNoPending,
           processAlegraInvoicing: (t: TransactionDocument) =>
             this.processAlegraInvoicing(t),
         },
@@ -129,42 +133,38 @@ export class PaymentsService {
 
   /**
    * handleWebhookBatch - Procesa en lote eventos de webhooks provenientes
-   * del amortiguador perimetral de Cloudflare Queues (bskmt-webhooks-queue).
+   * del amortiguador perimetral de Cloudflare Queues (bskmt-webhooks-queue)
+   * de forma estrictamente secuencial para preservar el orden causal
+   * (ej. SALE_APPROVED antes de VOID_APPROVED).
    */
   async handleWebhookBatch(
     items: Array<{ id: string; body: { rawBody: string; signature: string } }>,
   ): Promise<{ processed: number; failed: number; failedIds: string[] }> {
-    const results = await Promise.allSettled(
-      items.map(async (item) => {
-        if (!item?.body?.rawBody || !item?.body?.signature) {
-          throw new BadRequestException(`Invalid item payload for ${item?.id}`);
-        }
-        const rawBuf = Buffer.from(item.body.rawBody, "utf-8");
-        return handleWebhookHelper(
-          this.getStatusDeps(),
-          rawBuf,
-          item.body.signature,
-        );
-      }),
-    );
-
     let processed = 0;
     let failed = 0;
     const failedIds: string[] = [];
 
-    for (let i = 0; i < results.length; i++) {
-      const res = results[i];
-      if (res.status === "fulfilled") {
+    for (const item of items) {
+      try {
+        if (!item?.body?.rawBody || !item?.body?.signature) {
+          throw new BadRequestException(`Invalid item payload for ${item?.id}`);
+        }
+        const rawBuf = Buffer.from(item.body.rawBody, "utf-8");
+        await handleWebhookHelper(
+          this.getStatusDeps(),
+          rawBuf,
+          item.body.signature,
+        );
         processed++;
-      } else {
+      } catch (err: unknown) {
         failed++;
-        const itemId = items[i]?.id;
+        const itemId = item?.id;
         // Only mark transient (non-400) errors as retryable so invalid signatures don't poison the queue
-        if (itemId && !(res.reason instanceof BadRequestException)) {
+        if (itemId && !(err instanceof BadRequestException)) {
           failedIds.push(itemId);
         }
         this.logger.error(
-          `Failed to process batched webhook ${itemId}: ${res.reason instanceof Error ? res.reason.message : String(res.reason)}`,
+          `Failed to process batched webhook ${itemId}: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }
@@ -289,13 +289,14 @@ export class PaymentsService {
 
   private async linkPaymentByPurpose(
     transaction: TransactionDocument,
-  ): Promise<void> {
+  ): Promise<boolean> {
     return linkPaymentByPurposeHelper(
       {
         shopService: this.shopService,
         arphaService: this.arphaService,
         eventsService: this.eventsService,
         logger: this.logger,
+        auditService: this.auditService,
       },
       transaction,
     );

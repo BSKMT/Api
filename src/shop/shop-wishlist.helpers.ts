@@ -1,6 +1,6 @@
 import { ConflictException, NotFoundException } from "@nestjs/common";
 import { Model } from "mongoose";
-import type { ProductDocument } from "./schemas/product.schema";
+import { ProductDocument, ProductStatus } from "./schemas/product.schema";
 import type { WishlistItemDocument } from "./schemas/wishlist-item.schema";
 
 export async function executeAddToWishlist(
@@ -9,7 +9,11 @@ export async function executeAddToWishlist(
   userId: string,
   productSlug: string,
 ): Promise<WishlistItemDocument> {
-  const product = await productModel.findOne({ slug: productSlug });
+  // MED-05: Only allow PUBLISHED products in wishlist (prevents draft enumeration).
+  const product = await productModel.findOne({
+    slug: productSlug,
+    status: ProductStatus.PUBLISHED,
+  });
   if (!product) {
     throw new NotFoundException("Producto no encontrado");
   }
@@ -24,7 +28,18 @@ export async function executeAddToWishlist(
   }
 
   const item = new wishlistModel({ userId, productSlug });
-  return item.save();
+  try {
+    return await item.save();
+  } catch (err: unknown) {
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      (err as { code?: number }).code === 11000
+    ) {
+      throw new ConflictException("El producto ya está en tu lista de deseos");
+    }
+    throw err;
+  }
 }
 
 export async function executeRemoveFromWishlist(

@@ -16,6 +16,7 @@ import {
   maskReference,
   maskUserId,
 } from "../common/utils/log-redact.util";
+import { BOLD_MIN_AMOUNT_COP } from "../payments/bold.helpers";
 
 export interface MembershipPaymentContext {
   installmentNumber: number;
@@ -68,12 +69,19 @@ export async function applyCreditIfRequested(
   );
   const remainingAmount = totalAmount - creditUsedAmount;
 
-  // A-3: Use atomic $inc with optimistic locking on expectedUsedAmount
+  if (remainingAmount !== 0 && remainingAmount < BOLD_MIN_AMOUNT_COP) {
+    throw new BadRequestException(
+      `El saldo restante tras aplicar crédito debe ser $0 o al menos $${BOLD_MIN_AMOUNT_COP.toLocaleString("es-CO")} COP para pagar con Bold.`,
+    );
+  }
+
+  // A-3: Use atomic $inc with optimistic locking on expectedUsedAmount and CreditType guard
   const updated =
     await deps.usersService.incrementPartialPaymentCreditUsedAmount(
       userId,
       creditUsedAmount,
       credit.usedAmount,
+      CreditType.MEMBERSHIP,
     );
   if (!updated) {
     throw new ConflictException(
@@ -84,19 +92,26 @@ export async function applyCreditIfRequested(
   const timestamp = Date.now();
   const shortUserId = userId.slice(-8);
   const creditRef = `CRU-${shortUserId}-${timestamp}-${crypto.randomBytes(4).toString("hex")}`;
-  await deps.creditTransactionModel.create({
-    userId,
-    reference: creditRef,
-    transactionType: CreditTransactionType.CREDIT_USED,
-    creditSource: CreditSource.MEMBERSHIP,
-    amount: creditUsedAmount,
-    description: `Crédito aplicado a ${isRenewal ? "renovación" : "nueva"} membresía — cuota ${installmentNumber}/${installmentTotal}`,
-    metadata: {
-      membershipPaymentPlan: dto.paymentPlan,
-      installmentNumber,
-      isRenewal,
-    },
-  });
+  try {
+    await deps.creditTransactionModel.create({
+      userId,
+      reference: creditRef,
+      transactionType: CreditTransactionType.CREDIT_USED,
+      creditSource: CreditSource.MEMBERSHIP,
+      amount: creditUsedAmount,
+      description: `Crédito aplicado a ${isRenewal ? "renovación" : "nueva"} membresía — cuota ${installmentNumber}/${installmentTotal}`,
+      metadata: {
+        membershipPaymentPlan: dto.paymentPlan,
+        installmentNumber,
+        isRenewal,
+      },
+    });
+  } catch (err) {
+    await deps.usersService
+      .revertPartialPaymentCredit(userId, creditUsedAmount)
+      .catch(() => {});
+    throw err;
+  }
 
   deps.logger.log(
     `Credit applied to membership: user=${maskUserId(userId)} creditAmount=${maskAmount(creditUsedAmount)} remaining=${maskAmount(remainingAmount)}`,

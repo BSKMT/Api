@@ -14,6 +14,7 @@ export interface AuthenticatedRequest extends Request {
     userId?: string;
     role?: string;
     subrol?: string | null;
+    adminPermissions?: string[];
     authPortal?: string;
   };
 }
@@ -27,18 +28,38 @@ export const RESTRICTED_CATALOG_FOLDERS: readonly CloudinaryFolder[] = [
   "courses",
   "documents",
   "arpha",
+  "general",
 ];
 
+const PDF_ALLOWED_FOLDERS: readonly CloudinaryFolder[] = [
+  "documents",
+  "courses",
+  "events",
+  "arpha",
+  "general",
+];
+
+const MAX_CLIENT_TAGS = 10;
+const MAX_TAG_LENGTH = 40;
+const SAFE_USER_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
+
 export function sanitizeFolder(folder?: string): CloudinaryFolder {
-  if (!folder) return "general";
-  let cleaned = folder.trim().toLowerCase();
-  if (cleaned.startsWith("bskmt/")) {
-    cleaned = cleaned.slice(6);
+  if (folder === undefined || folder === null) return "general";
+  if (typeof folder !== "string") {
+    throw new BadRequestException("Carpeta de destino inválida.");
   }
-  cleaned = cleaned.replace(/[^a-z0-9_-]/g, "");
-  return (ALLOWED_CLOUDINARY_FOLDERS as readonly string[]).includes(cleaned)
-    ? (cleaned as CloudinaryFolder)
-    : "general";
+  const trimmed = folder.trim().toLowerCase();
+  if (!trimmed) return "general";
+  const cleaned = trimmed.startsWith("bskmt/") ? trimmed.slice(6) : trimmed;
+  if (
+    !/^[a-z0-9_-]+$/.test(cleaned) ||
+    !(ALLOWED_CLOUDINARY_FOLDERS as readonly string[]).includes(cleaned)
+  ) {
+    throw new BadRequestException(
+      "Carpeta de destino inválida o no permitida.",
+    );
+  }
+  return cleaned as CloudinaryFolder;
 }
 
 export const STAFF_ROLES: readonly string[] = [
@@ -160,30 +181,72 @@ export function assertFolderAccess(
   }
 }
 
+export function assertPdfAllowedForFolder(
+  folder: CloudinaryFolder,
+  mimetype: string | undefined,
+  user?: { role?: string; subrol?: string | null; authPortal?: string },
+): void {
+  if (mimetype?.toLowerCase().trim() !== "application/pdf") {
+    return;
+  }
+  if (
+    !PDF_ALLOWED_FOLDERS.includes(folder) ||
+    !isStaffUser(user?.role, user?.subrol, user?.authPortal)
+  ) {
+    throw new ForbiddenException(
+      "La carga de documentos PDF está restringida a personal autorizado en carpetas de documentos.",
+    );
+  }
+}
+
+export function sanitizeClientTags(rawTags?: string | string[]): string[] {
+  let candidates: string[] = [];
+  if (Array.isArray(rawTags)) {
+    candidates = rawTags.filter((t): t is string => typeof t === "string");
+  } else if (typeof rawTags === "string" && rawTags.trim()) {
+    candidates = rawTags.split(",");
+  }
+
+  const sanitized: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of candidates) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > MAX_TAG_LENGTH) continue;
+    if (!/^[a-zA-Z0-9_-]+$/.test(trimmed)) continue;
+    const lower = trimmed.toLowerCase();
+    // Prevent clients from spoofing server-controlled ownership/system tags
+    if (lower.startsWith("user_") || lower.startsWith("bsk_")) continue;
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      sanitized.push(trimmed);
+      if (sanitized.length >= MAX_CLIENT_TAGS) break;
+    }
+  }
+  return sanitized;
+}
+
 export function buildTagsAndMetadata(
   folder: string,
   rawTags?: string | string[],
   userId?: string,
 ): { tags: string[]; metadata: Record<string, string> } {
-  let tags: string[];
-  if (Array.isArray(rawTags)) {
-    tags = [...rawTags];
-  } else if (typeof rawTags === "string" && rawTags.trim()) {
-    tags = rawTags
-      .split(",")
-      .map((t) => t.trim())
-      .filter(Boolean);
-  } else {
-    tags = ["bskmt"];
+  const tags = sanitizeClientTags(rawTags);
+  if (tags.length === 0) {
+    tags.push("bskmt");
   }
 
-  if (userId) {
-    tags.push(`user_${userId}`);
+  const safeUserId =
+    typeof userId === "string" && SAFE_USER_ID_PATTERN.test(userId.trim())
+      ? userId.trim()
+      : undefined;
+
+  if (safeUserId) {
+    tags.push(`user_${safeUserId}`);
   }
 
   const metadata: Record<string, string> = {
     bsk_module: folder,
-    ...(userId ? { bsk_user_id: String(userId) } : {}),
+    ...(safeUserId ? { bsk_user_id: safeUserId } : {}),
   };
 
   return { tags, metadata };
@@ -219,13 +282,139 @@ export function validateSignatureParams(
   assertFolderAccess(folderCategory, user);
   filtered.folder = `bskmt/${folderCategory}`;
 
-  if (filtered.public_id && typeof filtered.public_id === "string") {
-    filtered.public_id = filtered.public_id
+  // Never trust client-supplied context or upload_preset; server derives them.
+  delete filtered.context;
+  delete filtered.upload_preset;
+
+  if (typeof filtered.tags === "string" || Array.isArray(filtered.tags)) {
+    const cleanTags = sanitizeClientTags(filtered.tags as string | string[]);
+    if (cleanTags.length > 0) {
+      filtered.tags = cleanTags.join(",");
+    } else {
+      delete filtered.tags;
+    }
+  } else {
+    delete filtered.tags;
+  }
+
+  // Restrict custom public_id to staff; standard members always get unique_filename.
+  if (
+    filtered.public_id &&
+    typeof filtered.public_id === "string" &&
+    isStaffUser(user?.role, user?.subrol, user?.authPortal)
+  ) {
+    const cleanPublicId = filtered.public_id
       .replace(/[^a-zA-Z0-9_-]/g, "")
       .slice(0, 100);
+    if (cleanPublicId) {
+      filtered.public_id = cleanPublicId;
+    } else {
+      delete filtered.public_id;
+    }
+  } else {
+    delete filtered.public_id;
   }
 
   return filtered;
+}
+
+const FOLDER_TO_ADMIN_PERMISSION: Record<string, string> = {
+  products: "shop",
+  events: "events",
+  courses: "courses",
+  arpha: "arpha",
+  avatars: "users",
+  garage: "users",
+  documents: "users",
+  profiles: "users",
+  users: "users",
+  contracts: "settings",
+  legal: "settings",
+  general: "settings",
+};
+
+const FOLDER_TO_STAFF_SUBROLES: Record<string, readonly string[]> = {
+  products: [UserSubrole.LIDER_TIENDA, UserSubrole.GESTOR_TIENDA],
+  events: [UserSubrole.LIDER_EVENTOS, UserSubrole.GESTOR_EVENTOS],
+  courses: [UserSubrole.LIDER_CURSOS, UserSubrole.GESTOR_CURSOS],
+  arpha: [
+    UserSubrole.LIDER_ARPHA,
+    UserSubrole.GESTOR_CAMPO_ARPHA,
+    UserSubrole.GESTOR_MESA_ARPHA,
+  ],
+  avatars: [UserSubrole.LIDER_MEMBRESIAS, UserSubrole.GESTOR_MEMBRESIAS],
+  garage: [UserSubrole.LIDER_MEMBRESIAS, UserSubrole.GESTOR_MEMBRESIAS],
+};
+
+const FOLDER_TO_STAFF_ROLES: Record<string, readonly string[]> = {
+  events: ["event-manager", "road-captain"],
+  avatars: ["moderator", "community_manager"],
+  garage: ["moderator", "community_manager"],
+};
+
+const ADMIN_ONLY_DELETE_FOLDERS = new Set<string>([
+  "documents",
+  "profiles",
+  "users",
+  "contracts",
+  "legal",
+  "general",
+]);
+
+export function assertDeleteAssetPermission(
+  resolvedPublicId: string,
+  user?: AuthenticatedRequest["user"],
+): void {
+  if (!isStaffUser(user?.role, user?.subrol, user?.authPortal)) {
+    throw new ForbiddenException(
+      "No tienes permisos suficientes para eliminar archivos de Cloudinary. Operación restringida a sesiones administrativas/operativas (3FA/4FA).",
+    );
+  }
+
+  const folderSegment = resolvedPublicId.split("/")[1]?.toLowerCase() ?? "";
+  const normalizedRole =
+    typeof user?.role === "string" ? user.role.toLowerCase().trim() : "";
+
+  if (isAdminOrSuperAdmin(normalizedRole, user?.authPortal)) {
+    if (normalizedRole === "superadmin") {
+      return;
+    }
+    const perms = Array.isArray(user?.adminPermissions)
+      ? user.adminPermissions
+      : [];
+    if (perms.includes("*")) {
+      return;
+    }
+    const requiredPerm = FOLDER_TO_ADMIN_PERMISSION[folderSegment];
+    if (!requiredPerm || !perms.includes(requiredPerm)) {
+      throw new ForbiddenException(
+        "No tienes permisos administrativos de módulo para eliminar archivos en esta carpeta.",
+      );
+    }
+    return;
+  }
+
+  if (
+    ADMIN_ONLY_DELETE_FOLDERS.has(folderSegment) ||
+    !FOLDER_TO_STAFF_SUBROLES[folderSegment]
+  ) {
+    throw new ForbiddenException(
+      "Solo Administradores o Superadministradores pueden eliminar este tipo de recurso en Cloudinary.",
+    );
+  }
+
+  const normalizedSubrol =
+    typeof user?.subrol === "string" ? user.subrol.toLowerCase().trim() : "";
+  const allowedSubroles = FOLDER_TO_STAFF_SUBROLES[folderSegment] ?? [];
+  const allowedRoles = FOLDER_TO_STAFF_ROLES[folderSegment] ?? [];
+  if (
+    !allowedSubroles.includes(normalizedSubrol) &&
+    !allowedRoles.includes(normalizedRole)
+  ) {
+    throw new ForbiddenException(
+      "Tu rol operativo no tiene permisos para eliminar recursos en esta carpeta.",
+    );
+  }
 }
 
 export const fileUploadInterceptorOptions = {
@@ -238,7 +427,7 @@ export const fileUploadInterceptorOptions = {
     if (!ALLOWED_MIME_TYPES.includes(file.mimetype)) {
       callback(
         new BadRequestException(
-          `Tipo de archivo no permitido: ${file.mimetype}. Formatos permitidos: JPG, PNG, WebP, AVIF, GIF, SVG, PDF`,
+          `Tipo de archivo no permitido: ${file.mimetype}. Formatos permitidos: JPG, PNG, WebP, AVIF, GIF, PDF`,
         ),
         false,
       );

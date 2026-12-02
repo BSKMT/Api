@@ -1,7 +1,19 @@
-import { Injectable, Logger, Optional } from "@nestjs/common";
+import {
+  HttpException,
+  HttpStatus,
+  Injectable,
+  Logger,
+  Optional,
+} from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { createHash } from "node:crypto";
 import { KvCacheService } from "../kv/kv-cache.service";
+import {
+  COLOMBIA_MAX_LAT,
+  COLOMBIA_MAX_LNG,
+  COLOMBIA_MIN_LAT,
+  COLOMBIA_MIN_LNG,
+} from "./dto/geocode-query.dto";
 import {
   MAPBOX_API_ORIGIN,
   isValidCoordinates,
@@ -31,12 +43,28 @@ const REVERSE_TTL_SECONDS = 600;
 const FORWARD_TTL_SECONDS = 900;
 const DIRECTIONS_TTL_SECONDS = 60;
 const BOGOTA_PROXIMITY = "-74.0836,4.6533";
+const USER_GEO_QUOTA_WINDOW_MS = 15 * 60 * 1000;
+const USER_GEO_QUOTA_MAX = 120;
+
+function isWithinColombiaBounds(lat: number, lng: number): boolean {
+  return (
+    isValidCoordinates(lat, lng) &&
+    lat >= COLOMBIA_MIN_LAT &&
+    lat <= COLOMBIA_MAX_LAT &&
+    lng >= COLOMBIA_MIN_LNG &&
+    lng <= COLOMBIA_MAX_LNG
+  );
+}
 
 @Injectable()
 export class MapboxService {
   private readonly logger = new Logger(MapboxService.name);
   private readonly accessToken: string;
   private readonly memoryCache = new Map<string, MemoryCacheEntry<unknown>>();
+  private readonly userQuotaWindow = new Map<
+    string,
+    { count: number; resetAt: number }
+  >();
 
   constructor(
     private readonly configService: ConfigService,
@@ -62,6 +90,56 @@ export class MapboxService {
     }
   }
 
+  async enforceUserGeoQuota(userId?: string): Promise<void> {
+    if (!userId) return;
+    const now = Date.now();
+    const quotaKey = `geo:quota:${userId}`;
+
+    let current = this.userQuotaWindow.get(quotaKey);
+    if (!current || current.resetAt <= now) {
+      if (this.kvCache?.isAvailable()) {
+        const cached = await this.kvCache
+          .get<{ count?: number; resetAt?: number }>(quotaKey, true)
+          .catch(() => null);
+        if (
+          cached &&
+          typeof cached.count === "number" &&
+          typeof cached.resetAt === "number" &&
+          cached.resetAt > now
+        ) {
+          current = { count: cached.count, resetAt: cached.resetAt };
+        }
+      }
+      if (!current || current.resetAt <= now) {
+        current = { count: 0, resetAt: now + USER_GEO_QUOTA_WINDOW_MS };
+      }
+    }
+
+    if (current.count >= USER_GEO_QUOTA_MAX) {
+      throw new HttpException(
+        "Has excedido el límite temporal de consultas geográficas. Intenta nuevamente en unos minutos.",
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
+    const updated = { count: current.count + 1, resetAt: current.resetAt };
+    if (this.userQuotaWindow.size >= MAX_MEMORY_CACHE_ENTRIES) {
+      const oldest = this.userQuotaWindow.keys().next().value;
+      if (oldest !== undefined) this.userQuotaWindow.delete(oldest);
+    }
+    this.userQuotaWindow.set(quotaKey, updated);
+
+    if (this.kvCache?.isAvailable()) {
+      const ttlSeconds = Math.max(
+        60,
+        Math.ceil((updated.resetAt - now) / 1000),
+      );
+      await this.kvCache
+        .set(quotaKey, updated, ttlSeconds, true)
+        .catch(() => {});
+    }
+  }
+
   private async getCached<T>(key: string): Promise<T | null> {
     const now = Date.now();
     const local = this.memoryCache.get(key);
@@ -73,7 +151,9 @@ export class MapboxService {
     }
     if (this.kvCache) {
       try {
-        const kvVal = await this.kvCache.get<T>(key, false);
+        // LOW-02: Store geo cache entries in private KV namespace so member coordinates/addresses
+        // are never placed in a public KV namespace.
+        const kvVal = await this.kvCache.get<T>(key, true);
         if (kvVal !== null) {
           this.setMemoryCache(key, kvVal, 60);
           return kvVal;
@@ -92,7 +172,7 @@ export class MapboxService {
   ): Promise<void> {
     this.setMemoryCache(key, value, ttlSeconds);
     if (this.kvCache) {
-      await this.kvCache.set(key, value, ttlSeconds, false).catch(() => {});
+      await this.kvCache.set(key, value, ttlSeconds, true).catch(() => {});
     }
   }
 
@@ -117,7 +197,7 @@ export class MapboxService {
     lat: number,
     lng: number,
   ): Promise<ReverseGeocodeResult | null> {
-    if (!this.accessToken || !isValidCoordinates(lat, lng)) return null;
+    if (!this.accessToken || !isWithinColombiaBounds(lat, lng)) return null;
 
     const cacheKey = `geo:v6:rev:${lat.toFixed(4)},${lng.toFixed(4)}`;
     const cached = await this.getCached<ReverseGeocodeResult>(cacheKey);
@@ -193,8 +273,8 @@ export class MapboxService {
     if (
       !Array.isArray(origin) ||
       !Array.isArray(destination) ||
-      !isValidCoordinates(origin[1], origin[0]) ||
-      !isValidCoordinates(destination[1], destination[0])
+      !isWithinColombiaBounds(origin[1], origin[0]) ||
+      !isWithinColombiaBounds(destination[1], destination[0])
     ) {
       return null;
     }

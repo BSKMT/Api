@@ -73,21 +73,34 @@ SecurityAuditLogSchema.index(
   { expireAfterSeconds: 15552000 },
 ); // Retención de 180 días
 
+const IMMUTABLE_AUDIT_ERROR =
+  "Violación de integridad: los registros de auditoría de seguridad son inmutables (RS.AN-06).";
+
 // Enforce inmutabilidad (RS.AN-06): Bloquear mutaciones y eliminaciones sobre registros existentes
+SecurityAuditLogSchema.pre("save", function () {
+  if (!this.isNew) {
+    throw new Error(IMMUTABLE_AUDIT_ERROR);
+  }
+});
+
+SecurityAuditLogSchema.pre(
+  ["updateOne", "deleteOne"],
+  { document: true, query: true },
+  function () {
+    throw new Error(IMMUTABLE_AUDIT_ERROR);
+  },
+);
+
 SecurityAuditLogSchema.pre(
   [
-    "updateOne",
     "updateMany",
     "findOneAndUpdate",
-    "deleteOne",
     "deleteMany",
     "findOneAndDelete",
     "findOneAndReplace",
     "replaceOne",
   ],
   function () {
-    throw new Error(
-      "Violación de integridad: los registros de auditoría de seguridad son inmutables (RS.AN-06).",
-    );
+    throw new Error(IMMUTABLE_AUDIT_ERROR);
   },
 );

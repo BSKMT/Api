@@ -4,11 +4,17 @@ import { Cron, CronExpression } from "@nestjs/schedule";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
 import { User, UserDocument, UserRole } from "../../users/schemas/user.schema";
+import {
+  MembershipTransaction,
+  MembershipTransactionDocument,
+} from "../schemas/membership-transaction.schema";
 import { NotificationsService } from "../../notifications/notifications.service";
 import {
   NotificationType,
   NotificationPriority,
 } from "../../notifications/schemas/notification.schema";
+import { KvCacheService } from "../../kv/kv-cache.service";
+import { SecurityAuditService } from "../../common/audit/security-audit.service";
 import {
   executeRevokeWithoutCredit,
   executeRevokeWithPartialCredit,
@@ -18,6 +24,7 @@ import {
 export class MembershipExpirationService {
   private readonly logger = new Logger(MembershipExpirationService.name);
   private static readonly BATCH_SIZE = 20;
+  private static readonly MAX_CRON_BATCH = 500;
 
   constructor(
     @InjectModel(User.name)
@@ -25,7 +32,21 @@ export class MembershipExpirationService {
     private readonly notificationsService: NotificationsService,
     @Optional()
     private readonly birdContactService?: BirdContactService,
+    @Optional()
+    private readonly kvCache?: KvCacheService,
+    @Optional()
+    private readonly auditService?: SecurityAuditService,
+    @Optional()
+    @InjectModel(MembershipTransaction.name)
+    private readonly membershipTxModel?: Model<MembershipTransactionDocument>,
   ) {}
+
+  private async invalidateUserAuthCache(
+    betterAuthId?: string | null,
+  ): Promise<void> {
+    if (!betterAuthId || !this.kvCache) return;
+    await this.kvCache.delete(`user:ba:${betterAuthId}`, true).catch(() => {});
+  }
 
   private processInBatches<T>(
     items: T[],
@@ -64,12 +85,14 @@ export class MembershipExpirationService {
    * aun no tienen periodo de gracia asignado.
    */
   private async startGracePeriods(now: Date): Promise<void> {
-    const expiredMembers = await this.userModel.find({
-      role: UserRole.MEMBER,
-      membershipExpiryDate: { $lt: now },
-      membershipGracePeriodEnd: null,
-      membershipExpired: false,
-    });
+    const expiredMembers = await this.userModel
+      .find({
+        role: UserRole.MEMBER,
+        membershipExpiryDate: { $lt: now },
+        membershipGracePeriodEnd: null,
+        membershipExpired: false,
+      })
+      .limit(MembershipExpirationService.MAX_CRON_BATCH);
     if (expiredMembers.length === 0) return;
 
     this.logger.log(
@@ -134,11 +157,13 @@ export class MembershipExpirationService {
    * convirtiendo cuotas parciales en credito cuando corresponda.
    */
   private async revokeExpiredGracePeriodMembers(now: Date): Promise<void> {
-    const gracePeriodExpired = await this.userModel.find({
-      role: UserRole.MEMBER,
-      membershipGracePeriodEnd: { $lt: now },
-      membershipExpired: false,
-    });
+    const gracePeriodExpired = await this.userModel
+      .find({
+        role: UserRole.MEMBER,
+        membershipGracePeriodEnd: { $lt: now },
+        membershipExpired: false,
+      })
+      .limit(MembershipExpirationService.MAX_CRON_BATCH);
     if (gracePeriodExpired.length === 0) return;
 
     this.logger.log(
@@ -164,11 +189,44 @@ export class MembershipExpirationService {
     this.birdContactService?.syncUser(member).catch(() => {});
   }
 
+  private async computeApprovedRenewalCreditAmount(
+    member: UserDocument,
+    partialRenewalCount: number,
+  ): Promise<number | undefined> {
+    if (!this.membershipTxModel || partialRenewalCount <= 0) return undefined;
+    try {
+      const startWindow = member.membershipStartDate ?? new Date(0);
+      const txs = await this.membershipTxModel
+        .find({
+          userId: String(member._id),
+          isRenewal: true,
+          status: "APPROVED",
+          createdAt: { $gte: startWindow },
+        })
+        .sort({ createdAt: -1 })
+        .limit(partialRenewalCount)
+        .select("amount")
+        .lean();
+      if (txs.length === 0) return undefined;
+      const sum = txs.reduce(
+        (acc, tx) => acc + (typeof tx.amount === "number" ? tx.amount : 0),
+        0,
+      );
+      return sum > 0 ? sum : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private async revokeWithPartialCredit(
     member: UserDocument,
     now: Date,
     partialRenewalCount: number,
   ): Promise<void> {
+    const computedCreditAmount = await this.computeApprovedRenewalCreditAmount(
+      member,
+      partialRenewalCount,
+    );
     return executeRevokeWithPartialCredit(
       this.userModel,
       this.notificationsService,
@@ -176,6 +234,11 @@ export class MembershipExpirationService {
       now,
       partialRenewalCount,
       this.logger,
+      {
+        computedCreditAmount,
+        onUserDemoted: (baId) => this.invalidateUserAuthCache(baId),
+        auditService: this.auditService,
+      },
     );
   }
 
@@ -189,6 +252,109 @@ export class MembershipExpirationService {
       member,
       now,
       this.logger,
+      (baId) => this.invalidateUserAuthCache(baId),
     );
+  }
+
+  /**
+   * Idempotent edge-workflow activation verification (called by cloudflare-edge MembershipLifecycleWorkflow).
+   * Never activates unpaid memberships — verifies current membership state in DB.
+   */
+  async confirmWorkflowActivationState(
+    userId: string,
+    membershipId: string,
+  ): Promise<{
+    active: boolean;
+    membershipId: string;
+    membershipLevel: string | null;
+    membershipExpiryDate: string | null;
+  }> {
+    const user = await this.userModel
+      .findById(userId)
+      .select("role membershipLevel membershipExpired membershipExpiryDate")
+      .lean();
+    if (!user) {
+      return {
+        active: false,
+        membershipId,
+        membershipLevel: null,
+        membershipExpiryDate: null,
+      };
+    }
+    const expiry = user.membershipExpiryDate
+      ? new Date(user.membershipExpiryDate)
+      : null;
+    const isActive =
+      Boolean(user.membershipLevel) &&
+      user.membershipExpired !== true &&
+      Boolean(expiry && expiry.getTime() > Date.now());
+    return {
+      active: isActive,
+      membershipId,
+      membershipLevel: user.membershipLevel ?? null,
+      membershipExpiryDate: expiry ? expiry.toISOString() : null,
+    };
+  }
+
+  /**
+   * Idempotent single-member expiration sweep invoked by cloudflare-edge MembershipLifecycleWorkflow.
+   */
+  async sweepSingleMemberExpiration(
+    userId: string,
+    membershipId: string,
+  ): Promise<{
+    membershipId: string;
+    expired: boolean;
+    gracePeriodStarted: boolean;
+    revoked: boolean;
+  }> {
+    const now = new Date();
+    const member = await this.userModel.findById(userId);
+    if (!member || member.role !== (UserRole.MEMBER as string)) {
+      return {
+        membershipId,
+        expired: true,
+        gracePeriodStarted: false,
+        revoked: false,
+      };
+    }
+
+    if (
+      !member.membershipExpired &&
+      member.membershipGracePeriodEnd &&
+      member.membershipGracePeriodEnd.getTime() < now.getTime()
+    ) {
+      await this.revokeExpiredMember(member, now);
+      return {
+        membershipId,
+        expired: true,
+        gracePeriodStarted: false,
+        revoked: true,
+      };
+    }
+
+    if (
+      !member.membershipExpired &&
+      !member.membershipGracePeriodEnd &&
+      member.membershipExpiryDate &&
+      member.membershipExpiryDate.getTime() < now.getTime()
+    ) {
+      const gracePeriodEnd = new Date(now);
+      gracePeriodEnd.setMonth(gracePeriodEnd.getMonth() + 1);
+      await this.startGracePeriodFor(member, now, gracePeriodEnd);
+      return {
+        membershipId,
+        expired: true,
+        gracePeriodStarted: true,
+        revoked: false,
+      };
+    }
+
+    return {
+      membershipId,
+      expired: Boolean(member.membershipExpired),
+      gracePeriodStarted: false,
+      revoked: false,
+    };
   }
 }

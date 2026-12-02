@@ -1,4 +1,8 @@
-import { BadRequestException, NotFoundException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+} from "@nestjs/common";
 import { Model } from "mongoose";
 import { UserDocument, REQUIRED_PROFILE_SECTIONS } from "./schemas/user.schema";
 import { UpdateProfileSectionDto } from "../profile/dto/update-profile-section.dto";
@@ -7,7 +11,6 @@ import {
   getColombiaDate,
   generateOfficialNumber,
   syncPhoneIfChanged,
-  resetIdentityIfDocumentChanged,
   clearOfficialDriverLicenseFields,
   LEGAL_API_LOCKED_FIELDS,
 } from "./users-official-number.helper";
@@ -86,8 +89,6 @@ function handleSectionPreUpdates(
 ): void {
   if (sectionId === "contacto") {
     syncPhoneIfChanged(user, sanitizedData);
-  } else if (sectionId === "datos-personales" && user.identityVerified) {
-    resetIdentityIfDocumentChanged(user, sanitizedData);
   }
 }
 
@@ -97,12 +98,43 @@ const MOTO_RUNT_META_FIELDS = [
   "estadoRunt",
 ] as const;
 
+const MOTO_RUNT_AUTHORITATIVE_FIELDS = [
+  "soatVigencia",
+  "tecnomecanicaVigencia",
+  "marcaMoto",
+  "lineaMoto",
+  "anioMoto",
+  "cilindraje",
+  "colorMoto",
+  "documentoPropietario",
+  "tipoDocumentoPropietario",
+] as const;
+
+const KYC_LOCKED_PERSONAL_FIELDS = [
+  "tipoDocumento",
+  "numeroDocumento",
+  "primerNombre",
+  "segundoNombre",
+  "primerApellido",
+  "segundoApellido",
+  "fechaNacimiento",
+  "nacionalidad",
+  "genero",
+] as const;
+
 function normalizePlateValue(val: unknown): string {
   if (typeof val !== "string") return "";
   return val
     .trim()
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, "");
+}
+
+function normalizeComparableString(val: unknown): string {
+  if (typeof val === "string")
+    return val.trim().replace(/\s+/g, " ").toLowerCase();
+  if (typeof val === "number") return String(val);
+  return "";
 }
 
 function hasOfficialLicenseConsultation(
@@ -134,11 +166,20 @@ function mergeMotorcycleSection(
   existing: Record<string, unknown>,
   sanitizedData: Record<string, unknown>,
 ): Record<string, unknown> {
-  // ID.RA-01: Preserve server-owned RUNT verification metadata ONLY when the plate
-  // has not changed; changing the plate revokes prior RUNT verification.
+  // ID.RA-01: Preserve server-owned RUNT verification metadata ONLY when plate AND
+  // all RUNT-authoritative fields remain unmodified; editing any RUNT field revokes verification.
   const prevPlate = normalizePlateValue(existing.placaMoto);
   const nextPlate = normalizePlateValue(sanitizedData.placaMoto);
   if (!prevPlate || prevPlate !== nextPlate) {
+    return sanitizedData;
+  }
+  const runtFieldModified = MOTO_RUNT_AUTHORITATIVE_FIELDS.some((field) => {
+    const prevVal = normalizeComparableString(existing[field]);
+    if (!prevVal) return false;
+    const nextVal = normalizeComparableString(sanitizedData[field]);
+    return nextVal !== prevVal;
+  });
+  if (runtFieldModified) {
     return sanitizedData;
   }
   return mergePreservedFields(existing, sanitizedData, MOTO_RUNT_META_FIELDS);
@@ -148,12 +189,27 @@ function applySectionToProfile(
   profile: Record<string, unknown>,
   sectionId: string,
   sanitizedData: Record<string, unknown>,
+  isIdentityVerified = false,
 ): void {
   const existing =
     (profile[sectionId] as Record<string, unknown> | undefined) ?? {};
   switch (sectionId) {
     case "membresia-ecosistema":
       profile[sectionId] = { ...existing, ...sanitizedData };
+      break;
+    case "datos-personales":
+      profile[sectionId] = isIdentityVerified
+        ? mergePreservedFields(
+            existing,
+            sanitizedData,
+            KYC_LOCKED_PERSONAL_FIELDS,
+          )
+        : sanitizedData;
+      break;
+    case "contacto":
+      profile[sectionId] = mergePreservedFields(existing, sanitizedData, [
+        "correoInstitucional",
+      ]);
       break;
     case "motocicleta":
       profile[sectionId] = mergeMotorcycleSection(existing, sanitizedData);
@@ -273,7 +329,12 @@ export async function executeUpdateProfileSection(
 
   handleSectionPreUpdates(user, sectionId, sanitizedData);
 
-  applySectionToProfile(profile, sectionId, sanitizedData);
+  applySectionToProfile(
+    profile,
+    sectionId,
+    sanitizedData,
+    Boolean(user.identityVerified),
+  );
 
   const mergedSection = profile[sectionId] ?? sanitizedData;
   const sectionComplete = isSectionValid(
@@ -311,7 +372,10 @@ export async function executeDeleteProfileSection(
   userId: string,
   sectionId: string,
 ): Promise<UserDocument> {
-  if (!DeleteProfileSectionDto.isValidSectionId(sectionId)) {
+  if (
+    !DeleteProfileSectionDto.isValidSectionId(sectionId) ||
+    sectionId === "membresia-ecosistema"
+  ) {
     throw new BadRequestException(`Sección inválida: ${sectionId}`);
   }
   const user = await userModel.findById(userId);
@@ -319,8 +383,34 @@ export async function executeDeleteProfileSection(
     throw new NotFoundException("Usuario no encontrado");
   }
 
+  if (sectionId === "datos-personales" && user.identityVerified) {
+    throw new ForbiddenException(
+      "No puedes eliminar tus datos personales una vez verificada tu identidad. Contacta a soporte para correcciones.",
+    );
+  }
+
   const profile = user.profile ?? {};
-  profile[sectionId] = {};
+  const existing =
+    (profile[sectionId] as Record<string, unknown> | undefined) ?? {};
+
+  if (sectionId === "documentacion-legal") {
+    profile[sectionId] = mergePreservedFields(
+      existing,
+      {},
+      LEGAL_API_LOCKED_FIELDS,
+    );
+  } else if (sectionId === "contacto") {
+    profile[sectionId] = mergePreservedFields(existing, {}, [
+      "correoInstitucional",
+    ]);
+    user.phone = null;
+    user.phoneVerified = false;
+    user.phoneVerifiedAt = null;
+    user.pendingPhone = null;
+    user.pendingPhoneVerificationId = null;
+  } else {
+    profile[sectionId] = {};
+  }
 
   const completedSections = (user.completedSections ?? []).filter(
     (s) => s !== sectionId,

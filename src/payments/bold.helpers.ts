@@ -337,6 +337,73 @@ export function canTransitionBoldStatus(
   return false;
 }
 
+/**
+ * Returns valid MongoDB predecessor statuses for an atomic conditional
+ * `findOneAndUpdate` transition into `nextStatus`.
+ */
+export function getAllowedPredecessorBoldStatuses(
+  nextStatus: string,
+): string[] {
+  switch (nextStatus) {
+    case "PROCESSING":
+      return ["PENDING"];
+    case "APPROVED":
+    case "REJECTED":
+    case "FAILED":
+      return ["PENDING", "PROCESSING"];
+    case "VOIDED":
+      return ["PENDING", "PROCESSING", "APPROVED"];
+    default:
+      return [];
+  }
+}
+
+/**
+ * Builds an atomic MongoDB filter fragment preventing duplicate processing
+ * of the same Bold webhook notification (by notificationId, with fallback to
+ * paymentId + eventType so VOID_APPROVED for the same payment_id is never dropped).
+ */
+export function buildBoldWebhookDedupFilter(
+  parsed: ParsedBoldWebhookPayload,
+): Record<string, unknown> {
+  const filter: Record<string, unknown> = {};
+  if (parsed.notificationId) {
+    filter["webhookEvents.notificationId"] = { $ne: parsed.notificationId };
+  }
+  if (parsed.paymentId && parsed.eventType) {
+    filter["webhookEvents"] = {
+      $not: {
+        $elemMatch: {
+          paymentId: parsed.paymentId,
+          type: parsed.eventType,
+        },
+      },
+    };
+  } else if (!parsed.notificationId && parsed.paymentId) {
+    filter["webhookEvents.paymentId"] = { $ne: parsed.paymentId };
+  }
+  return filter;
+}
+
+export function buildBoldWebhookEventRecord(
+  event: Record<string, unknown>,
+  parsed: ParsedBoldWebhookPayload,
+): {
+  notificationId: string;
+  paymentId: string;
+  type: string;
+  receivedAt: Date;
+  data: Record<string, unknown>;
+} {
+  return {
+    notificationId: parsed.notificationId ?? "UNKNOWN",
+    paymentId: parsed.paymentId ?? "UNKNOWN",
+    type: parsed.eventType ?? "UNKNOWN",
+    receivedAt: new Date(),
+    data: event,
+  };
+}
+
 function timingSafeHexSignatureMatches(
   bodyBase64: string,
   normalizedSignatureHex: string,
@@ -386,7 +453,7 @@ export function recordBoldVoidedAudit(
     .recordEvent({
       requestId: crypto.randomUUID(),
       eventType: "BOLD_APPROVED_PAYMENT_VOIDED",
-      severity: AuditSeverity.ERROR,
+      severity: AuditSeverity.CRITICAL,
       clientIp: source,
       method: "POST",
       path,
@@ -451,8 +518,11 @@ export function verifyBoldWebhookSignatureShared(
     configService.get<string>("NODE_ENV", { infer: true }) ??
     process.env.NODE_ENV ??
     "development";
+  const allowSandboxTestWebhook =
+    process.env.BOLD_ALLOW_SANDBOX_TEST_WEBHOOK === "true";
 
   if (
+    allowSandboxTestWebhook &&
     boldEnv !== "production" &&
     nodeEnv !== "production" &&
     timingSafeHexSignatureMatches(bodyBase64, normalizedSig, "")

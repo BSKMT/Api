@@ -122,6 +122,56 @@ function extractInboundMessageId(
   );
 }
 
+function extractInboundEmailAuthenticated(
+  entity: Record<string, unknown>,
+): boolean {
+  const spf = (
+    getNestedProperty(entity, "spf") ||
+    getNestedProperty(entity, "auth.spf") ||
+    getNestedProperty(entity, "authentication.spf") ||
+    getNestedProperty(entity, "email_auth.spf") ||
+    ""
+  )
+    .toLowerCase()
+    .trim();
+  const dkim = (
+    getNestedProperty(entity, "dkim") ||
+    getNestedProperty(entity, "auth.dkim") ||
+    getNestedProperty(entity, "authentication.dkim") ||
+    getNestedProperty(entity, "email_auth.dkim") ||
+    ""
+  )
+    .toLowerCase()
+    .trim();
+  const dmarc = (
+    getNestedProperty(entity, "dmarc") ||
+    getNestedProperty(entity, "auth.dmarc") ||
+    getNestedProperty(entity, "authentication.dmarc") ||
+    getNestedProperty(entity, "email_auth.dmarc") ||
+    ""
+  )
+    .toLowerCase()
+    .trim();
+
+  if (dmarc === "pass" || (spf === "pass" && dkim === "pass")) {
+    return true;
+  }
+
+  const authResults = (
+    getNestedProperty(entity, "headers.authentication-results") ||
+    getNestedProperty(entity, "authentication_results") ||
+    ""
+  ).toLowerCase();
+  if (
+    authResults.includes("dmarc=pass") ||
+    (authResults.includes("spf=pass") && authResults.includes("dkim=pass"))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 export function extractInboundMessageFromWebhook(event: BirdWebhookEvent): {
   channel: TicketChannel;
   from: string;
@@ -130,6 +180,7 @@ export function extractInboundMessageFromWebhook(event: BirdWebhookEvent): {
   senderName?: string;
   messageId?: string;
   inboundEmailId?: string;
+  emailAuthenticated?: boolean;
 } | null {
   const eventName = (event.type || event.event || "").toLowerCase();
   const entity = event.data || event.entity || {};
@@ -204,6 +255,11 @@ export function extractInboundMessageFromWebhook(event: BirdWebhookEvent): {
 
   const messageId = extractInboundMessageId(entity);
 
+  const emailAuthenticated =
+    channel === TicketChannel.EMAIL
+      ? extractInboundEmailAuthenticated(entity)
+      : undefined;
+
   return {
     channel,
     from: from.trim(),
@@ -212,6 +268,7 @@ export function extractInboundMessageFromWebhook(event: BirdWebhookEvent): {
     senderName,
     messageId,
     inboundEmailId,
+    ...(emailAuthenticated !== undefined ? { emailAuthenticated } : {}),
   };
 }
 
@@ -262,19 +319,26 @@ export async function handleWebhookInboundMessage(
       `Mensaje entrante detectado vía Webhook Bird (${extracted.channel}) de ${maskedSender} (len=${resolvedText.length})`,
     );
 
-    await ticketsService.handleInboundMessage({
+    const payload: Parameters<TicketsService["handleInboundMessage"]>[0] = {
       channel: extracted.channel,
       from: extracted.from,
       to: extracted.to,
       text: resolvedText,
       senderName: extracted.senderName,
       messageId: extracted.messageId,
-    });
+    };
+    if (extracted.emailAuthenticated !== undefined) {
+      payload.emailAuthenticated = extracted.emailAuthenticated;
+    }
+
+    await ticketsService.handleInboundMessage(payload);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     logger.error(
       `Error al procesar mensaje entrante de webhook en TicketsService: ${msg}`,
     );
+    // AUD-09: Propagate error so controller releases dedup lock and returns 5xx for Bird retry.
+    throw err;
   }
 }
 

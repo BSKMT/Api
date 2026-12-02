@@ -8,21 +8,31 @@ import {
 const TOKEN_PREFIX = "bsk_sec_";
 const QR_PROTOCOL_PREFIX = "BSKMT_SECURE_QR:v1:";
 
+// LOW-04: Ephemeral per-process fallback key for local dev/test only (never hardcoded).
+let ephemeralDevKey: Buffer | null = null;
+
 function getProfileKey(): Buffer {
   const secret =
-    process.env.PROFILE_TOKEN_SECRET || process.env.BETTER_AUTH_SECRET;
-  if (!secret || secret.length < 32) {
-    if (process.env.NODE_ENV === "production") {
-      throw new Error(
-        "BETTER_AUTH_SECRET o PROFILE_TOKEN_SECRET (>=32 chars) es requerido en producción",
-      );
-    }
+    process.env.PROFILE_TOKEN_SECRET?.trim() ||
+    process.env.BETTER_AUTH_SECRET?.trim();
+  if (secret && secret.length >= 32) {
+    return createHash("sha256")
+      .update(`${secret}:bskmt-profile-token-v1`)
+      .digest();
   }
-  const effectiveSecret =
-    secret || "bskmt-default-secure-profile-encryption-key-32chars";
-  return createHash("sha256")
-    .update(`${effectiveSecret}:bskmt-profile-token-v1`)
-    .digest();
+
+  const nodeEnv = (process.env.NODE_ENV ?? "").trim().toLowerCase();
+  const isLocalDevOrTest =
+    process.env.VERCEL !== "1" &&
+    (nodeEnv === "development" || nodeEnv === "test");
+  if (!isLocalDevOrTest) {
+    throw new Error(
+      "BETTER_AUTH_SECRET o PROFILE_TOKEN_SECRET (>=32 chars) es requerido fuera de desarrollo/pruebas locales",
+    );
+  }
+
+  ephemeralDevKey ??= randomBytes(32);
+  return ephemeralDevKey;
 }
 
 /**
@@ -89,7 +99,9 @@ export function deserializeProfileIdentifier(
     const ciphertext = buffer.subarray(28);
 
     const key = getProfileKey();
-    const decipher = createDecipheriv("aes-256-gcm", key, iv);
+    const decipher = createDecipheriv("aes-256-gcm", key, iv, {
+      authTagLength: 16,
+    });
     decipher.setAuthTag(authTag);
 
     const decrypted = Buffer.concat([

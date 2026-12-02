@@ -12,9 +12,11 @@ import {
 } from "../../notifications/schemas/notification.schema";
 import { MEMBERSHIP_DURATION_MS } from "../membership.constants";
 import { RequestSavingsExtensionDto } from "../dto/savings-plan.dto";
+import { maskUserId } from "../../common/utils/log-redact.util";
 
 export async function executeRequestExtension(
   plan: SavingsPlanDocument,
+  savingsPlanModel: Model<SavingsPlanDocument>,
   notificationsService: NotificationsService,
   userId: string,
   dto: RequestSavingsExtensionDto,
@@ -33,17 +35,43 @@ export async function executeRequestExtension(
       "Ya te fue concedida la ampliación de 1 mes de gracia adicional.",
     );
   }
+  if (plan.status !== SavingsPlanStatus.GRACE_PERIOD_1) {
+    throw new BadRequestException(
+      "Solo puedes solicitar prórroga mientras tu plan se encuentre en el primer periodo de gracia.",
+    );
+  }
 
-  plan.status = SavingsPlanStatus.EXTENSION_REQUESTED;
-  plan.extensionRequest = {
+  const extensionRequest = {
     requestedAt: new Date(),
     reason: dto.reason,
-    status: "pending",
+    status: "pending" as const,
     directorNotes: "",
     reviewedBy: "",
     reviewedAt: null,
   };
-  await plan.save();
+
+  const updated = await savingsPlanModel.findOneAndUpdate(
+    {
+      _id: plan._id,
+      status: SavingsPlanStatus.GRACE_PERIOD_1,
+      $or: [
+        { extensionRequest: null },
+        { "extensionRequest.status": { $in: ["none", "rejected"] } },
+      ],
+    },
+    {
+      $set: {
+        status: SavingsPlanStatus.EXTENSION_REQUESTED,
+        extensionRequest,
+      },
+    },
+    { new: true },
+  );
+  if (!updated) {
+    throw new BadRequestException(
+      "Tu plan no es elegible para prórroga o cambió de estado concurrentemente.",
+    );
+  }
 
   await notificationsService.create({
     userId,
@@ -55,12 +83,12 @@ export async function executeRequestExtension(
     notifyCategory: "Membresia y pagos",
   });
 
-  logger.log(`Savings extension requested by user ${userId}`);
+  logger.log(`Savings extension requested by user ${maskUserId(userId)}`);
   return {
     success: true,
     message:
       "Solicitud de prórroga radicada exitosamente ante la Dirección de Membresías.",
-    extensionRequest: plan.extensionRequest,
+    extensionRequest: updated.extensionRequest,
   };
 }
 
@@ -92,11 +120,14 @@ export async function executeReinstateMembership(
   const totalInstallments = plan.installmentsPaid;
   const excess = Math.max(0, totalInstallments - 12);
 
-  // M-05: Atomically transition plan -> COMPLETED to prevent duplicate reinstatement & duplicate next-season credit.
+  // M-05: Atomically transition ACTIVE/LAPSED_TEMPORARY plan -> COMPLETED to prevent
+  // resurrecting REFUNDED/REFUND_REQUESTED plans or duplicating reinstatement credit.
   const claimed = await savingsPlanModel.findOneAndUpdate(
     {
       _id: plan._id,
-      status: { $ne: SavingsPlanStatus.COMPLETED },
+      status: {
+        $in: [SavingsPlanStatus.ACTIVE, SavingsPlanStatus.LAPSED_TEMPORARY],
+      },
       installmentsPaid: { $gte: 12 },
     },
     {

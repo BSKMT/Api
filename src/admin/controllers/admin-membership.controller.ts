@@ -28,7 +28,7 @@ import {
 } from "../../membership/dto/savings-plan.dto";
 
 interface AuthenticatedRequest extends Request {
-  user: { userId: string; email?: string };
+  user: { userId: string; email?: string; role?: string };
 }
 
 @Controller("admin/membership")
@@ -63,6 +63,7 @@ export class AdminMembershipController {
 
   @Get("members")
   async listMembers(
+    @Req() req: AuthenticatedRequest,
     @Query("status") status?: "active" | "expired" | "user",
     @Query("limit") limit?: string,
     @Query("page") page?: string,
@@ -71,12 +72,16 @@ export class AdminMembershipController {
       status,
       limit: limit ? Number.parseInt(limit, 10) : 50,
       page: page ? Number.parseInt(page, 10) : 1,
+      callerRole: req.user.role,
     });
   }
 
   @Get("members/:userId")
-  async getMember(@Param("userId", ParseObjectIdPipe) userId: string) {
-    return this.adminMembershipService.getMember(userId);
+  async getMember(
+    @Req() req: AuthenticatedRequest,
+    @Param("userId", ParseObjectIdPipe) userId: string,
+  ) {
+    return this.adminMembershipService.getMember(userId, req.user.role);
   }
 
   @Post("members/:userId/activate")
@@ -153,8 +158,8 @@ export class AdminMembershipController {
   }
 
   @Get("savings/extensions")
-  async listSavingsExtensions() {
-    return this.adminMembershipService.listSavingsExtensions();
+  async listSavingsExtensions(@Query("limit") limit?: string) {
+    return this.adminMembershipService.listSavingsExtensions(limit);
   }
 
   @Post("savings/extensions/:planId/review")
@@ -173,8 +178,8 @@ export class AdminMembershipController {
   }
 
   @Get("savings/refunds")
-  async listSavingsRefundsConsole() {
-    return this.adminMembershipService.listSavingsRefundsConsole();
+  async listSavingsRefundsConsole(@Query("limit") limit?: string) {
+    return this.adminMembershipService.listSavingsRefundsConsole(limit);
   }
 
   @Post("savings/refunds/:requestId/console-review")
@@ -194,10 +199,10 @@ export class AdminMembershipController {
 
   @Get(["savings/refunds/queue", "savings/queue"])
   @UseGuards(SuperAdminGuard)
-  async getSavingsRefundsQueue() {
+  async getSavingsRefundsQueue(@Query("limit") limit?: string) {
     const [financeReviewPending, legalEscalationsPending] = await Promise.all([
-      this.adminMembershipService.listSavingsRefundsFinance(),
-      this.adminMembershipService.listSavingsLegalEscalations(),
+      this.adminMembershipService.listSavingsRefundsFinance(limit),
+      this.adminMembershipService.listSavingsLegalEscalations(limit),
     ]);
     return {
       financeReviewPending,
@@ -207,8 +212,8 @@ export class AdminMembershipController {
 
   @Get("savings/finance-refunds")
   @UseGuards(SuperAdminGuard)
-  async listSavingsRefundsFinance() {
-    return this.adminMembershipService.listSavingsRefundsFinance();
+  async listSavingsRefundsFinance(@Query("limit") limit?: string) {
+    return this.adminMembershipService.listSavingsRefundsFinance(limit);
   }
 
   @Post("savings/refunds/:requestId/finance-review")
@@ -229,8 +234,8 @@ export class AdminMembershipController {
 
   @Get("savings/legal-escalations")
   @UseGuards(SuperAdminGuard)
-  async listSavingsLegalEscalations() {
-    return this.adminMembershipService.listSavingsLegalEscalations();
+  async listSavingsLegalEscalations(@Query("limit") limit?: string) {
+    return this.adminMembershipService.listSavingsLegalEscalations(limit);
   }
 
   @Post("savings/refunds/:requestId/legal-review")

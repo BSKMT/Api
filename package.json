@@ -91,10 +91,13 @@
     "react-dom": "19.3.1",
     "better-call": "^1.4.4",
     "body-parser": "^2.4.0",
+    "cross-spawn": "^7.1.2",
     "fast-uri": "^3.1.9",
+    "glob": "^14.0.7",
     "handlebars": "^4.7.10",
     "minimatch@>=7.0.0 <11.0.1": "^11.0.9",
     "multer": "^2.5.0",
+    "terser": "^5.51.4",
     "zod": "^4.6.7"
   },
   "jest": {

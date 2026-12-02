@@ -1,24 +1,26 @@
 import {
   ArrayMaxSize,
   IsArray,
+  IsDateString,
   IsEnum,
   IsInt,
   IsNotEmpty,
   IsNumber,
   IsOptional,
   IsString,
+  Max,
   MaxLength,
   Min,
 } from "class-validator";
 import { MaintenanceType } from "../schemas/maintenance-log.schema";
 
 export class CreateMaintenanceDto {
-  @IsString()
-  @IsNotEmpty()
+  @IsDateString()
   date!: string;
 
   @IsInt()
   @Min(0)
+  @Max(2000000)
   odometerKm!: number;
 
   @IsEnum(MaintenanceType)
@@ -42,6 +44,7 @@ export class CreateMaintenanceDto {
 
   @IsNumber()
   @Min(0)
+  @Max(100000000)
   cost!: number;
 
   @IsOptional()

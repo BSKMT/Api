@@ -2,6 +2,7 @@ import {
   Injectable,
   Logger,
   BadRequestException,
+  ConflictException,
   ServiceUnavailableException,
   Optional,
 } from "@nestjs/common";
@@ -418,27 +419,36 @@ export class IdentityVerificationService {
     const { verifikType, documentNumber, verifikExpeditionDate } =
       extractAndValidateDocument(personal, dto);
 
-    if (
-      user.identityVerified &&
-      user.identityVerification?.documentNumber === documentNumber
-    ) {
-      return {
-        verified: true,
-        message: "Tu identidad ya se encuentra verificada.",
-        checks: null,
-        autoFilledFields: [],
-        officialData: {
-          fullName: user.identityVerification.fullName,
-          dateOfBirth: user.identityVerification.dateOfBirth,
-          gender: user.identityVerification.gender,
-          documentStatus: user.identityVerification.documentStatus,
-          documentType: user.identityVerification.documentType,
-          documentNumber: user.identityVerification.documentNumber,
-        },
-        profile: user.profile,
-        completedSections: user.completedSections,
-        profileCompleted: user.profileCompleted,
-      };
+    if (user.identityVerified) {
+      if (user.identityVerification?.documentNumber === documentNumber) {
+        return {
+          verified: true,
+          message: "Tu identidad ya se encuentra verificada.",
+          checks: null,
+          autoFilledFields: [],
+          officialData: {
+            fullName: user.identityVerification.fullName,
+            dateOfBirth: user.identityVerification.dateOfBirth,
+            gender: user.identityVerification.gender,
+            documentStatus: user.identityVerification.documentStatus,
+            documentType: user.identityVerification.documentType,
+            documentNumber: user.identityVerification.documentNumber,
+          },
+          profile: user.profile,
+          completedSections: user.completedSections,
+          profileCompleted: user.profileCompleted,
+        };
+      }
+      this.recordKycAudit(
+        "IDENTITY_VERIFICATION_REVERIFY_BLOCKED",
+        AuditSeverity.WARN,
+        userId,
+        documentNumber,
+        { verifikType },
+      );
+      throw new ConflictException(
+        "Tu cuenta ya cuenta con una identidad verificada para otro documento. Contacta a soporte para cualquier corrección.",
+      );
     }
 
     const duplicateVerifiedUser = await this.userModel
@@ -503,7 +513,7 @@ export class IdentityVerificationService {
       return {
         verified: false,
         message: buildFailureMessage(failed),
-        checks,
+        checks: null,
         autoFilledFields: [],
         officialData: null,
       };

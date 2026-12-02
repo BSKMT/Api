@@ -4,7 +4,7 @@ import {
   Injectable,
   UnauthorizedException,
 } from "@nestjs/common";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { Request } from "express";
 
 /**
@@ -22,14 +22,16 @@ export class InternalEdgeSecretGuard implements CanActivate {
       Array.isArray(rawHeader) ? rawHeader[0] : (rawHeader ?? "")
     ).trim();
 
-    const providedBuf = Buffer.from(provided, "utf8");
-    const expectedBuf = Buffer.from(expectedSecret, "utf8");
+    if (!expectedSecret || !provided) {
+      throw new UnauthorizedException("Unauthorized internal edge request");
+    }
 
-    if (
-      !expectedSecret ||
-      providedBuf.length !== expectedBuf.length ||
-      !timingSafeEqual(providedBuf, expectedBuf)
-    ) {
+    const providedHash = createHash("sha256").update(provided, "utf8").digest();
+    const expectedHash = createHash("sha256")
+      .update(expectedSecret, "utf8")
+      .digest();
+
+    if (!timingSafeEqual(providedHash, expectedHash)) {
       throw new UnauthorizedException("Unauthorized internal edge request");
     }
 

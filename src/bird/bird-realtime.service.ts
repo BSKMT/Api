@@ -260,7 +260,12 @@ export class BirdRealtimeService {
   async fetchInboundEmailBody(
     inboundMessageId: string,
   ): Promise<string | null> {
-    if (!this.birdService.isConfigured() || !inboundMessageId.trim()) {
+    const cleanId = inboundMessageId.trim();
+    // AUD-16: Strict path-parameter allowlist prevents path traversal / SSRF in Bird API call.
+    if (
+      !this.birdService.isConfigured() ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(cleanId)
+    ) {
       return null;
     }
     try {
@@ -271,7 +276,7 @@ export class BirdRealtimeService {
         html?: string | null;
       }>({
         method: "GET",
-        path: `/v1/email/inbound-messages/${encodeURIComponent(inboundMessageId.trim())}/body`,
+        path: `/v1/email/inbound-messages/${encodeURIComponent(cleanId)}/body`,
       });
       const text =
         typeof bodyRes?.text === "string" && bodyRes.text.trim()

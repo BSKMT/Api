@@ -15,7 +15,7 @@ import {
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
 import { ConfigService } from "@nestjs/config";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { Request } from "express";
 import { SessionGuard } from "../auth/session.guard";
 import { MembershipService } from "./membership.service";
@@ -197,12 +197,15 @@ export class MembershipController {
         ? authorization.slice("Bearer ".length)
         : undefined) ??
       "";
-    const expectedBuf = Buffer.from(expected);
-    const providedBuf = Buffer.from(provided);
-    if (
-      providedBuf.length !== expectedBuf.length ||
-      !timingSafeEqual(providedBuf, expectedBuf)
-    ) {
+    if (!provided) {
+      this.logger.warn(
+        "Unauthorized cron invocation — secret mismatch (or missing).",
+      );
+      throw new UnauthorizedException("Invalid or missing cron secret");
+    }
+    const expectedHash = createHash("sha256").update(expected, "utf8").digest();
+    const providedHash = createHash("sha256").update(provided, "utf8").digest();
+    if (!timingSafeEqual(providedHash, expectedHash)) {
       this.logger.warn(
         "Unauthorized cron invocation — secret mismatch (or missing).",
       );

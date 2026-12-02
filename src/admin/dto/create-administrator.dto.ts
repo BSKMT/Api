@@ -5,8 +5,23 @@ import {
   MinLength,
   MaxLength,
   IsArray,
+  ArrayMaxSize,
+  IsIn,
 } from "class-validator";
 import { Transform } from "class-transformer";
+
+export const VALID_ADMIN_MODULES = [
+  "users",
+  "courses",
+  "events",
+  "store",
+  "membership",
+  "arpha",
+  "eliminations",
+  "config",
+  "support",
+  "*",
+] as const;
 
 export class CreateAdministratorDto {
   @IsString()
@@ -60,6 +75,8 @@ export class CreateAdministratorDto {
     return undefined;
   })
   @IsArray()
+  @ArrayMaxSize(20)
+  @IsIn(VALID_ADMIN_MODULES, { each: true })
   @IsOptional()
   adminPermissions?: string[];
 

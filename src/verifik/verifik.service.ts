@@ -659,7 +659,8 @@ export class VerifikService {
         if (
           docResult.ok ||
           isVerifikAuthFailure(docResult.reason) ||
-          docResult.reason === "invalid_input"
+          docResult.reason === "invalid_input" ||
+          docResult.reason === "not_found"
         ) {
           return { vehicleResult: docResult, resolvedPlate };
         }
@@ -747,29 +748,60 @@ export class VerifikService {
       ? (driverDoc?.documentType ?? "CC")
       : (userDocType ?? "CC");
 
+    // MED-07: When RUNT confirms the plate/owner does not exist (`not_found`), skip the 4
+    // downstream paid vehicle calls (fines/taxes/valuation/sinister) while still honoring
+    // any explicit driverDoc license query.
+    const skipPaidVehicleLookups =
+      runtUnavailable &&
+      vehicleResult !== null &&
+      !vehicleResult.ok &&
+      vehicleResult.reason === "not_found";
+
     const [fines, taxes, valuation, sinister, license] = await Promise.all([
-      this.getVehicleFines(plate).catch(() =>
-        buildUnavailableFinesRecord(
-          "No fue posible consultar multas SIMIT en este momento.",
-        ),
-      ),
-      this.getVehicleTaxes(plate, userDocType, userDocHolder).catch(() =>
-        buildUnavailableTaxesRecord(
-          plate,
-          "No fue posible consultar impuestos vehiculares en este momento.",
-        ),
-      ),
-      this.getVehicleValuation(plate, {
-        documentType: userDocType,
-        documentNumber: userDocHolder,
-        vehicleYear: vehicle.year,
-      }).catch(() => normalizeValuation(null, null, plate, vehicle.year)),
-      this.getVehicleSinister(plate).catch(() =>
-        buildUnavailableSinisterRecord(
-          plate,
-          "No fue posible consultar siniestros Fasecolda en este momento.",
-        ),
-      ),
+      skipPaidVehicleLookups
+        ? Promise.resolve(
+            buildUnavailableFinesRecord(
+              "Consulta SIMIT omitida porque el vehículo no figura en el RUNT.",
+            ),
+          )
+        : this.getVehicleFines(plate).catch(() =>
+            buildUnavailableFinesRecord(
+              "No fue posible consultar multas SIMIT en este momento.",
+            ),
+          ),
+      skipPaidVehicleLookups
+        ? Promise.resolve(
+            buildUnavailableTaxesRecord(
+              plate,
+              "Consulta de impuestos omitida porque el vehículo no figura en el RUNT.",
+            ),
+          )
+        : this.getVehicleTaxes(plate, userDocType, userDocHolder).catch(() =>
+            buildUnavailableTaxesRecord(
+              plate,
+              "No fue posible consultar impuestos vehiculares en este momento.",
+            ),
+          ),
+      skipPaidVehicleLookups
+        ? Promise.resolve(normalizeValuation(null, null, plate, vehicle.year))
+        : this.getVehicleValuation(plate, {
+            documentType: userDocType,
+            documentNumber: userDocHolder,
+            vehicleYear: vehicle.year,
+          }).catch(() => normalizeValuation(null, null, plate, vehicle.year)),
+      skipPaidVehicleLookups
+        ? Promise.resolve(
+            buildUnavailableSinisterRecord(
+              plate,
+              "Consulta de siniestros omitida porque el vehículo no figura en el RUNT.",
+            ),
+          )
+        : this.getVehicleSinister(plate).catch(() =>
+            buildUnavailableSinisterRecord(
+              plate,
+              "No fue posible consultar siniestros Fasecolda en este momento.",
+            ),
+          ),
       driverDocNumber
         ? this.getDriverLicense(
             driverDocType,

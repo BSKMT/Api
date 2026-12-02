@@ -175,6 +175,21 @@ function hasArphaPermission(adminPermissions: string[]): boolean {
   );
 }
 
+const IDENTITY_PII_PERMS = new Set<string>([
+  "*",
+  "users",
+  "membership",
+  "arpha",
+  "events",
+  "courses",
+]);
+
+function hasIdentityPiiPermission(adminPermissions: string[]): boolean {
+  return adminPermissions.some((p) =>
+    IDENTITY_PII_PERMS.has(p.toLowerCase().trim()),
+  );
+}
+
 function buildAdminSection(
   u: UserProfileData,
   targetUser: Record<string, unknown>,
@@ -182,6 +197,7 @@ function buildAdminSection(
   roleLabel = "Administrador de Consola BSK",
 ): OperationalSection {
   const hasArphaPerm = hasArphaPermission(adminPermissions);
+  const hasIdentityPerm = hasIdentityPiiPermission(adminPermissions);
 
   return {
     scope: "admin",
@@ -189,25 +205,33 @@ function buildAdminSection(
     data: {
       identidad: {
         nombreCompleto: u.fullName,
-        tipoDocumento: str(u.personal, "tipoDocumento"),
-        numeroDocumento: str(u.personal, "numeroDocumento"),
+        ...(hasIdentityPerm
+          ? {
+              tipoDocumento: str(u.personal, "tipoDocumento"),
+              numeroDocumento: str(u.personal, "numeroDocumento"),
+            }
+          : {}),
         email: targetUser.email,
         telefono: u.phone,
         identidadVerificada: targetUser.identityVerified ?? false,
         cuentaActiva: targetUser.isActive ?? true,
         perfilCompleto: targetUser.profileCompleted ?? false,
       },
-      contactoEmergencia: {
-        nombre: str(u.contacto, "contactoEmergenciaNombre"),
-        parentesco: str(u.contacto, "contactoEmergenciaParentesco"),
-        telefono: str(u.contacto, "contactoEmergenciaTelefono"),
-      },
-      vehiculo: {
-        placa: str(u.moto, "placaMoto"),
-        marca: str(u.moto, "marcaMoto"),
-        linea: str(u.moto, "lineaMoto"),
-        cilindraje: num(u.moto, "cilindraje"),
-      },
+      ...(hasIdentityPerm
+        ? {
+            contactoEmergencia: {
+              nombre: str(u.contacto, "contactoEmergenciaNombre"),
+              parentesco: str(u.contacto, "contactoEmergenciaParentesco"),
+              telefono: str(u.contacto, "contactoEmergenciaTelefono"),
+            },
+            vehiculo: {
+              placa: str(u.moto, "placaMoto"),
+              marca: str(u.moto, "marcaMoto"),
+              linea: str(u.moto, "lineaMoto"),
+              cilindraje: num(u.moto, "cilindraje"),
+            },
+          }
+        : {}),
       membresia: {
         numeroMiembro: str(u.membEco, "numeroMiembro"),
         nivel: targetUser.membershipLevel ?? null,

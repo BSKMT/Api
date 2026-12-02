@@ -164,39 +164,59 @@ export async function requestRefundHelper(
   const reference = `REF-${shortUserId}-${timestamp}-${crypto.randomBytes(4).toString("hex")}`;
 
   // M-05: Atomic upsert prevents concurrent duplicate pending refund requests.
-  const prior = await deps.creditTransactionModel.findOneAndUpdate(
-    {
-      userId,
-      transactionType: CreditTransactionType.CREDIT_REFUNDED,
-      "metadata.status": "pending-admin-approval",
-    },
-    {
-      $setOnInsert: {
+  let prior: ServiceCreditTransactionDocument | null;
+  try {
+    prior = await deps.creditTransactionModel.findOneAndUpdate(
+      {
         userId,
-        reference,
         transactionType: CreditTransactionType.CREDIT_REFUNDED,
-        creditSource: CreditSource.MEMBERSHIP,
-        amount: credit.amount,
-        description: `Reembolso de crédito de renovación parcial (${credit.installmentsPaid} cuotas)`,
-        metadata: {
-          installmentsPaid: credit.installmentsPaid,
-          status: "pending-admin-approval",
+        "metadata.status": "pending-admin-approval",
+      },
+      {
+        $setOnInsert: {
+          userId,
+          reference,
+          transactionType: CreditTransactionType.CREDIT_REFUNDED,
+          creditSource: CreditSource.MEMBERSHIP,
+          amount: credit.amount,
+          description: `Reembolso de crédito de renovación parcial (${credit.installmentsPaid} cuotas)`,
+          metadata: {
+            installmentsPaid: credit.installmentsPaid,
+            status: "pending-admin-approval",
+          },
         },
       },
-    },
-    { upsert: true, new: false },
-  );
+      { upsert: true, new: false },
+    );
+  } catch (err: unknown) {
+    if ((err as { code?: number })?.code === 11000) {
+      throw new ConflictException(
+        "Ya tienes una solicitud de reembolso pendiente.",
+      );
+    }
+    throw err;
+  }
   if (prior) {
     throw new ConflictException(
       `Ya tienes una solicitud de reembolso pendiente. Ref: ${prior.reference}`,
     );
   }
 
-  await deps.usersService.updatePartialPaymentCredit(userId, {
-    ...credit,
-    type: CreditType.REFUND_REQUESTED,
-    notes: `Reembolso solicitado - Pendiente aprobación admin. Ref: ${reference}`,
-  });
+  const didUpdate = await deps.usersService.updatePartialPaymentCreditIfType(
+    userId,
+    CreditType.REFUND_REQUESTED,
+    {
+      ...credit,
+      type: CreditType.REFUND_REQUESTED,
+      notes: `Reembolso solicitado - Pendiente aprobación admin. Ref: ${reference}`,
+    },
+  );
+  if (!didUpdate) {
+    await deps.creditTransactionModel.deleteOne({ reference }).catch(() => {});
+    throw new ConflictException(
+      "El estado de tu crédito cambió concurrentemente. Refresca e intenta de nuevo.",
+    );
+  }
 
   deps.logger.log(
     `Refund requested: user=${maskUserId(userId)} amount=${maskAmount(credit.amount)} ref=${maskReference(reference)}`,

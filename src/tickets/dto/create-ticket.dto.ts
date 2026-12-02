@@ -7,6 +7,7 @@ import {
   IsOptional,
   IsEmail,
   IsArray,
+  ArrayMaxSize,
 } from "class-validator";
 import {
   TicketCategory,
@@ -54,7 +55,9 @@ export class CreateTicketDto {
   customerPhone?: string;
 
   @IsArray()
+  @ArrayMaxSize(20)
   @IsString({ each: true })
+  @MaxLength(50, { each: true })
   @IsOptional()
   tags?: string[];
 }

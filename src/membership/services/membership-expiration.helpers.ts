@@ -7,6 +7,11 @@ import {
   NotificationType,
   NotificationPriority,
 } from "../../notifications/schemas/notification.schema";
+import {
+  AuditSeverity,
+  type SecurityAuditService,
+} from "../../common/audit/security-audit.service";
+import { maskUserId } from "../../common/utils/log-redact.util";
 
 export async function executeRevokeWithoutCredit(
   userModel: Model<UserDocument>,
@@ -14,10 +19,12 @@ export async function executeRevokeWithoutCredit(
   member: UserDocument,
   now: Date,
   logger: Logger,
+  onUserDemoted?: (betterAuthId?: string | null) => Promise<void>,
 ): Promise<void> {
   const updateResult = await userModel.findOneAndUpdate(
     {
       _id: member._id,
+      role: UserRole.MEMBER,
       membershipExpired: false,
       membershipGracePeriodEnd: { $lt: now },
     },
@@ -36,13 +43,17 @@ export async function executeRevokeWithoutCredit(
   );
   if (!updateResult) {
     logger.log(
-      `Skipping expiration for ${String(member._id)} — membership was renewed between find and update.`,
+      `Skipping expiration for ${maskUserId(String(member._id))} — membership was renewed or role changed between find and update.`,
     );
     return;
   }
 
+  if (onUserDemoted) {
+    await onUserDemoted(updateResult.betterAuthId);
+  }
+
   logger.log(
-    `User ${String(member._id)} reverted to user role after grace period expiration`,
+    `User ${maskUserId(String(member._id))} reverted to user role after grace period expiration`,
   );
 
   await notificationsService.create({
@@ -63,19 +74,48 @@ export async function executeRevokeWithPartialCredit(
   now: Date,
   partialRenewalCount: number,
   logger: Logger,
+  options?: {
+    computedCreditAmount?: number;
+    onUserDemoted?: (betterAuthId?: string | null) => Promise<void>;
+    auditService?: SecurityAuditService;
+  },
 ): Promise<void> {
-  const creditAmount = partialRenewalCount * INSTALLMENT_AMOUNT;
+  const creditAmount =
+    typeof options?.computedCreditAmount === "number" &&
+    options.computedCreditAmount > 0
+      ? options.computedCreditAmount
+      : partialRenewalCount * INSTALLMENT_AMOUNT;
 
   if (member.partialPaymentCredit) {
     logger.warn(
-      `Skipping credit grant for ${String(member._id)}: a credit already exists (${(member.partialPaymentCredit as { amount: number }).amount} COP, type ${(member.partialPaymentCredit as { type?: string }).type}). Manual reconciliation required.`,
+      `Skipping credit grant for ${maskUserId(String(member._id))}: a credit already exists (${(member.partialPaymentCredit as { amount: number }).amount} COP, type ${(member.partialPaymentCredit as { type?: string }).type}). Manual reconciliation required for ${partialRenewalCount} renewal installments (${creditAmount} COP).`,
     );
+    await options?.auditService?.recordEvent({
+      requestId: `cron-exp-${Date.now()}`,
+      eventType: "MEMBERSHIP_EXPIRATION_CREDIT_COLLISION",
+      severity: AuditSeverity.CRITICAL,
+      clientIp: "internal-cron",
+      method: "CRON",
+      path: "/api/internal/cron/membership-expiration",
+      statusCode: 200,
+      userId: String(member._id),
+      details: {
+        partialRenewalCount,
+        pendingRenewalCreditAmount: creditAmount,
+        existingCreditAmount: (
+          member.partialPaymentCredit as { amount?: number }
+        ).amount,
+        existingCreditType: (member.partialPaymentCredit as { type?: string })
+          .type,
+      },
+    });
     await executeRevokeWithoutCredit(
       userModel,
       notificationsService,
       member,
       now,
       logger,
+      options?.onUserDemoted,
     );
     return;
   }
@@ -83,6 +123,7 @@ export async function executeRevokeWithPartialCredit(
   const updateResult = await userModel.findOneAndUpdate(
     {
       _id: member._id,
+      role: UserRole.MEMBER,
       membershipExpired: false,
       membershipGracePeriodEnd: { $lt: now },
       partialPaymentCredit: null,
@@ -114,13 +155,17 @@ export async function executeRevokeWithPartialCredit(
   );
   if (!updateResult) {
     logger.log(
-      `Skipping expiration for ${String(member._id)} — membership was renewed between find and update, or a credit was set concurrently.`,
+      `Skipping expiration for ${maskUserId(String(member._id))} — membership was renewed, role changed, or a credit was set concurrently.`,
     );
     return;
   }
 
+  if (options?.onUserDemoted) {
+    await options.onUserDemoted(updateResult.betterAuthId);
+  }
+
   logger.log(
-    `User ${String(member._id)} reverted to user role. ${partialRenewalCount} renewal installments converted to pending credit (${creditAmount} COP). User must choose: membership credit, service credit, or refund.`,
+    `User ${maskUserId(String(member._id))} reverted to user role. ${partialRenewalCount} renewal installments converted to pending credit (${creditAmount} COP).`,
   );
 
   await notificationsService.create({

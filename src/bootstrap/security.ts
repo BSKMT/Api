@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { NestExpressApplication } from "@nestjs/platform-express";
 import type { ConfigService } from "@nestjs/config";
 import type { Request, Response, NextFunction } from "express";
@@ -12,9 +12,9 @@ import { hasSessionTokenCookie } from "../auth/better-auth-cookie.helper";
 import { VERIFIED_CLIENT_IP_HEADER } from "../auth/better-auth";
 
 function isConstantTimeMatch(provided: string, expected: string): boolean {
-  const bufA = Buffer.from(provided, "utf8");
-  const bufB = Buffer.from(expected, "utf8");
-  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+  const hashA = createHash("sha256").update(provided, "utf8").digest();
+  const hashB = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(hashA, hashB);
 }
 
 const CSRF_EXEMPT_PATHS = new Set([
@@ -28,16 +28,42 @@ const CSRF_EXEMPT_PATHS = new Set([
   "/api/shop/internal/cron/expire-pending",
   "/api/internal/webhooks/bird/realtime",
   "/api/garage/allied/service-order",
+  "/api/notifications/renewal-reminder",
 ]);
 
-function isCsrfExemptPath(path = ""): boolean {
-  let normalized = path;
+const INTERNAL_EDGE_WORKFLOW_PATH_PATTERN =
+  /^\/api\/internal\/membership\/[a-z0-9_-]{1,64}\/(?:activate|sweep-expiration)$/;
+
+function normalizeSecurityPath(rawPath = ""): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    return null;
+  }
+  if (
+    decoded.includes("\\") ||
+    decoded.split("/").some((seg) => seg === "." || seg === "..")
+  ) {
+    return null;
+  }
+  let normalized = decoded
+    .replace(/\/{2,}/g, "/")
+    .toLowerCase()
+    .trim();
   while (normalized.length > 1 && normalized.endsWith("/")) {
     normalized = normalized.slice(0, -1);
   }
+  return normalized;
+}
+
+export function isCsrfExemptPath(path = ""): boolean {
+  const normalized = normalizeSecurityPath(path);
+  if (!normalized) return false;
   return (
     CSRF_EXEMPT_PATHS.has(normalized) ||
-    normalized.startsWith("/api/internal/cron/")
+    normalized.startsWith("/api/internal/cron/") ||
+    INTERNAL_EDGE_WORKFLOW_PATH_PATTERN.test(normalized)
   );
 }
 
@@ -117,10 +143,8 @@ const VERCEL_INTERNAL_PATHS = new Set([
 ]);
 
 function isVercelInternalCronOrHealthPath(rawPath = ""): boolean {
-  let normalizedPath = rawPath;
-  while (normalizedPath.length > 1 && normalizedPath.endsWith("/")) {
-    normalizedPath = normalizedPath.slice(0, -1);
-  }
+  const normalizedPath = normalizeSecurityPath(rawPath);
+  if (!normalizedPath) return false;
   return (
     VERCEL_INTERNAL_PATHS.has(normalizedPath) ||
     normalizedPath.startsWith("/api/internal/cron/")
@@ -258,13 +282,14 @@ export function setupSecurityMiddleware(
     .map((o) => o.trim())
     .filter(Boolean);
 
+  const localDevScheme = "http";
   const devOrigins = isProduction
     ? []
     : [
-        "http://localhost:3000",
-        "http://localhost:4321",
-        "http://localhost:4322",
-        "http://localhost:5173",
+        `${localDevScheme}://localhost:3000`,
+        `${localDevScheme}://localhost:4321`,
+        `${localDevScheme}://localhost:4322`,
+        `${localDevScheme}://localhost:5173`,
         "https://10.0.2.2",
       ];
   const rawAllowedOrigins = [

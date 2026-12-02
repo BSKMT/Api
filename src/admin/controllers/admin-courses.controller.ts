@@ -8,10 +8,12 @@ import {
   Body,
   Param,
   Query,
+  Req,
   UseGuards,
   HttpCode,
   HttpStatus,
 } from "@nestjs/common";
+import type { Request } from "express";
 import { SessionGuard } from "../../auth/session.guard";
 import { RolesGuard } from "../../common/guards/roles.guard";
 import { Roles, Role } from "../../common/decorators";
@@ -20,6 +22,10 @@ import { CreateCourseDto } from "../dto/create-course.dto";
 import { UpdateCourseDto } from "../dto/update-course.dto";
 import { CourseStatus } from "../../events/schemas/course.schema";
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe";
+
+interface AuthenticatedRequest extends Request {
+  user: { userId: string; role?: string };
+}
 
 @Controller("admin/courses")
 @UseGuards(SessionGuard, RolesGuard)
@@ -51,31 +57,43 @@ export class AdminCoursesController {
 
   @Post()
   @HttpCode(HttpStatus.CREATED)
-  async create(@Body() dto: CreateCourseDto) {
-    return this.adminCoursesService.createCourse(dto);
+  async create(@Req() req: AuthenticatedRequest, @Body() dto: CreateCourseDto) {
+    return this.adminCoursesService.createCourse(dto, req.user.userId);
   }
 
   @Put(":slug")
   @Patch(":slug")
-  async update(@Param("slug") slug: string, @Body() dto: UpdateCourseDto) {
-    return this.adminCoursesService.updateCourse(slug, dto);
+  async update(
+    @Req() req: AuthenticatedRequest,
+    @Param("slug") slug: string,
+    @Body() dto: UpdateCourseDto,
+  ) {
+    return this.adminCoursesService.updateCourse(slug, dto, req.user.userId);
   }
 
   @Delete(":slug")
-  async remove(@Param("slug") slug: string) {
-    return this.adminCoursesService.deleteCourse(slug);
+  async remove(@Req() req: AuthenticatedRequest, @Param("slug") slug: string) {
+    return this.adminCoursesService.deleteCourse(slug, req.user.userId);
   }
 
   @Post(":slug/publish")
   @HttpCode(HttpStatus.OK)
-  async publish(@Param("slug") slug: string) {
-    return this.adminCoursesService.setStatus(slug, CourseStatus.PUBLISHED);
+  async publish(@Req() req: AuthenticatedRequest, @Param("slug") slug: string) {
+    return this.adminCoursesService.setStatus(
+      slug,
+      CourseStatus.PUBLISHED,
+      req.user.userId,
+    );
   }
 
   @Post(":slug/archive")
   @HttpCode(HttpStatus.OK)
-  async archive(@Param("slug") slug: string) {
-    return this.adminCoursesService.setStatus(slug, CourseStatus.ARCHIVED);
+  async archive(@Req() req: AuthenticatedRequest, @Param("slug") slug: string) {
+    return this.adminCoursesService.setStatus(
+      slug,
+      CourseStatus.ARCHIVED,
+      req.user.userId,
+    );
   }
 
   @Get(":slug/enrollments")
@@ -88,7 +106,10 @@ export class AdminCoursesController {
 
   @Post("enrollments/:id/cancel")
   @HttpCode(HttpStatus.OK)
-  async cancelEnrollment(@Param("id", ParseObjectIdPipe) id: string) {
-    return this.adminCoursesService.adminCancelEnrollment(id);
+  async cancelEnrollment(
+    @Req() req: AuthenticatedRequest,
+    @Param("id", ParseObjectIdPipe) id: string,
+  ) {
+    return this.adminCoursesService.adminCancelEnrollment(id, req.user.userId);
   }
 }

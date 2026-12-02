@@ -1,7 +1,8 @@
-import { IsString, IsIn, IsOptional } from "class-validator";
+import { IsString, IsIn, IsOptional, MaxLength } from "class-validator";
 
 export class CreatePaymentDto {
   @IsString()
+  @MaxLength(120)
   eventSlug!: string;
 
   @IsString()
@@ -24,9 +25,11 @@ export class CreatePaymentDto {
 
   @IsString()
   @IsOptional()
+  @MaxLength(120)
   productSlug?: string;
 
   @IsString()
   @IsOptional()
+  @MaxLength(120)
   relatedReference?: string;
 }

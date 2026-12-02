@@ -2,6 +2,8 @@ import { Logger } from "@nestjs/common";
 
 export interface SealedValue<T> {
   v: T;
+  /** Epoch milliseconds when this sealed cache value expires (defense-in-depth over KV TTL). */
+  e?: number;
   h: string;
 }
 
@@ -46,9 +48,22 @@ export class KvHmacHelper {
 
   private async getHmacKey(): Promise<CryptoKey> {
     if (this.hmacKey) return this.hmacKey;
+    const encoder = new TextEncoder();
+    const baseKey = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(this.secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const derived = await crypto.subtle.sign(
+      "HMAC",
+      baseKey,
+      encoder.encode("bskmt:kv-cache:v1"),
+    );
     this.hmacKey = await crypto.subtle.importKey(
       "raw",
-      new TextEncoder().encode(this.secret),
+      derived,
       { name: "HMAC", hash: "SHA-256" },
       false,
       ["sign"],

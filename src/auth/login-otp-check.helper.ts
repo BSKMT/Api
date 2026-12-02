@@ -110,8 +110,12 @@ async function promoteBetterAuthSessionOnOtpSuccess(
     return {
       maxAgeSeconds: rememberMe ? Math.floor(ttlMs / 1000) : undefined,
     };
-  } catch {
-    return {};
+  } catch (err) {
+    throw new HttpException(
+      "No fue posible finalizar la sesión autenticada. Intenta nuevamente.",
+      HttpStatus.SERVICE_UNAVAILABLE,
+      { cause: err },
+    );
   }
 }
 

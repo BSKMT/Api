@@ -8,6 +8,10 @@ import {
   WishlistItem,
   WishlistItemSchema,
 } from "./schemas/wishlist-item.schema";
+import {
+  Transaction,
+  TransactionSchema,
+} from "../payments/schemas/transaction.schema";
 import { UsersModule } from "../users/users.module";
 
 @Module({
@@ -16,6 +20,7 @@ import { UsersModule } from "../users/users.module";
       { name: Product.name, schema: ProductSchema },
       { name: Order.name, schema: OrderSchema },
       { name: WishlistItem.name, schema: WishlistItemSchema },
+      { name: Transaction.name, schema: TransactionSchema },
     ]),
     UsersModule,
   ],

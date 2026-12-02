@@ -34,22 +34,31 @@ export async function getOrCreateUserSavingsPlan(
   let plan = await savingsPlanModel.findOne({ userId, seasonYear });
   if (!plan) {
     const isMember = user.role === (UserRole.MEMBER as string);
-    const installmentsPaid = isMember
-      ? (user.renewalInstallmentsPaid ?? 0)
-      : (user.installmentsPaid ?? 0);
     const instAmount =
       pricingConfig.membership?.installmentAmount ?? INSTALLMENT_AMOUNT;
 
-    plan = await savingsPlanModel.create({
-      userId,
-      seasonYear,
-      isRenewal: isMember,
-      targetInstallments: INSTALLMENTS_TOTAL,
-      installmentsPaid,
-      totalAmountSaved: installmentsPaid * instAmount,
-      installmentAmount: instAmount,
-      status: SavingsPlanStatus.ACTIVE,
-    });
+    // CRIT-02: Never seed a brand-new season SavingsPlan from legacy user.installmentsPaid /
+    // user.renewalInstallmentsPaid (which would carry stale 12/12 counts into the next season).
+    // Legitimate carryover installments are pre-created atomically by executeReinstateMembership.
+    try {
+      plan = await savingsPlanModel.create({
+        userId,
+        seasonYear,
+        isRenewal: isMember,
+        targetInstallments: INSTALLMENTS_TOTAL,
+        installmentsPaid: 0,
+        totalAmountSaved: 0,
+        installmentAmount: instAmount,
+        status: SavingsPlanStatus.ACTIVE,
+      });
+    } catch (err: unknown) {
+      if ((err as { code?: number })?.code === 11000) {
+        plan = await savingsPlanModel.findOne({ userId, seasonYear });
+        if (!plan) throw err;
+      } else {
+        throw err;
+      }
+    }
   }
 
   return plan;

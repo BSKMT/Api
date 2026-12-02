@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { ConfigService } from "@nestjs/config";
 import type { EnvironmentConfig } from "../config/config.interface";
 import {
@@ -80,7 +81,8 @@ export function buildMembershipReference(
   const shortUserId = userId.slice(-8);
   const planPrefix = paymentPlan === "single" ? "MEM" : "MEMI";
   const renewSuffix = isRenewal ? "R" : "";
-  return `${planPrefix}${renewSuffix}-${shortUserId}-${installmentNumber}-${timestamp}`;
+  const randHex = randomBytes(4).toString("hex");
+  return `${planPrefix}${renewSuffix}-${shortUserId}-${installmentNumber}-${timestamp}-${randHex}`;
 }
 
 export function formatRenewalActivationMessage(

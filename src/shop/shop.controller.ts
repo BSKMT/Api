@@ -16,7 +16,8 @@ import {
   Logger,
 } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
-import { timingSafeEqual } from "node:crypto";
+import { Throttle } from "@nestjs/throttler";
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { Request } from "express";
 import { Public } from "../common/decorators";
 import { SessionGuard } from "../auth/session.guard";
@@ -84,6 +85,7 @@ export class ShopController {
    * (OWASP A01 — server-side enforcement).
    */
   @UseGuards(SessionGuard, IdentityVerifiedGuard)
+  @Throttle({ default: { ttl: 60000, limit: 5 } })
   @Post(["order", "orders"])
   @HttpCode(HttpStatus.CREATED)
   async createOrder(
@@ -181,12 +183,9 @@ export class ShopController {
         ? authorization.slice("Bearer ".length)
         : undefined) ??
       "";
-    const expectedBuf = Buffer.from(expected);
-    const providedBuf = Buffer.from(provided);
-    if (
-      providedBuf.length !== expectedBuf.length ||
-      !timingSafeEqual(providedBuf, expectedBuf)
-    ) {
+    const expectedHash = createHash("sha256").update(expected).digest();
+    const providedHash = createHash("sha256").update(provided).digest();
+    if (!provided || !timingSafeEqual(providedHash, expectedHash)) {
       this.logger.warn(
         "Unauthorized cron invocation — secret mismatch (or missing).",
       );
