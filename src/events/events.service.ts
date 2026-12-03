@@ -82,16 +82,14 @@ export class EventsService {
       this.logger,
     );
 
-    dispatchEventTicketIfEligible(
-      registration,
-      this.eventModel,
-      this.eventRegistrationModel,
-      this.userModel,
-      this.birdEmailService,
-      this.configService,
-      this.logger,
-      dto.eventSlug,
-    );
+    dispatchEventTicketIfEligible(registration, dto.eventSlug, {
+      eventModel: this.eventModel,
+      eventRegistrationModel: this.eventRegistrationModel,
+      userModel: this.userModel,
+      birdEmailService: this.birdEmailService,
+      configService: this.configService,
+      logger: this.logger,
+    });
 
     return registration;
   }
@@ -108,16 +106,14 @@ export class EventsService {
       this.logger,
     );
 
-    dispatchEventTicketIfEligible(
-      registration,
-      this.eventModel,
-      this.eventRegistrationModel,
-      this.userModel,
-      this.birdEmailService,
-      this.configService,
-      this.logger,
-      eventSlug,
-    );
+    dispatchEventTicketIfEligible(registration, eventSlug, {
+      eventModel: this.eventModel,
+      eventRegistrationModel: this.eventRegistrationModel,
+      userModel: this.userModel,
+      birdEmailService: this.birdEmailService,
+      configService: this.configService,
+      logger: this.logger,
+    });
 
     return registration;
   }
@@ -165,16 +161,14 @@ export class EventsService {
     );
 
     if (registration.paymentConfirmed) {
-      dispatchEventTicketIfEligible(
-        registration,
-        this.eventModel,
-        this.eventRegistrationModel,
-        this.userModel,
-        this.birdEmailService,
-        this.configService,
-        this.logger,
-        eventSlug,
-      );
+      dispatchEventTicketIfEligible(registration, eventSlug, {
+        eventModel: this.eventModel,
+        eventRegistrationModel: this.eventRegistrationModel,
+        userModel: this.userModel,
+        birdEmailService: this.birdEmailService,
+        configService: this.configService,
+        logger: this.logger,
+      });
     }
 
     return registration;

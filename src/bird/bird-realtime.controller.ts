@@ -96,6 +96,56 @@ export class BirdRealtimeController {
     return this.dedupIndexesReady;
   }
 
+  private async tryClaimMongoWebhookDedup(
+    webhookId: string,
+    now: number,
+  ): Promise<"claimed" | "duplicate" | null> {
+    if (!process.env.MONGODB_URI) {
+      return null;
+    }
+    try {
+      await this.ensureDedupIndexes();
+      const col = getMongoDb().collection(BIRD_WEBHOOK_DEDUP_COLLECTION);
+      await col.insertOne({
+        webhookId,
+        createdAt: new Date(now),
+        expiresAt: new Date(now + WEBHOOK_DEDUP_TTL_SECONDS * 1000),
+      });
+      this.rememberLocalWebhookId(webhookId);
+      return "claimed";
+    } catch (err: unknown) {
+      if (isDuplicateKeyError(err)) {
+        this.rememberLocalWebhookId(webhookId);
+        return "duplicate";
+      }
+      this.logger.warn(
+        `MongoDB webhook dedup fallback to KV/local: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
+      );
+      return null;
+    }
+  }
+
+  private async isDuplicateInKvDedup(webhookId: string): Promise<boolean> {
+    if (!this.kvCache) {
+      return false;
+    }
+    try {
+      const seen = await this.kvCache.get<boolean>(
+        `bird:wh:${webhookId}`,
+        true,
+      );
+      if (seen === true) {
+        return true;
+      }
+      await this.kvCache
+        .set(`bird:wh:${webhookId}`, true, WEBHOOK_DEDUP_TTL_SECONDS, true)
+        .catch(() => {});
+    } catch {
+      // Degrade gracefully when KV is unavailable
+    }
+    return false;
+  }
+
   /**
    * AUD-09: Atomic cross-instance deduplication via MongoDB unique index (with graceful
    * KV + local fallback when MongoDB is unavailable in isolated unit tests).
@@ -112,44 +162,14 @@ export class BirdRealtimeController {
       this.seenWebhookIds.delete(webhookId);
     }
 
-    if (process.env.MONGODB_URI) {
-      try {
-        await this.ensureDedupIndexes();
-        const col = getMongoDb().collection(BIRD_WEBHOOK_DEDUP_COLLECTION);
-        await col.insertOne({
-          webhookId,
-          createdAt: new Date(now),
-          expiresAt: new Date(now + WEBHOOK_DEDUP_TTL_SECONDS * 1000),
-        });
-        this.rememberLocalWebhookId(webhookId);
-        return "claimed";
-      } catch (err: unknown) {
-        if (isDuplicateKeyError(err)) {
-          this.rememberLocalWebhookId(webhookId);
-          return "duplicate";
-        }
-        this.logger.warn(
-          `MongoDB webhook dedup fallback to KV/local: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
-        );
-      }
+    const mongoResult = await this.tryClaimMongoWebhookDedup(webhookId, now);
+    if (mongoResult) {
+      return mongoResult;
     }
 
-    if (this.kvCache) {
-      try {
-        const seen = await this.kvCache.get<boolean>(
-          `bird:wh:${webhookId}`,
-          true,
-        );
-        if (seen === true) {
-          this.rememberLocalWebhookId(webhookId);
-          return "duplicate";
-        }
-        await this.kvCache
-          .set(`bird:wh:${webhookId}`, true, WEBHOOK_DEDUP_TTL_SECONDS, true)
-          .catch(() => {});
-      } catch {
-        // Degrade gracefully when KV is unavailable
-      }
+    if (await this.isDuplicateInKvDedup(webhookId)) {
+      this.rememberLocalWebhookId(webhookId);
+      return "duplicate";
     }
 
     this.rememberLocalWebhookId(webhookId);

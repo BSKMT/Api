@@ -367,47 +367,38 @@ export async function executeVerifyMotorcycleWithRunt(
   };
 }
 
-export async function executeSyncMotorcycleWithVerifik(
+async function ensureMotorcycleRuntVerified(
   verifikService: VerifikService,
-  user: UserDocumentSource,
   moto: GarageMotorcycleDocument,
-  dto: VerifyRuntDto | undefined,
-  userId: string,
-  logger: Logger,
-) {
-  let docType = "CC";
-  let docNum = "";
-  try {
-    const res = resolveUserDocumentForRunt(user, dto, moto);
-    docType = res.documentType;
-    docNum = res.documentNumber;
-  } catch {
-    docNum = moto.runtDocumentHolder || "";
-  }
+  docType: string,
+  docNum: string,
+): Promise<void> {
+  if (moto.isRuntVerified) return;
 
-  // AUD-H06: Gate secondary paid Verifik diagnostic calls on verified RUNT match or existing isRuntVerified.
-  if (!moto.isRuntVerified) {
-    const canQueryOwnerBound =
-      Boolean(docNum) && RUNT_VEHICLE_ALLOWED_DOC_TYPES.has(docType);
-    if (!canQueryOwnerBound) {
-      throw new BadRequestException(RUNT_OWNER_DOC_REQUIRED_MESSAGE);
-    }
-    const runtCheck = await verifikService.verifyRuntVehicle(
-      docType,
-      docNum,
-      moto.plate,
+  const canQueryOwnerBound =
+    Boolean(docNum) && RUNT_VEHICLE_ALLOWED_DOC_TYPES.has(docType);
+  if (!canQueryOwnerBound) {
+    throw new BadRequestException(RUNT_OWNER_DOC_REQUIRED_MESSAGE);
+  }
+  const runtCheck = await verifikService.verifyRuntVehicle(
+    docType,
+    docNum,
+    moto.plate,
+  );
+  if (!runtCheck.ok || !runtCheck.ownershipVerified) {
+    throw new BadRequestException(
+      runtCheck.ok
+        ? "Debes confirmar la motocicleta en el RUNT con el documento del propietario antes de ejecutar el diagnóstico completo."
+        : runtCheck.message,
     );
-    if (!runtCheck.ok || !runtCheck.ownershipVerified) {
-      throw new BadRequestException(
-        !runtCheck.ok
-          ? runtCheck.message
-          : "Debes confirmar la motocicleta en el RUNT con el documento del propietario antes de ejecutar el diagnóstico completo.",
-      );
-    }
-    applyRuntSync(moto, runtCheck.record, docNum, true, docType);
   }
+  applyRuntSync(moto, runtCheck.record, docNum, true, docType);
+}
 
-  const existingFallback: Partial<VerifikRuntVehicleRecord> = {
+function buildVerifikExistingFallback(
+  moto: GarageMotorcycleDocument,
+): Partial<VerifikRuntVehicleRecord> {
+  return {
     plate: moto.plate,
     brand: moto.brand,
     modelLine: moto.modelLine,
@@ -435,7 +426,48 @@ export async function executeSyncMotorcycleWithVerifik(
         }
       : null,
   };
+}
 
+function applyDiagnosticLicenseExpiry(
+  moto: GarageMotorcycleDocument,
+  license?: { status?: string | null; expiryDate?: string | null } | null,
+): void {
+  if (!license) return;
+  if (license.status === "NO_REGISTRA") {
+    moto.licenseExpiryDate = null;
+    return;
+  }
+  if (license.status === "DESCONOCIDO" || !license.expiryDate) {
+    return;
+  }
+  const parsedLicExpiry = new Date(license.expiryDate);
+  if (!Number.isNaN(parsedLicExpiry.getTime())) {
+    moto.licenseExpiryDate = parsedLicExpiry;
+  }
+}
+
+export async function executeSyncMotorcycleWithVerifik(
+  verifikService: VerifikService,
+  user: UserDocumentSource,
+  moto: GarageMotorcycleDocument,
+  dto: VerifyRuntDto | undefined,
+  userId: string,
+  logger: Logger,
+) {
+  let docType = "CC";
+  let docNum = "";
+  try {
+    const res = resolveUserDocumentForRunt(user, dto, moto);
+    docType = res.documentType;
+    docNum = res.documentNumber;
+  } catch {
+    docNum = moto.runtDocumentHolder || "";
+  }
+
+  // AUD-H06: Gate secondary paid Verifik diagnostic calls on verified RUNT match or existing isRuntVerified.
+  await ensureMotorcycleRuntVerified(verifikService, moto, docType, docNum);
+
+  const existingFallback = buildVerifikExistingFallback(moto);
   const authenticatedDriverDoc = resolveAuthenticatedDriverDocument(user);
 
   const diagnostic = await verifikService.getFullVehicleDiagnostic(
@@ -453,7 +485,11 @@ export async function executeSyncMotorcycleWithVerifik(
   let updatedFields: string[] = [];
   let discrepancies: string[] = [];
 
-  if (!diagnostic.runtUnavailable) {
+  if (diagnostic.runtUnavailable) {
+    logger.warn(
+      `Motorcycle ${sanitizeForLog(moto.plate)} synced with partial data (RUNT offline: ${sanitizeForLog(diagnostic.runtMessage ?? "")})`,
+    );
+  } else {
     const syncRes = applyRuntSync(
       moto,
       diagnostic.vehicle,
@@ -463,10 +499,6 @@ export async function executeSyncMotorcycleWithVerifik(
     );
     updatedFields = syncRes.updatedFields;
     discrepancies = syncRes.discrepancies;
-  } else {
-    logger.warn(
-      `Motorcycle ${sanitizeForLog(moto.plate)} synced with partial data (RUNT offline: ${sanitizeForLog(diagnostic.runtMessage ?? "")})`,
-    );
   }
 
   moto.fasecoldaCode = diagnostic.valuation.fasecoldaCode ?? moto.fasecoldaCode;
@@ -493,18 +525,7 @@ export async function executeSyncMotorcycleWithVerifik(
   moto.sinisterCount = diagnostic.sinister.sinisterCount;
   moto.sinisterStatus = diagnostic.sinister.status;
   moto.sinisterDetails = diagnostic.sinister.records;
-  if (diagnostic.license?.status === "NO_REGISTRA") {
-    moto.licenseExpiryDate = null;
-  } else if (
-    diagnostic.license &&
-    diagnostic.license.status !== "DESCONOCIDO" &&
-    diagnostic.license.expiryDate
-  ) {
-    const parsedLicExpiry = new Date(diagnostic.license.expiryDate);
-    if (!Number.isNaN(parsedLicExpiry.getTime())) {
-      moto.licenseExpiryDate = parsedLicExpiry;
-    }
-  }
+  applyDiagnosticLicenseExpiry(moto, diagnostic.license);
   moto.picoYPlacaRestrictedToday = diagnostic.picoYPlaca.hasRestrictionToday;
   moto.fullDiagnosticLastSyncedAt = new Date();
 

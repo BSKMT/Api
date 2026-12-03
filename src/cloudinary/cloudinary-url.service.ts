@@ -162,6 +162,52 @@ export class CloudinaryUrlService {
     };
   }
 
+  private extractPublicIdFromUrl(trimmed: string): string | null {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return null;
+    }
+
+    const isAllowedHost =
+      parsed.hostname === "res.cloudinary.com" ||
+      parsed.hostname.endsWith(".cloudinary.com");
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.username ||
+      parsed.password ||
+      !isAllowedHost
+    ) {
+      return null;
+    }
+
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(parsed.pathname);
+    } catch {
+      return null;
+    }
+
+    const configuredCloudName = (
+      this.configService.get<string>("CLOUDINARY_CLOUD_NAME") ||
+      this.cloudinary.config().cloud_name ||
+      ""
+    ).trim();
+    if (
+      configuredCloudName &&
+      !decodedPath.startsWith(`/${configuredCloudName}/image/upload/`)
+    ) {
+      return null;
+    }
+
+    const uploadMatch =
+      /^\/[a-zA-Z0-9_-]+\/image\/upload\/(?:[^/]+\/)*?(?:v\d+\/)?(bskmt\/[a-zA-Z0-9/_-]{1,200})(?:\.[a-zA-Z0-9]{1,8})?$/.exec(
+        decodedPath,
+      );
+    return uploadMatch ? uploadMatch[1] : null;
+  }
+
   getOptimizedUrl(
     publicIdOrUrl: string,
     options?: OptimizedUrlOptions,
@@ -170,60 +216,13 @@ export class CloudinaryUrlService {
     const trimmed = publicIdOrUrl.trim();
     if (!trimmed) return "";
 
-    let publicId = trimmed;
     // Case-insensitive scheme check rejects HTTP://, javascript:, data:, etc.
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
-      let parsed: URL;
-      try {
-        parsed = new URL(trimmed);
-      } catch {
-        return "";
-      }
-      if (
-        parsed.protocol !== "https:" ||
-        parsed.username ||
-        parsed.password ||
-        !(
-          parsed.hostname === "res.cloudinary.com" ||
-          parsed.hostname.endsWith(".cloudinary.com")
-        )
-      ) {
-        return "";
-      }
-
-      const configuredCloudName = (
-        this.configService.get<string>("CLOUDINARY_CLOUD_NAME") ||
-        this.cloudinary.config().cloud_name ||
-        ""
-      ).trim();
-
-      let decodedPath: string;
-      try {
-        decodedPath = decodeURIComponent(parsed.pathname);
-      } catch {
-        return "";
-      }
-
-      if (
-        configuredCloudName &&
-        !decodedPath.startsWith(`/${configuredCloudName}/image/upload/`)
-      ) {
-        return "";
-      }
-
-      const uploadMatch =
-        /^\/[a-zA-Z0-9_-]+\/image\/upload\/(?:[^/]+\/)*?(?:v\d+\/)?(bskmt\/[a-zA-Z0-9/_-]{1,200})(?:\.[a-zA-Z0-9]{1,8})?$/.exec(
-          decodedPath,
-        );
-      if (!uploadMatch) {
-        return "";
-      }
-      publicId = uploadMatch[1];
-    } else {
-      publicId = trimmed.replace(/^\/+/, "").replace(/\.[a-zA-Z0-9]{1,8}$/, "");
-    }
+    const publicId = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+      ? this.extractPublicIdFromUrl(trimmed)
+      : trimmed.replace(/^\/+/, "").replace(/\.[a-zA-Z0-9]{1,8}$/, "");
 
     if (
+      !publicId ||
       !STRICT_PUBLIC_ID_PATTERN.test(publicId) ||
       publicId.includes("..") ||
       publicId.includes("//")

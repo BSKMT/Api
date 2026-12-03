@@ -125,16 +125,32 @@ export async function executeCreateMaintenance(
   return saved;
 }
 
+export interface AlliedServiceOrderDeps {
+  motorcycleModel: Model<GarageMotorcycleDocument>;
+  maintenanceModel: Model<MaintenanceLogDocument>;
+  odometerModel: Model<OdometerLogDocument>;
+  logger: Logger;
+  securityAudit?: SecurityAuditService;
+}
+
+export interface AlliedServiceOrderOptions {
+  authenticatedWorkshopName?: string;
+  auditContext?: AlliedOrderAuditContext;
+}
+
 export async function executeRecordAlliedServiceOrder(
-  motorcycleModel: Model<GarageMotorcycleDocument>,
-  maintenanceModel: Model<MaintenanceLogDocument>,
-  odometerModel: Model<OdometerLogDocument>,
+  deps: AlliedServiceOrderDeps,
   dto: AlliedServiceOrderDto,
-  logger: Logger,
-  authenticatedWorkshopName?: string,
-  securityAudit?: SecurityAuditService,
-  auditContext?: AlliedOrderAuditContext,
+  options?: AlliedServiceOrderOptions,
 ) {
+  const {
+    motorcycleModel,
+    maintenanceModel,
+    odometerModel,
+    logger,
+    securityAudit,
+  } = deps;
+  const { authenticatedWorkshopName, auditContext } = options ?? {};
   // AUD-H05: Never trust client dto.alliedWorkshopName over the server-configured workshop name.
   const effectiveWorkshopName = resolveVerifiedWorkshopName(
     authenticatedWorkshopName,

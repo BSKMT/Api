@@ -285,16 +285,11 @@ export class GestionArphaService {
     };
   }
 
-  async updateStatus(
-    requestId: string,
+  private validateStatusTransitionPermissions(
+    request: ArphaRequestDocument,
     dto: UpdateGestionStatusDto,
     user: { userId: string; role?: string; subrol?: string | null },
-  ) {
-    const request = await this.arphaRequestModel.findById(requestId);
-    if (!request) {
-      throw new NotFoundException("Solicitud ARPHA no encontrada");
-    }
-
+  ): { isLeaderOrAdmin: boolean; isFieldGestorClaiming: boolean } {
     if (
       request.status === ArphaRequestStatus.COMPLETED ||
       request.status === ArphaRequestStatus.CANCELLED
@@ -351,6 +346,19 @@ export class GestionArphaService {
       );
     }
 
+    return { isLeaderOrAdmin, isFieldGestorClaiming };
+  }
+
+  private buildStatusUpdateQuery(
+    requestId: string,
+    request: ArphaRequestDocument,
+    dto: UpdateGestionStatusDto,
+    actor: {
+      userId: string;
+      isLeaderOrAdmin: boolean;
+      isFieldGestorClaiming: boolean;
+    },
+  ): { filter: Record<string, unknown>; updateDoc: Record<string, unknown> } {
     const filter: Record<string, unknown> = {
       _id: requestId,
       status: request.status,
@@ -360,13 +368,13 @@ export class GestionArphaService {
     };
     const updateUnset: Record<string, 1> = {};
 
-    if (isFieldGestorClaiming) {
+    if (actor.isFieldGestorClaiming) {
       // Atomic self-claim prevents two field gestores from claiming the same PENDING request simultaneously.
       filter.assignedGestorId = null;
-      updateSet.assignedGestorId = user.userId;
+      updateSet.assignedGestorId = actor.userId;
       updateSet.assignedType = "campo";
-    } else if (!isLeaderOrAdmin) {
-      filter.assignedGestorId = user.userId;
+    } else if (!actor.isLeaderOrAdmin) {
+      filter.assignedGestorId = actor.userId;
     }
 
     if (dto.resolution) {
@@ -387,6 +395,28 @@ export class GestionArphaService {
     if (Object.keys(updateUnset).length > 0) {
       updateDoc.$unset = updateUnset;
     }
+
+    return { filter, updateDoc };
+  }
+
+  async updateStatus(
+    requestId: string,
+    dto: UpdateGestionStatusDto,
+    user: { userId: string; role?: string; subrol?: string | null },
+  ) {
+    const request = await this.arphaRequestModel.findById(requestId);
+    if (!request) {
+      throw new NotFoundException("Solicitud ARPHA no encontrada");
+    }
+
+    const { isLeaderOrAdmin, isFieldGestorClaiming } =
+      this.validateStatusTransitionPermissions(request, dto, user);
+    const { filter, updateDoc } = this.buildStatusUpdateQuery(
+      requestId,
+      request,
+      dto,
+      { userId: user.userId, isLeaderOrAdmin, isFieldGestorClaiming },
+    );
 
     const updated = await this.arphaRequestModel.findOneAndUpdate(
       filter,

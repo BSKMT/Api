@@ -6,7 +6,7 @@ import { B2bContact, B2bContactDocument } from "./schemas/b2b-contact.schema";
 import { sanitizeForLog } from "../common/utils/log-redact.util";
 
 function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return value.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
 }
 
 @Injectable()

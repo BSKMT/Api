@@ -310,7 +310,7 @@ export class MembershipExpirationService {
   }> {
     const now = new Date();
     const member = await this.userModel.findById(userId);
-    if (!member || member.role !== (UserRole.MEMBER as string)) {
+    if (member?.role !== (UserRole.MEMBER as string)) {
       return {
         membershipId,
         expired: true,

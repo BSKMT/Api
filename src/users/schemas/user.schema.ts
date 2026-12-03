@@ -246,32 +246,28 @@ UserSchema.post("find", (docs: unknown[]) => {
 UserSchema.post("findOne", (doc: unknown) =>
   decryptSensitiveProfileFields(doc),
 );
+const SENSITIVE_PROFILE_DOT_KEYS = [
+  "profile.salud-seguridad",
+  "profile.documentacion-legal",
+] as const;
+
+function encryptSensitiveTarget(target: Record<string, unknown>): void {
+  if (target.profile && typeof target.profile === "object") {
+    encryptUserProfileSensitiveFields(target.profile);
+  }
+  for (const dotKey of SENSITIVE_PROFILE_DOT_KEYS) {
+    if (target[dotKey] !== undefined && target[dotKey] !== null) {
+      target[dotKey] = encryptSensitiveField(target[dotKey]);
+    }
+  }
+}
+
 function encryptUpdatePayload(update: Record<string, unknown> | null): void {
   if (!update || Array.isArray(update)) return;
-  if (update.profile && typeof update.profile === "object") {
-    encryptUserProfileSensitiveFields(update.profile);
-  }
-  for (const dotKey of [
-    "profile.salud-seguridad",
-    "profile.documentacion-legal",
-  ]) {
-    if (update[dotKey] !== undefined && update[dotKey] !== null) {
-      update[dotKey] = encryptSensitiveField(update[dotKey]);
-    }
-  }
+  encryptSensitiveTarget(update);
   const setObj = update.$set as Record<string, unknown> | undefined;
   if (setObj && typeof setObj === "object") {
-    if (setObj.profile && typeof setObj.profile === "object") {
-      encryptUserProfileSensitiveFields(setObj.profile);
-    }
-    for (const dotKey of [
-      "profile.salud-seguridad",
-      "profile.documentacion-legal",
-    ]) {
-      if (setObj[dotKey] !== undefined && setObj[dotKey] !== null) {
-        setObj[dotKey] = encryptSensitiveField(setObj[dotKey]);
-      }
-    }
+    encryptSensitiveTarget(setObj);
   }
 }
 

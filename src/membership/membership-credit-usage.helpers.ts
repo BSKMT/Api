@@ -22,42 +22,52 @@ export interface CreditUsageDeps {
   logger: Logger;
 }
 
-export async function useCreditHelper(
+async function findExistingIdempotentCreditUse(
   deps: CreditUsageDeps,
   userId: string,
+  idempotencyKey?: string,
+): Promise<{
+  success: true;
+  amountUsed: number;
+  remainingCredit: number;
+  reference: string;
+} | null> {
+  if (!idempotencyKey) return null;
+
+  const prior = await deps.creditTransactionModel
+    .findOne({
+      userId,
+      transactionType: CreditTransactionType.CREDIT_USED,
+      "metadata.idempotencyKey": idempotencyKey,
+    })
+    .lean();
+  if (!prior) return null;
+
+  const fresh = await deps.usersService.findById(userId);
+  const remainingCredit = fresh?.partialPaymentCredit
+    ? (fresh.partialPaymentCredit.amount ?? 0) -
+      (fresh.partialPaymentCredit.usedAmount ?? 0)
+    : 0;
+  return {
+    success: true,
+    amountUsed: prior.amount,
+    remainingCredit,
+    reference: prior.reference,
+  };
+}
+
+function validateUserCreditForUse(
+  credit:
+    | {
+        type: CreditType;
+        amount: number;
+        usedAmount: number;
+        expiresAt: Date | null;
+      }
+    | null
+    | undefined,
   dto: UseCreditDto,
-) {
-  const user = await deps.usersService.findById(userId);
-  if (!user) throw new NotFoundException("Usuario no encontrado");
-
-  // M-18: idempotency
-  if (dto.idempotencyKey) {
-    const prior = await deps.creditTransactionModel
-      .findOne({
-        userId,
-        transactionType: CreditTransactionType.CREDIT_USED,
-        "metadata.idempotencyKey": dto.idempotencyKey,
-      })
-      .lean();
-    if (prior) {
-      deps.logger.log(
-        `Credit use idempotency hit: user=${maskUserId(userId)} ref=${prior.reference}`,
-      );
-      const fresh = await deps.usersService.findById(userId);
-      const remainingCredit = fresh?.partialPaymentCredit
-        ? (fresh.partialPaymentCredit.amount ?? 0) -
-          (fresh.partialPaymentCredit.usedAmount ?? 0)
-        : 0;
-      return {
-        success: true,
-        amountUsed: prior.amount,
-        remainingCredit,
-        reference: prior.reference,
-      };
-    }
-  }
-
-  const credit = user.partialPaymentCredit;
+): { expectedType: CreditType; availableAmount: number; usedAmount: number } {
   if (!credit) {
     throw new BadRequestException("No tienes crédito disponible");
   }
@@ -90,12 +100,39 @@ export async function useCreditHelper(
     );
   }
 
+  return { expectedType, availableAmount, usedAmount: credit.usedAmount };
+}
+
+export async function useCreditHelper(
+  deps: CreditUsageDeps,
+  userId: string,
+  dto: UseCreditDto,
+) {
+  const user = await deps.usersService.findById(userId);
+  if (!user) throw new NotFoundException("Usuario no encontrado");
+
+  // M-18: idempotency
+  const priorHit = await findExistingIdempotentCreditUse(
+    deps,
+    userId,
+    dto.idempotencyKey,
+  );
+  if (priorHit) {
+    deps.logger.log(
+      `Credit use idempotency hit: user=${maskUserId(userId)} ref=${priorHit.reference}`,
+    );
+    return priorHit;
+  }
+
+  const { expectedType, availableAmount, usedAmount } =
+    validateUserCreditForUse(user.partialPaymentCredit, dto);
+
   // A-3/A-4: Use atomic $inc with optimistic locking on expectedUsedAmount and CreditType guard
   const updated =
     await deps.usersService.incrementPartialPaymentCreditUsedAmount(
       userId,
       dto.amount,
-      credit.usedAmount,
+      usedAmount,
       expectedType,
     );
   if (!updated) {
@@ -124,25 +161,13 @@ export async function useCreditHelper(
       .revertPartialPaymentCredit(userId, dto.amount)
       .catch(() => {});
     if ((err as { code?: number })?.code === 11000 && dto.idempotencyKey) {
-      const existing = await deps.creditTransactionModel
-        .findOne({
-          userId,
-          transactionType: CreditTransactionType.CREDIT_USED,
-          "metadata.idempotencyKey": dto.idempotencyKey,
-        })
-        .lean();
-      if (existing) {
-        const fresh = await deps.usersService.findById(userId);
-        const remainingCredit = fresh?.partialPaymentCredit
-          ? (fresh.partialPaymentCredit.amount ?? 0) -
-            (fresh.partialPaymentCredit.usedAmount ?? 0)
-          : 0;
-        return {
-          success: true,
-          amountUsed: existing.amount,
-          remainingCredit,
-          reference: existing.reference,
-        };
+      const existingHit = await findExistingIdempotentCreditUse(
+        deps,
+        userId,
+        dto.idempotencyKey,
+      );
+      if (existingHit) {
+        return existingHit;
       }
     }
     throw err;

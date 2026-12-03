@@ -146,14 +146,16 @@ export class ShopService implements OnModuleInit {
     membershipLevel: string | null = null,
   ) {
     return executeCreateOrder(
-      this.orderModel,
-      this.productModel,
+      {
+        orderModel: this.orderModel,
+        productModel: this.productModel,
+        logger: this.logger,
+        kvCache: this.kvCache,
+        transactionModel: this.transactionModel,
+      },
       userId,
       dto,
       membershipLevel,
-      this.logger,
-      this.kvCache,
-      this.transactionModel,
     );
   }
 

@@ -82,6 +82,47 @@ export function verifyTurnstileAttestation(
   return false;
 }
 
+function assertTurnstileSiteverifyResult(
+  data: { success?: boolean; hostname?: string; action?: string },
+  expectedAction: string | undefined,
+  logger?: Logger,
+): void {
+  if (!data.success) {
+    logger?.warn("Turnstile siteverify failed — challenge rejected the token");
+    throw new BadRequestException(
+      "No pudimos verificar que eres humano. Intenta de nuevo.",
+    );
+  }
+
+  const normalizedHostname =
+    typeof data.hostname === "string" ? data.hostname.trim().toLowerCase() : "";
+  if (
+    process.env.NODE_ENV === "production" &&
+    normalizedHostname &&
+    !PRODUCTION_TURNSTILE_HOSTNAMES.has(normalizedHostname)
+  ) {
+    logger?.warn(
+      "Turnstile siteverify rejected token from unexpected hostname",
+    );
+    throw new BadRequestException(
+      "No pudimos verificar que eres humano. Intenta de nuevo.",
+    );
+  }
+
+  const normalizedAction =
+    typeof data.action === "string" ? data.action.trim() : "";
+  if (
+    expectedAction &&
+    normalizedAction &&
+    normalizedAction !== expectedAction
+  ) {
+    logger?.warn("Turnstile siteverify rejected token action mismatch");
+    throw new BadRequestException(
+      "No pudimos verificar que eres humano. Intenta de nuevo.",
+    );
+  }
+}
+
 /**
  * Verifica el token de Cloudflare Turnstile contra el endpoint oficial `siteverify`.
  *
@@ -105,12 +146,8 @@ export async function verifyTurnstileToken(
     return;
   }
 
-  if (
-    !token ||
-    typeof token !== "string" ||
-    token.trim().length < 10 ||
-    token.trim().length > 4096
-  ) {
+  const trimmedToken = typeof token === "string" ? token.trim() : "";
+  if (trimmedToken.length < 10 || trimmedToken.length > 4096) {
     logger?.warn("Turnstile verification failed: missing or invalid token");
     throw new BadRequestException(
       "Completa la verificación de seguridad (Turnstile) para continuar.",
@@ -120,7 +157,7 @@ export async function verifyTurnstileToken(
   try {
     const body = new URLSearchParams({
       secret,
-      response: token.trim(),
+      response: trimmedToken,
     });
     if (ip) {
       body.set("remoteip", ip);
@@ -149,41 +186,7 @@ export async function verifyTurnstileToken(
       hostname?: string;
       action?: string;
     };
-
-    if (!data.success) {
-      logger?.warn(
-        "Turnstile siteverify failed — challenge rejected the token",
-      );
-      throw new BadRequestException(
-        "No pudimos verificar que eres humano. Intenta de nuevo.",
-      );
-    }
-
-    if (
-      process.env.NODE_ENV === "production" &&
-      typeof data.hostname === "string" &&
-      data.hostname.trim().length > 0 &&
-      !PRODUCTION_TURNSTILE_HOSTNAMES.has(data.hostname.trim().toLowerCase())
-    ) {
-      logger?.warn(
-        "Turnstile siteverify rejected token from unexpected hostname",
-      );
-      throw new BadRequestException(
-        "No pudimos verificar que eres humano. Intenta de nuevo.",
-      );
-    }
-
-    if (
-      expectedAction &&
-      typeof data.action === "string" &&
-      data.action.trim().length > 0 &&
-      data.action.trim() !== expectedAction
-    ) {
-      logger?.warn("Turnstile siteverify rejected token action mismatch");
-      throw new BadRequestException(
-        "No pudimos verificar que eres humano. Intenta de nuevo.",
-      );
-    }
+    assertTurnstileSiteverifyResult(data, expectedAction, logger);
   } catch (err) {
     if (err instanceof BadRequestException) {
       throw err;

@@ -47,6 +47,31 @@ const SUBROLE_TO_ADMIN_MODULE: Record<string, string> = {
 export class GestionGuard implements CanActivate {
   constructor(private readonly reflector: Reflector) {}
 
+  private authorizeAdmin(
+    adminPermissions: string[] | undefined,
+    requiredSubroles: (UserSubrole | string)[] | undefined,
+  ): boolean {
+    const adminPerms = Array.isArray(adminPermissions) ? adminPermissions : [];
+    if (adminPerms.includes("*")) {
+      return true;
+    }
+    if (!requiredSubroles || requiredSubroles.length === 0) {
+      throw new ForbiddenException(
+        "Acceso denegado: ruta de gestión sin subroles operativos definidos (Fail-Closed)",
+      );
+    }
+    const hasPerm = requiredSubroles.some((reqSub) => {
+      const mod = SUBROLE_TO_ADMIN_MODULE[reqSub];
+      return mod ? adminPerms.includes(mod) : false;
+    });
+    if (hasPerm) {
+      return true;
+    }
+    throw new ForbiddenException(
+      "Acceso denegado: tu rol de administrador no posee permisos para este módulo de gestión",
+    );
+  }
+
   canActivate(context: ExecutionContext): boolean {
     const requiredSubroles = this.reflector.getAllAndOverride<
       (UserSubrole | string)[]
@@ -80,26 +105,9 @@ export class GestionGuard implements CanActivate {
 
     // Role 'admin' has access if unrestricted or if permission matches required module
     if (request.user.role === UserRole.ADMIN) {
-      const adminPerms = Array.isArray(request.user.adminPermissions)
-        ? request.user.adminPermissions
-        : [];
-      if (adminPerms.includes("*")) {
-        return true;
-      }
-      if (!requiredSubroles || requiredSubroles.length === 0) {
-        throw new ForbiddenException(
-          "Acceso denegado: ruta de gestión sin subroles operativos definidos (Fail-Closed)",
-        );
-      }
-      const hasPerm = requiredSubroles.some((reqSub) => {
-        const mod = SUBROLE_TO_ADMIN_MODULE[reqSub];
-        return mod ? adminPerms.includes(mod) : false;
-      });
-      if (hasPerm) {
-        return true;
-      }
-      throw new ForbiddenException(
-        "Acceso denegado: tu rol de administrador no posee permisos para este módulo de gestión",
+      return this.authorizeAdmin(
+        request.user.adminPermissions,
+        requiredSubroles,
       );
     }
 

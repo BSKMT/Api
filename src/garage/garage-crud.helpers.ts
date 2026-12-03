@@ -62,31 +62,58 @@ function areDatesEqual(
   return new Date(current).getTime() === next.getTime();
 }
 
+function applyTrackedTrimmedSpec(
+  moto: GarageMotorcycleDocument,
+  key: "brand" | "modelLine" | "color",
+  rawValue: string | undefined,
+): boolean {
+  if (rawValue === undefined) return false;
+  const next = rawValue.trim();
+  const changed = next !== moto[key];
+  moto[key] = next;
+  return changed;
+}
+
+function applyTrackedNumericSpec(
+  moto: GarageMotorcycleDocument,
+  key: "year" | "displacementCc",
+  rawValue: number | undefined,
+): boolean {
+  if (rawValue === undefined) return false;
+  const changed = rawValue !== moto[key];
+  moto[key] = rawValue;
+  return changed;
+}
+
+function applyTrackedNullableText(
+  moto: GarageMotorcycleDocument,
+  key: "vinOrEngineNumber" | "insuranceCompany" | "policyNumber",
+  rawValue: string | null | undefined,
+): boolean {
+  if (rawValue === undefined) return false;
+  const next = rawValue?.trim() || null;
+  const changed = next !== (moto[key] ?? null);
+  moto[key] = next;
+  return changed;
+}
+
 export function applyBasicSpecsUpdates(
   moto: GarageMotorcycleDocument,
   dto: UpdateMotorcycleDto,
 ): void {
   let runtAuthoritativeEdited = false;
 
-  if (dto.brand !== undefined) {
-    const next = dto.brand.trim();
-    if (next !== moto.brand) runtAuthoritativeEdited = true;
-    moto.brand = next;
+  if (applyTrackedTrimmedSpec(moto, "brand", dto.brand)) {
+    runtAuthoritativeEdited = true;
   }
-  if (dto.modelLine !== undefined) {
-    const next = dto.modelLine.trim();
-    if (next !== moto.modelLine) runtAuthoritativeEdited = true;
-    moto.modelLine = next;
+  if (applyTrackedTrimmedSpec(moto, "modelLine", dto.modelLine)) {
+    runtAuthoritativeEdited = true;
   }
-  if (dto.year !== undefined) {
-    if (dto.year !== moto.year) runtAuthoritativeEdited = true;
-    moto.year = dto.year;
+  if (applyTrackedNumericSpec(moto, "year", dto.year)) {
+    runtAuthoritativeEdited = true;
   }
-  if (dto.displacementCc !== undefined) {
-    if (dto.displacementCc !== moto.displacementCc) {
-      runtAuthoritativeEdited = true;
-    }
-    moto.displacementCc = dto.displacementCc;
+  if (applyTrackedNumericSpec(moto, "displacementCc", dto.displacementCc)) {
+    runtAuthoritativeEdited = true;
   }
   if (dto.plate !== undefined) {
     const newPlate = normalizeGaragePlate(dto.plate);
@@ -99,10 +126,8 @@ export function applyBasicSpecsUpdates(
       runtAuthoritativeEdited = false;
     }
   }
-  if (dto.color !== undefined) {
-    const next = dto.color.trim();
-    if (next !== moto.color) runtAuthoritativeEdited = true;
-    moto.color = next;
+  if (applyTrackedTrimmedSpec(moto, "color", dto.color)) {
+    runtAuthoritativeEdited = true;
   }
   if (dto.motorcycleType !== undefined) {
     moto.motorcycleType = dto.motorcycleType.trim();
@@ -122,29 +147,21 @@ export function applyOptionalDetailsUpdates(
 ): void {
   let runtAuthoritativeEdited = false;
 
-  if (dto.vinOrEngineNumber !== undefined) {
-    const next = dto.vinOrEngineNumber?.trim() || null;
-    if (next !== (moto.vinOrEngineNumber ?? null)) {
-      runtAuthoritativeEdited = true;
-    }
-    moto.vinOrEngineNumber = next;
+  if (
+    applyTrackedNullableText(moto, "vinOrEngineNumber", dto.vinOrEngineNumber)
+  ) {
+    runtAuthoritativeEdited = true;
   }
   if (dto.nickname !== undefined) {
     moto.nickname = dto.nickname?.trim() ?? null;
   }
-  if (dto.insuranceCompany !== undefined) {
-    const next = dto.insuranceCompany?.trim() || null;
-    if (next !== (moto.insuranceCompany ?? null)) {
-      runtAuthoritativeEdited = true;
-    }
-    moto.insuranceCompany = next;
+  if (
+    applyTrackedNullableText(moto, "insuranceCompany", dto.insuranceCompany)
+  ) {
+    runtAuthoritativeEdited = true;
   }
-  if (dto.policyNumber !== undefined) {
-    const next = dto.policyNumber?.trim() || null;
-    if (next !== (moto.policyNumber ?? null)) {
-      runtAuthoritativeEdited = true;
-    }
-    moto.policyNumber = next;
+  if (applyTrackedNullableText(moto, "policyNumber", dto.policyNumber)) {
+    runtAuthoritativeEdited = true;
   }
   if (dto.runtDocumentType !== undefined) {
     const next = normalizeRuntDocumentType(dto.runtDocumentType);

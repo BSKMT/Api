@@ -77,16 +77,30 @@ export async function incrementCourseEnrollmentCount(
   }
 }
 
+export interface CourseReEnrollmentParams {
+  courseModel: Model<CourseDocument>;
+  courseEnrollmentModel: Model<CourseEnrollmentDocument>;
+  existing: CourseEnrollmentDocument;
+  course: CourseDocument;
+  courseSlug: string;
+  userId: string;
+  pricing: CoursePricing;
+  logger: Logger;
+}
+
 export async function handleReEnrollment(
-  courseModel: Model<CourseDocument>,
-  courseEnrollmentModel: Model<CourseEnrollmentDocument>,
-  existing: CourseEnrollmentDocument,
-  course: CourseDocument,
-  courseSlug: string,
-  userId: string,
-  pricing: CoursePricing,
-  logger: Logger,
+  params: CourseReEnrollmentParams,
 ): Promise<{ enrollment: CourseEnrollmentDocument; pricing: CoursePricing }> {
+  const {
+    courseModel,
+    courseEnrollmentModel,
+    existing,
+    course,
+    courseSlug,
+    userId,
+    pricing,
+    logger,
+  } = params;
   if (existing.status !== "CANCELLED") {
     throw new ConflictException("Ya estás inscrito en este curso");
   }
@@ -217,7 +231,7 @@ export async function executeEnrollInCourse(
   const pricing = calculateCoursePricing(course, membershipLevel);
 
   if (existing) {
-    return handleReEnrollment(
+    return handleReEnrollment({
       courseModel,
       courseEnrollmentModel,
       existing,
@@ -226,7 +240,7 @@ export async function executeEnrollInCourse(
       userId,
       pricing,
       logger,
-    );
+    });
   }
 
   return handleNewEnrollment(

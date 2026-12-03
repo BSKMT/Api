@@ -124,6 +124,7 @@ async function readBoundedText(
   }
   const chunks: Uint8Array[] = [];
   let totalBytes = 0;
+  let exceeded = false;
   try {
     while (true) {
       const { done, value } = await reader.read();
@@ -131,10 +132,14 @@ async function readBoundedText(
       if (!value) continue;
       totalBytes += value.byteLength;
       if (totalBytes > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`Alegra response exceeded ${maxBytes} bytes limit`);
+        exceeded = true;
+        break;
       }
       chunks.push(value);
+    }
+    if (exceeded) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`Alegra response exceeded ${maxBytes} bytes limit`);
     }
   } finally {
     reader.releaseLock();

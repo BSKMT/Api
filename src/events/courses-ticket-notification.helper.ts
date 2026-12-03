@@ -24,6 +24,67 @@ async function releaseCourseEmailClaim(
     .exec();
 }
 
+function resolveCourseDisplayFields(course: CourseDocument): {
+  locationText: string;
+  dateFormatted: string;
+  timeText?: string;
+} {
+  const meta = course.metadata || {};
+  const locationText =
+    (meta.locationOrLink as string) ||
+    (course.format === "virtual"
+      ? "Aula Virtual BSK Academy"
+      : "Autódromo de Tocancipá / Pista BSK");
+
+  const dateFormatted = course.date
+    ? new Date(course.date).toLocaleDateString("es-CO", {
+        weekday: "long",
+        year: "numeric",
+        month: "long",
+        day: "numeric",
+      })
+    : "Fecha programada en aula/pista";
+
+  const timeText = course.durationHours
+    ? `Duración: ${course.durationHours} horas`
+    : undefined;
+
+  return { locationText, dateFormatted, timeText };
+}
+
+function resolveCourseQrPayload(
+  claimed: CourseEnrollmentDocument,
+  courseSlug: string,
+  checkInCode: string,
+): string {
+  if (claimed.qrCodeData && isSignedQrPayload(claimed.qrCodeData)) {
+    return claimed.qrCodeData;
+  }
+  return buildQrTicketPayload("COURSE", {
+    registrationId: String(claimed._id),
+    slug: courseSlug,
+    checkInCode,
+    userId: claimed.userId,
+  });
+}
+
+async function tryGenerateCourseTicketPdf(
+  params: Parameters<typeof generateTicketPdf>[0],
+  checkInCode: string,
+  logger: Logger,
+): Promise<Buffer | undefined> {
+  try {
+    return await generateTicketPdf(params);
+  } catch (pdfErr) {
+    logger.error(
+      `Error generando PDF adjunto para ticket de curso ${checkInCode}: ${
+        pdfErr instanceof Error ? pdfErr.message : String(pdfErr)
+      }`,
+    );
+    return undefined;
+  }
+}
+
 export async function dispatchConfirmedCourseTicketNotification(
   enrollment: CourseEnrollmentDocument,
   course: CourseDocument,
@@ -66,20 +127,10 @@ export async function dispatchConfirmedCourseTicketNotification(
       user,
       "Estudiante BSK",
     );
-
     const checkInCode =
       claimed.checkInCode ||
       `CRS-${String(claimed._id).slice(-8).toUpperCase()}`;
-
-    const qrPayload =
-      claimed.qrCodeData && isSignedQrPayload(claimed.qrCodeData)
-        ? claimed.qrCodeData
-        : buildQrTicketPayload("COURSE", {
-            registrationId: String(claimed._id),
-            slug: course.slug,
-            checkInCode,
-            userId: claimed.userId,
-          });
+    const qrPayload = resolveCourseQrPayload(claimed, course.slug, checkInCode);
 
     // 1. Generar DataURL de QR
     const qrDataUrl = await QRCode.toDataURL(qrPayload, {
@@ -91,26 +142,12 @@ export async function dispatchConfirmedCourseTicketNotification(
       },
     });
 
-    const meta = course.metadata || {};
-    const locationText =
-      (meta.locationOrLink as string) ||
-      (course.format === "virtual"
-        ? "Aula Virtual BSK Academy"
-        : "Autódromo de Tocancipá / Pista BSK");
-
-    const dateFormatted = course.date
-      ? new Date(course.date).toLocaleDateString("es-CO", {
-          weekday: "long",
-          year: "numeric",
-          month: "long",
-          day: "numeric",
-        })
-      : "Fecha programada en aula/pista";
+    const { locationText, dateFormatted, timeText } =
+      resolveCourseDisplayFields(course);
 
     // 2. Generar el PDF oficial
-    let pdfBuffer: Buffer | undefined;
-    try {
-      pdfBuffer = await generateTicketPdf({
+    const pdfBuffer = await tryGenerateCourseTicketPdf(
+      {
         type: "COURSE",
         title: course.title,
         categoryOrLevel: course.level,
@@ -121,19 +158,13 @@ export async function dispatchConfirmedCourseTicketNotification(
         checkInCode,
         qrPayload,
         dateText: dateFormatted,
-        timeText: course.durationHours
-          ? `Duración: ${course.durationHours} horas`
-          : undefined,
+        timeText,
         locationText,
         coordinatorName: course.coordinatorName ?? undefined,
-      });
-    } catch (pdfErr) {
-      logger.error(
-        `Error generando PDF adjunto para ticket de curso ${checkInCode}: ${
-          pdfErr instanceof Error ? pdfErr.message : String(pdfErr)
-        }`,
-      );
-    }
+      },
+      checkInCode,
+      logger,
+    );
 
     const panelUrl = `${panelBaseUrl.replace(/\/$/, "")}/cursos/${course.slug}`;
 
@@ -147,9 +178,7 @@ export async function dispatchConfirmedCourseTicketNotification(
       checkInCode,
       qrDataUrl,
       dateText: dateFormatted,
-      timeText: course.durationHours
-        ? `Duración: ${course.durationHours} horas`
-        : undefined,
+      timeText,
       locationText,
       coordinatorName: course.coordinatorName ?? undefined,
       panelUrl,

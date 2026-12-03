@@ -489,14 +489,15 @@ export class GarageService {
     auditContext?: AlliedOrderAuditContext,
   ) {
     return executeRecordAlliedServiceOrder(
-      this.motorcycleModel,
-      this.maintenanceModel,
-      this.odometerModel,
+      {
+        motorcycleModel: this.motorcycleModel,
+        maintenanceModel: this.maintenanceModel,
+        odometerModel: this.odometerModel,
+        logger: this.logger,
+        securityAudit: this.securityAuditService,
+      },
       dto,
-      this.logger,
-      authenticatedWorkshopName,
-      this.securityAuditService,
-      auditContext,
+      { authenticatedWorkshopName, auditContext },
     );
   }
 
@@ -871,65 +872,55 @@ export class GarageService {
     }
   }
 
-  private async syncPrimaryMotorcycle(
+  private async findOrCreatePrimaryMotorcycle(
     userId: string,
+    plate: string,
+    isLegend: boolean,
+  ): Promise<GarageMotorcycleDocument> {
+    let moto = await this.motorcycleModel.findOne({ userId, plate });
+    if (moto) {
+      moto.isPrimary = true;
+      return moto;
+    }
+
+    // AUD-M08: Enforce Free (1) / Legend (10) motorcycle limits in syncPrimaryMotorcycle.
+    const count =
+      typeof this.motorcycleModel.countDocuments === "function"
+        ? await this.motorcycleModel.countDocuments({ userId })
+        : 0;
+    if (!isLegend && count >= 1) {
+      const existingPrimary =
+        (await this.motorcycleModel.findOne({ userId, isPrimary: true })) ??
+        (await this.motorcycleModel.findOne({ userId }));
+      if (existingPrimary) {
+        moto = existingPrimary;
+        moto.plate = plate;
+        moto.isPrimary = true;
+      }
+    } else if (isLegend && count >= 10) {
+      throw new BadRequestException(
+        "Has alcanzado el límite máximo de 10 motocicletas en tu garaje Legend.",
+      );
+    }
+
+    moto ??= new this.motorcycleModel({
+      userId,
+      plate,
+      isPrimary: true,
+    });
+    return moto;
+  }
+
+  private applyRuntSyncMetadata(
+    moto: GarageMotorcycleDocument,
     record: VerifikRuntVehicleRecord,
-    motoProfile: Record<string, unknown>,
     cleanDocNumber: string,
     cleanDocType: string,
     runtVerified: boolean,
-    isLegend: boolean,
-  ): Promise<GarageMotorcycleDocument> {
-    await this.motorcycleModel.updateMany(
-      { userId, plate: { $ne: record.plate }, isPrimary: true },
-      { $set: { isPrimary: false } },
-    );
-
-    let moto = await this.motorcycleModel.findOne({
-      userId,
-      plate: record.plate,
-    });
-    if (!moto) {
-      // AUD-M08: Enforce Free (1) / Legend (10) motorcycle limits in syncPrimaryMotorcycle.
-      const count =
-        typeof this.motorcycleModel.countDocuments === "function"
-          ? await this.motorcycleModel.countDocuments({ userId })
-          : 0;
-      if (!isLegend && count >= 1) {
-        const existingPrimary =
-          (await this.motorcycleModel.findOne({ userId, isPrimary: true })) ??
-          (await this.motorcycleModel.findOne({ userId }));
-        if (existingPrimary) {
-          moto = existingPrimary;
-          moto.plate = record.plate;
-          moto.isPrimary = true;
-        }
-      } else if (isLegend && count >= 10) {
-        throw new BadRequestException(
-          "Has alcanzado el límite máximo de 10 motocicletas en tu garaje Legend.",
-        );
-      }
-
-      if (!moto) {
-        moto = new this.motorcycleModel({
-          userId,
-          plate: record.plate,
-          isPrimary: true,
-        });
-      }
-    } else {
-      moto.isPrimary = true;
-    }
-
-    applyProfileFieldsToMotorcycle(moto, motoProfile);
+  ): void {
     // H-03: Only mark motorcycle as RUNT verified when document+plate matched (never plate-only).
-    if (runtVerified) {
-      moto.isRuntVerified = true;
-      moto.runtVerifiedAt = new Date();
-    } else {
-      moto.isRuntVerified = false;
-      moto.runtVerifiedAt = null;
-    }
+    moto.isRuntVerified = runtVerified;
+    moto.runtVerifiedAt = runtVerified ? new Date() : null;
     if (record.soat?.status) {
       moto.runtSoatStatus = record.soat.status;
     }
@@ -945,6 +936,35 @@ export class GarageService {
     if (record.rtm?.cdaName) {
       moto.runtCdaName = record.rtm.cdaName;
     }
+  }
+
+  private async syncPrimaryMotorcycle(
+    userId: string,
+    record: VerifikRuntVehicleRecord,
+    motoProfile: Record<string, unknown>,
+    cleanDocNumber: string,
+    cleanDocType: string,
+    runtVerified: boolean,
+    isLegend: boolean,
+  ): Promise<GarageMotorcycleDocument> {
+    await this.motorcycleModel.updateMany(
+      { userId, plate: { $ne: record.plate }, isPrimary: true },
+      { $set: { isPrimary: false } },
+    );
+
+    const moto = await this.findOrCreatePrimaryMotorcycle(
+      userId,
+      record.plate,
+      isLegend,
+    );
+    applyProfileFieldsToMotorcycle(moto, motoProfile);
+    this.applyRuntSyncMetadata(
+      moto,
+      record,
+      cleanDocNumber,
+      cleanDocType,
+      runtVerified,
+    );
     await moto.save();
     return moto;
   }

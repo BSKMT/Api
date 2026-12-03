@@ -64,16 +64,22 @@ export function buildPendingPaymentResponse(
   };
 }
 
+export interface FullyPaidWithCreditParams {
+  userId: string;
+  dto: CreateMembershipPaymentDto;
+  totalAmount: number;
+  ctx: MembershipPaymentContext;
+  creditUsedAmount: number;
+  now: Date;
+  seasonYear?: number;
+}
+
 export async function handleFullyPaidWithCreditHelper(
   deps: MembershipCreationDeps,
-  userId: string,
-  dto: CreateMembershipPaymentDto,
-  totalAmount: number,
-  ctx: MembershipPaymentContext,
-  creditUsedAmount: number,
-  now: Date,
-  seasonYear?: number,
+  params: FullyPaidWithCreditParams,
 ) {
+  const { userId, dto, totalAmount, ctx, creditUsedAmount, now, seasonYear } =
+    params;
   const { installmentNumber, installmentTotal, isRenewal } = ctx;
   const reference = buildMembershipReference(
     dto.paymentPlan,
@@ -129,16 +135,15 @@ export async function handleFullyPaidWithCreditHelper(
   };
 }
 
-export async function createMembershipPaymentHelper(
-  deps: MembershipCreationDeps,
-  userId: string,
-  dto: CreateMembershipPaymentDto,
-) {
-  const user = await deps.usersService.findById(userId);
-  if (!user) throw new NotFoundException("Usuario no encontrado");
-
-  const isRenewal = dto.isRenewal === true;
-  const now = new Date();
+function validateMembershipEligibility(
+  user: {
+    role: string;
+    membershipExpiryDate?: Date | string | null;
+    membershipGracePeriodEnd?: Date | string | null;
+  },
+  isRenewal: boolean,
+  now: Date,
+): void {
   const membershipExpired =
     user.membershipExpiryDate != null &&
     new Date(user.membershipExpiryDate) < now;
@@ -152,6 +157,59 @@ export async function createMembershipPaymentHelper(
   } else {
     validateNewMembershipEligibility(user.role, membershipExpired);
   }
+}
+
+function resolveMembershipPlanAmounts(
+  membershipPricing:
+    | {
+        renewalAmount?: number;
+        newMemberAmount?: number;
+        installmentAmount?: number;
+        installmentsTotal?: number;
+      }
+    | undefined,
+  paymentPlan: CreateMembershipPaymentDto["paymentPlan"],
+  isRenewal: boolean,
+): { totalAmount: number; installmentTotal: number } {
+  const singleAmount = isRenewal
+    ? (membershipPricing?.renewalAmount ?? MEMBERSHIP_RENEWAL_AMOUNT)
+    : (membershipPricing?.newMemberAmount ?? MEMBERSHIP_NEW_MEMBER_AMOUNT);
+  const installmentAmt =
+    membershipPricing?.installmentAmount ?? INSTALLMENT_AMOUNT;
+  const installmentsTot =
+    membershipPricing?.installmentsTotal ?? INSTALLMENTS_TOTAL;
+  return {
+    totalAmount: paymentPlan === "single" ? singleAmount : installmentAmt,
+    installmentTotal: paymentPlan === "single" ? 1 : installmentsTot,
+  };
+}
+
+function assertMinimumBoldAmountIfNoCredit(
+  dto: CreateMembershipPaymentDto,
+  totalAmount: number,
+): void {
+  const usesCredit =
+    Boolean(dto.useCredit) &&
+    typeof dto.creditAmount === "number" &&
+    dto.creditAmount > 0;
+  if (!usesCredit && totalAmount !== 0 && totalAmount < BOLD_MIN_AMOUNT_COP) {
+    throw new BadRequestException(
+      `El monto mínimo para pagos con Bold es $${BOLD_MIN_AMOUNT_COP.toLocaleString("es-CO")} COP`,
+    );
+  }
+}
+
+export async function createMembershipPaymentHelper(
+  deps: MembershipCreationDeps,
+  userId: string,
+  dto: CreateMembershipPaymentDto,
+) {
+  const user = await deps.usersService.findById(userId);
+  if (!user) throw new NotFoundException("Usuario no encontrado");
+
+  const isRenewal = dto.isRenewal === true;
+  const now = new Date();
+  validateMembershipEligibility(user, isRenewal, now);
 
   const pricingConfig = await deps.pricingConfigService.getConfig();
   if (dto.paymentPlan === "single") {
@@ -162,20 +220,12 @@ export async function createMembershipPaymentHelper(
       isRenewal,
     );
   }
-  const renewalAmt =
-    pricingConfig.membership?.renewalAmount ?? MEMBERSHIP_RENEWAL_AMOUNT;
-  const newMemberAmt =
-    pricingConfig.membership?.newMemberAmount ?? MEMBERSHIP_NEW_MEMBER_AMOUNT;
-  const singleAmount = isRenewal ? renewalAmt : newMemberAmt;
 
-  const installmentAmt =
-    pricingConfig.membership?.installmentAmount ?? INSTALLMENT_AMOUNT;
-  const totalAmount =
-    dto.paymentPlan === "single" ? singleAmount : installmentAmt;
-
-  const installmentsTot =
-    pricingConfig.membership?.installmentsTotal ?? INSTALLMENTS_TOTAL;
-  const installmentTotal = dto.paymentPlan === "single" ? 1 : installmentsTot;
+  const { totalAmount, installmentTotal } = resolveMembershipPlanAmounts(
+    pricingConfig.membership,
+    dto.paymentPlan,
+    isRenewal,
+  );
   const installmentNumber =
     dto.paymentPlan === "installment"
       ? await computeNextInstallmentNumber(
@@ -194,16 +244,7 @@ export async function createMembershipPaymentHelper(
   );
 
   const seasonYear = pricingConfig.seasonYear ?? now.getUTCFullYear();
-
-  if (
-    (!dto.useCredit || !dto.creditAmount || dto.creditAmount <= 0) &&
-    totalAmount !== 0 &&
-    totalAmount < BOLD_MIN_AMOUNT_COP
-  ) {
-    throw new BadRequestException(
-      `El monto mínimo para pagos con Bold es $${BOLD_MIN_AMOUNT_COP.toLocaleString("es-CO")} COP`,
-    );
-  }
+  assertMinimumBoldAmountIfNoCredit(dto, totalAmount);
 
   const { creditUsedAmount, remainingAmount } = await applyCreditIfRequested(
     {
@@ -220,16 +261,15 @@ export async function createMembershipPaymentHelper(
   );
 
   if (remainingAmount === 0 && creditUsedAmount > 0) {
-    return handleFullyPaidWithCreditHelper(
-      deps,
+    return handleFullyPaidWithCreditHelper(deps, {
       userId,
       dto,
       totalAmount,
-      { installmentNumber, installmentTotal, isRenewal },
+      ctx: { installmentNumber, installmentTotal, isRenewal },
       creditUsedAmount,
       now,
       seasonYear,
-    );
+    });
   }
 
   const reference = buildMembershipReference(

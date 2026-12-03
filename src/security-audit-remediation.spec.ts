@@ -272,7 +272,7 @@ describe("Security Audit Remediation Regression Suite (2026-12)", () => {
         huge: Array.from({ length: 80 }, (_, i) => `item-${i}`),
       });
       expect(cleaned.nested).toEqual([[{ ok: "good" }]]);
-      expect((cleaned.huge as unknown[]).length).toBe(50);
+      expect(cleaned.huge as unknown[]).toHaveLength(50);
     });
 
     it("blocks deleting membresia-ecosistema and checks future SOAT expiry date", () => {

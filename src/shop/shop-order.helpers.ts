@@ -91,16 +91,21 @@ export async function cancelPendingOrdersOlderThan(
   return cancellationResults.reduce<number>((acc, curr) => acc + curr, 0);
 }
 
+export interface CreateOrderDeps {
+  orderModel: Model<OrderDocument>;
+  productModel: Model<ProductDocument>;
+  logger: Logger;
+  kvCache?: KvCacheService;
+  transactionModel?: Model<TransactionDocument>;
+}
+
 export async function executeCreateOrder(
-  orderModel: Model<OrderDocument>,
-  productModel: Model<ProductDocument>,
+  deps: CreateOrderDeps,
   userId: string,
   dto: CreateOrderDto,
   membershipLevel: string | null,
-  logger: Logger,
-  kvCache?: KvCacheService,
-  transactionModel?: Model<TransactionDocument>,
 ) {
+  const { orderModel, productModel, logger, kvCache, transactionModel } = deps;
   if (!dto.items || dto.items.length === 0) {
     throw new BadRequestException("El pedido debe tener al menos un item");
   }

@@ -144,7 +144,8 @@ export class PaymentsService {
     let failed = 0;
     const failedIds: string[] = [];
 
-    for (const item of items) {
+    await items.reduce<Promise<void>>(async (prevPromise, item) => {
+      await prevPromise;
       try {
         if (!item?.body?.rawBody || !item?.body?.signature) {
           throw new BadRequestException(`Invalid item payload for ${item?.id}`);
@@ -167,7 +168,7 @@ export class PaymentsService {
           `Failed to process batched webhook ${itemId}: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
-    }
+    }, Promise.resolve());
 
     return { processed, failed, failedIds };
   }

@@ -41,16 +41,28 @@ export function ensureRegistrationCheckInCode(
   return false;
 }
 
+export interface EventTicketDispatchDeps {
+  eventModel: Model<EventDocument>;
+  eventRegistrationModel: Model<EventRegistrationDocument>;
+  userModel: Model<UserDocument>;
+  birdEmailService: BirdEmailService;
+  configService: ConfigService;
+  logger: Logger;
+}
+
 export function dispatchEventTicketIfEligible(
   registration: EventRegistrationDocument,
-  eventModel: Model<EventDocument>,
-  eventRegistrationModel: Model<EventRegistrationDocument>,
-  userModel: Model<UserDocument>,
-  birdEmailService: BirdEmailService,
-  configService: ConfigService,
-  logger: Logger,
   eventSlug: string,
+  deps: EventTicketDispatchDeps,
 ): void {
+  const {
+    eventModel,
+    eventRegistrationModel,
+    userModel,
+    birdEmailService,
+    configService,
+    logger,
+  } = deps;
   const isEligible =
     registration.status === "CONFIRMED" &&
     (registration.paymentConfirmed ||

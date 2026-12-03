@@ -194,11 +194,9 @@ export class AdminArphaService {
         { new: true },
       );
     }
-    if (!saved) {
-      saved = await this.arphaRequestModel.findOneAndUpdate(filter, update, {
-        new: true,
-      });
-    }
+    saved ??= await this.arphaRequestModel.findOneAndUpdate(filter, update, {
+      new: true,
+    });
 
     if (!saved) {
       const exists = await this.arphaRequestModel.exists({ _id: id });

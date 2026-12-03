@@ -31,13 +31,13 @@ export const RESTRICTED_CATALOG_FOLDERS: readonly CloudinaryFolder[] = [
   "general",
 ];
 
-const PDF_ALLOWED_FOLDERS: readonly CloudinaryFolder[] = [
+const PDF_ALLOWED_FOLDERS = new Set<CloudinaryFolder>([
   "documents",
   "courses",
   "events",
   "arpha",
   "general",
-];
+]);
 
 const MAX_CLIENT_TAGS = 10;
 const MAX_TAG_LENGTH = 40;
@@ -190,7 +190,7 @@ export function assertPdfAllowedForFolder(
     return;
   }
   if (
-    !PDF_ALLOWED_FOLDERS.includes(folder) ||
+    !PDF_ALLOWED_FOLDERS.has(folder) ||
     !isStaffUser(user?.role, user?.subrol, user?.authPortal)
   ) {
     throw new ForbiddenException(
@@ -252,18 +252,35 @@ export function buildTagsAndMetadata(
   return { tags, metadata };
 }
 
+function sanitizeSignatureTags(rawTags: unknown): string | undefined {
+  if (typeof rawTags !== "string" && !Array.isArray(rawTags)) {
+    return undefined;
+  }
+  const cleanTags = sanitizeClientTags(rawTags as string | string[]);
+  return cleanTags.length > 0 ? cleanTags.join(",") : undefined;
+}
+
+function sanitizeSignaturePublicId(
+  rawPublicId: unknown,
+  user?: { role?: string; subrol?: string | null; authPortal?: string },
+): string | undefined {
+  if (
+    typeof rawPublicId !== "string" ||
+    !rawPublicId ||
+    !isStaffUser(user?.role, user?.subrol, user?.authPortal)
+  ) {
+    return undefined;
+  }
+  const cleanPublicId = rawPublicId
+    .replace(/[^a-zA-Z0-9_-]/g, "")
+    .slice(0, 100);
+  return cleanPublicId || undefined;
+}
+
 export function validateSignatureParams(
   rawParams: Record<string, unknown>,
   user?: { role?: string; subrol?: string | null; authPortal?: string },
 ): Record<string, unknown> {
-  const filtered: Record<string, unknown> = {};
-
-  for (const [key, value] of Object.entries(rawParams)) {
-    if ((ALLOWED_SIGNATURE_PARAMS as readonly string[]).includes(key)) {
-      filtered[key] = value;
-    }
-  }
-
   if (rawParams.overwrite === true || rawParams.overwrite === "true") {
     throw new BadRequestException(
       "El parámetro 'overwrite' no está permitido en firmas delegadas.",
@@ -273,6 +290,13 @@ export function validateSignatureParams(
     throw new BadRequestException(
       "El parámetro 'notification_url' no está permitido en firmas delegadas.",
     );
+  }
+
+  const filtered: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(rawParams)) {
+    if ((ALLOWED_SIGNATURE_PARAMS as readonly string[]).includes(key)) {
+      filtered[key] = value;
+    }
   }
 
   const rawFolder =
@@ -286,31 +310,17 @@ export function validateSignatureParams(
   delete filtered.context;
   delete filtered.upload_preset;
 
-  if (typeof filtered.tags === "string" || Array.isArray(filtered.tags)) {
-    const cleanTags = sanitizeClientTags(filtered.tags as string | string[]);
-    if (cleanTags.length > 0) {
-      filtered.tags = cleanTags.join(",");
-    } else {
-      delete filtered.tags;
-    }
+  const cleanTags = sanitizeSignatureTags(filtered.tags);
+  if (cleanTags) {
+    filtered.tags = cleanTags;
   } else {
     delete filtered.tags;
   }
 
   // Restrict custom public_id to staff; standard members always get unique_filename.
-  if (
-    filtered.public_id &&
-    typeof filtered.public_id === "string" &&
-    isStaffUser(user?.role, user?.subrol, user?.authPortal)
-  ) {
-    const cleanPublicId = filtered.public_id
-      .replace(/[^a-zA-Z0-9_-]/g, "")
-      .slice(0, 100);
-    if (cleanPublicId) {
-      filtered.public_id = cleanPublicId;
-    } else {
-      delete filtered.public_id;
-    }
+  const cleanPublicId = sanitizeSignaturePublicId(filtered.public_id, user);
+  if (cleanPublicId) {
+    filtered.public_id = cleanPublicId;
   } else {
     delete filtered.public_id;
   }

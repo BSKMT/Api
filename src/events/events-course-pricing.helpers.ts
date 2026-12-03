@@ -41,14 +41,6 @@ export function calculateCoursePricing(
 
   // AUD-M05: Honor membersFree on virtual/default courses and clamp discount percentages to [0, 100].
   switch (course.format) {
-    case "virtual": {
-      const amount = course.membersFree ? 0 : basePrice;
-      return {
-        amount,
-        tier: "course-member-virtual",
-        requiresPayment: amount > 0,
-      };
-    }
     case "semipresencial": {
       const discount = clampDiscountPercent(
         course.memberSemipresencialDiscount,
@@ -73,6 +65,7 @@ export function calculateCoursePricing(
         requiresPayment: amount > 0,
       };
     }
+    case "virtual":
     default: {
       const amount = course.membersFree ? 0 : basePrice;
       return {
