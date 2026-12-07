@@ -69,6 +69,12 @@ export class User {
   @Prop({ type: [String], default: [] })
   adminPermissions?: string[];
 
+  @Prop({ type: String, default: null, index: true })
+  assignedBranchId?: string | null;
+
+  @Prop({ type: String, default: null })
+  assignedBranchName?: string | null;
+
   /**
    * Reference to the Better Auth `user` collection document.
    * Better Auth manages authentication (password, sessions, email verification);

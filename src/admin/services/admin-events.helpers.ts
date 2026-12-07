@@ -170,9 +170,10 @@ export async function executeAdminCancelRegistration(
     throw new BadRequestException("El registro ya está cancelado");
   }
 
+  const seatsToRelease = Math.max(1, updated.seatCount ?? 1);
   await eventModel.findOneAndUpdate(
-    { slug: updated.eventSlug, registeredCount: { $gt: 0 } },
-    { $inc: { registeredCount: -1 } },
+    { slug: updated.eventSlug, registeredCount: { $gte: seatsToRelease } },
+    { $inc: { registeredCount: -seatsToRelease } },
   );
 
   logger.log(

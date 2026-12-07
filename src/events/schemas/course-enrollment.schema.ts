@@ -53,6 +53,12 @@ export class CourseEnrollment {
   @Prop({ type: Date, default: null })
   confirmationEmailSentAt?: Date | null;
 
+  @Prop({ default: false })
+  alegraStockSynced?: boolean;
+
+  @Prop({ type: String, default: null })
+  alegraAdjustmentId?: string | null;
+
   createdAt!: Date;
 
   updatedAt!: Date;

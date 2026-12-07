@@ -27,6 +27,7 @@ import { Transform } from "class-transformer";
 import {
   Order,
   OrderDocument,
+  OrderFulfillmentType,
   OrderStatus,
 } from "../../shop/schemas/order.schema";
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe";
@@ -69,13 +70,32 @@ export class GestionTiendaController {
   ) {}
 
   @Get("orders")
-  async listOrders(@Query("status") status?: unknown) {
+  async listOrders(
+    @Query("status") status?: unknown,
+    @Query("branchId") branchId?: unknown,
+    @Query("fulfillmentType") fulfillmentType?: unknown,
+  ) {
     const filter: Record<string, unknown> = {};
     const statusStr = ensureString(status);
     if (statusStr) {
       const cleanStatus = statusStr.trim().toUpperCase();
       if (Object.values(OrderStatus).includes(cleanStatus as OrderStatus)) {
         filter.status = cleanStatus;
+      }
+    }
+    const branchIdStr = ensureString(branchId);
+    if (branchIdStr?.trim()) {
+      filter.branchId = branchIdStr.trim();
+    }
+    const fulfillmentStr = ensureString(fulfillmentType);
+    if (fulfillmentStr) {
+      const cleanFulfillment = fulfillmentStr.trim().toUpperCase();
+      if (
+        Object.values(OrderFulfillmentType).includes(
+          cleanFulfillment as OrderFulfillmentType,
+        )
+      ) {
+        filter.fulfillmentType = cleanFulfillment;
       }
     }
 
@@ -179,6 +199,71 @@ export class GestionTiendaController {
     return {
       success: true,
       message: "Orden marcada como entregada",
+      order,
+    };
+  }
+
+  @Post("orders/:id/pickup-complete")
+  @Put("orders/:id/pickup-complete")
+  @Patch("orders/:id/pickup-complete")
+  @HttpCode(HttpStatus.OK)
+  async completePickupOrder(
+    @Param("id", ParseObjectIdPipe) id: string,
+    @Req() req: AuthenticatedGestionRequest,
+  ) {
+    const order = await this.orderModel.findOneAndUpdate(
+      {
+        _id: id,
+        status: OrderStatus.PAID,
+        fulfillmentType: OrderFulfillmentType.PICKUP,
+      },
+      {
+        $set: {
+          status: OrderStatus.DELIVERED,
+          trackingNumber: "ENTREGA-PRESENCIAL-SUCURSAL",
+        },
+      },
+      { new: true },
+    );
+
+    if (!order) {
+      const existing = await this.orderModel.findById(id).lean();
+      if (!existing) {
+        throw new NotFoundException("Orden no encontrada");
+      }
+      if (existing.fulfillmentType !== OrderFulfillmentType.PICKUP) {
+        throw new BadRequestException(
+          "Esta orden es de envío a domicilio; despáchala con número de guía.",
+        );
+      }
+      throw new BadRequestException(
+        `Solo se pueden entregar en sucursal órdenes en estado PAID (estado actual: ${existing.status}).`,
+      );
+    }
+
+    void this.securityAudit?.recordEvent({
+      requestId:
+        (req.headers?.["x-request-id"] as string | undefined) ||
+        "shop-pickup-complete",
+      eventType: "SHOP_ORDER_PICKUP_DELIVERED",
+      severity: AuditSeverity.INFO,
+      clientIp: req.ip || "unknown",
+      method: req.method || "POST",
+      path:
+        req.originalUrl || `/api/gestion/tienda/orders/${id}/pickup-complete`,
+      statusCode: HttpStatus.OK,
+      userId: req.user?.userId,
+      userAgent: req.headers?.["user-agent"] ?? null,
+      details: {
+        orderId: id,
+        orderNumber: order.orderNumber,
+        branchId: order.branchId ?? null,
+      },
+    });
+
+    return {
+      success: true,
+      message: "Entrega presencial en sucursal confirmada",
       order,
     };
   }

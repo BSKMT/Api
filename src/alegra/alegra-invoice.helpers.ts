@@ -12,6 +12,7 @@ import {
   ALEGRA_CO_PAYMENT_FORM_CASH,
   ALEGRA_CO_INVOICE_TYPE_NATIONAL,
   ALEGRA_CO_OPERATION_TYPE_STANDARD,
+  isValidAlegraId,
   mapPaymentMethod,
 } from "./alegra.constants";
 import type { KvCacheService } from "../kv/kv-cache.service";
@@ -300,7 +301,9 @@ export function buildInvoiceItems(
       itemsSum === Math.round(context.amount)
     ) {
       return validItems.map((item) => ({
-        id: itemId,
+        id: isValidAlegraId(item.alegraItemId)
+          ? String(item.alegraItemId)
+          : itemId,
         name: String(item.name).slice(0, 150),
         description: item.description
           ? String(item.description).slice(0, 500)
@@ -313,13 +316,19 @@ export function buildInvoiceItems(
       }));
     }
 
+    const singleLinkedItemId =
+      context.items.length === 1 &&
+      isValidAlegraId(context.items[0].alegraItemId)
+        ? String(context.items[0].alegraItemId)
+        : itemId;
+
     const summary = context.items
       .map((i) => `${i.quantity}x ${i.name}`)
       .join(", ")
       .slice(0, 500);
     return [
       {
-        id: itemId,
+        id: singleLinkedItemId,
         name: String(context.description).slice(0, 150),
         description: summary || undefined,
         reference: fallbackRef,
@@ -366,8 +375,18 @@ export function buildInvoicePayload(
     stamp: { generateStamp: true },
   };
 
-  if (sellerId) payload.seller = sellerId;
-  if (numberTemplateId) payload.numberTemplate = { id: numberTemplateId };
+  if (isValidAlegraId(context.warehouseId)) {
+    payload.warehouse = { id: String(context.warehouseId) };
+  }
+  const effectiveSellerId = isValidAlegraId(context.sellerId)
+    ? String(context.sellerId)
+    : sellerId;
+  const effectiveTemplateId = isValidAlegraId(context.numberTemplateId)
+    ? String(context.numberTemplateId)
+    : numberTemplateId;
+
+  if (effectiveSellerId) payload.seller = effectiveSellerId;
+  if (effectiveTemplateId) payload.numberTemplate = { id: effectiveTemplateId };
   return payload;
 }
 

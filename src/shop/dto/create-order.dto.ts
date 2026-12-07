@@ -3,6 +3,7 @@ import {
   ArrayMinSize,
   IsString,
   IsArray,
+  IsEnum,
   ValidateNested,
   IsOptional,
   IsInt,
@@ -11,6 +12,7 @@ import {
   Min,
 } from "class-validator";
 import { Type } from "class-transformer";
+import { OrderFulfillmentType } from "../schemas/order.schema";
 
 export class OrderItemDto {
   @IsString()
@@ -36,4 +38,13 @@ export class CreateOrderDto {
   @IsOptional()
   @MaxLength(500)
   shippingAddress?: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(64)
+  branchId?: string;
+
+  @IsEnum(OrderFulfillmentType)
+  @IsOptional()
+  fulfillmentType?: OrderFulfillmentType;
 }

@@ -181,10 +181,21 @@ export async function executeCreateInvoiceDetailed(
     sellerId,
     numberTemplateId,
   );
+  const rawIdempotencyKey =
+    context.idempotencyKey?.trim() ||
+    `bskmt-${context.purpose}-${context.transactionReference}`;
+  const safeIdempotencyKey = rawIdempotencyKey
+    .replace(/[^A-Za-z0-9._:-]/g, "")
+    .slice(0, 200);
+  const extraHeaders = safeIdempotencyKey
+    ? { "Idempotency-Key": safeIdempotencyKey }
+    : undefined;
+
   const res = await makeDetailedRequest<AlegraInvoiceResponse>(
     "POST",
     "/invoices",
     payload,
+    extraHeaders,
   );
 
   if (!res.ok || !res.data?.id) {

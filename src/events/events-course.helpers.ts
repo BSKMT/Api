@@ -27,7 +27,15 @@ export async function reserveCourseSeat(
       {
         slug: courseSlug,
         $expr: {
-          $lt: [{ $ifNull: ["$enrolledCount", 0] }, maxCap],
+          $lt: [
+            {
+              $add: [
+                { $ifNull: ["$enrolledCount", 0] },
+                { $ifNull: ["$posSoldCount", 0] },
+              ],
+            },
+            maxCap,
+          ],
         },
       },
       { $inc: { enrolledCount: 1 } },
@@ -58,7 +66,15 @@ export async function incrementCourseEnrollmentCount(
       {
         slug: courseSlug,
         $expr: {
-          $lt: [{ $ifNull: ["$enrolledCount", 0] }, maxCap],
+          $lt: [
+            {
+              $add: [
+                { $ifNull: ["$enrolledCount", 0] },
+                { $ifNull: ["$posSoldCount", 0] },
+              ],
+            },
+            maxCap,
+          ],
         },
       },
       { $inc: { enrolledCount: 1 } },

@@ -1,8 +1,18 @@
 import { BadRequestException, NotFoundException, Logger } from "@nestjs/common";
 import { Model } from "mongoose";
-import { OrderDocument, OrderStatus } from "../../shop/schemas/order.schema";
+import {
+  OrderAlegraSyncStatus,
+  OrderDocument,
+  OrderStatus,
+} from "../../shop/schemas/order.schema";
 import { ProductDocument } from "../../shop/schemas/product.schema";
 import type { KvCacheService } from "../../kv/kv-cache.service";
+import type { InventorySyncService } from "../../inventory/inventory-sync.service";
+import {
+  InventoryEntityType,
+  InventoryReferenceType,
+} from "../../inventory/schemas/inventory-movement.schema";
+import { restoreOrderStock } from "../../shop/shop.helpers";
 import { parsePositiveInt } from "../../common/utils/pagination.util";
 import { sanitizeForLog } from "../../common/utils/log-redact.util";
 
@@ -71,15 +81,74 @@ export async function invalidateProductCacheHelper(
   if (slug) await kvCache.delete(`shop:product:${slug}`);
 }
 
-export async function executeUpdateOrderStatus(
-  orderModel: Model<OrderDocument>,
-  productModel: Model<ProductDocument>,
+export interface UpdateOrderStatusDeps {
+  orderModel: Model<OrderDocument>;
+  productModel: Model<ProductDocument>;
+  logger: Logger;
+  kvCache?: KvCacheService;
+  inventorySyncService?: InventorySyncService;
+}
+
+export interface UpdateOrderStatusInput {
+  orderNumber: string;
+  dto: { status: OrderStatus; trackingNumber?: string };
+  actorId?: string;
+  actorRole?: string;
+}
+
+async function restoreCancelledOrderInventory(
+  deps: UpdateOrderStatusDeps,
+  saved: OrderDocument,
   orderNumber: string,
-  dto: { status: OrderStatus; trackingNumber?: string },
-  actorId: string | undefined,
-  actorRole: string | undefined,
-  logger: Logger,
+  wasPaid: boolean,
+): Promise<void> {
+  await restoreOrderStock(
+    deps.productModel,
+    saved,
+    deps.logger,
+    orderNumber,
+    wasPaid,
+  );
+
+  if (wasPaid && saved.alegraStockDeducted && deps.inventorySyncService) {
+    const syncService = deps.inventorySyncService;
+    const alegraItems = saved.items.filter(
+      (item): item is (typeof saved.items)[number] & { alegraItemId: string } =>
+        typeof item.alegraItemId === "string" && item.alegraItemId.length > 0,
+    );
+    await Promise.all(
+      alegraItems.map((item) =>
+        syncService
+          .adjustAlegraItemStockDelta({
+            entityType: InventoryEntityType.PRODUCT,
+            entitySlug: item.productSlug,
+            entityName: item.productName,
+            alegraItemId: item.alegraItemId,
+            alegraWarehouseId:
+              item.alegraWarehouseId ?? saved.alegraWarehouseId ?? null,
+            type: "in",
+            quantity: item.quantity,
+            referenceType: InventoryReferenceType.ORDER,
+            referenceId: orderNumber,
+            notes: `Devolución por cancelación administrativa de pedido ${orderNumber}`,
+          })
+          .catch(() => {}),
+      ),
+    );
+  }
+
+  if (deps.kvCache) {
+    await invalidateProductCacheHelper(deps.kvCache);
+  }
+}
+
+export async function executeUpdateOrderStatus(
+  deps: UpdateOrderStatusDeps,
+  input: UpdateOrderStatusInput,
 ): Promise<OrderDocument> {
+  const { orderModel, logger } = deps;
+  const { orderNumber, dto, actorId, actorRole } = input;
+
   const order = await orderModel.findOne({ orderNumber });
   if (!order) {
     throw new NotFoundException("Pedido no encontrado");
@@ -98,6 +167,9 @@ export async function executeUpdateOrderStatus(
   // M-05: Atomically transition order status BEFORE restoring stock to prevent double-restock races.
   const updateFields: Record<string, unknown> = { status: dto.status };
   if (dto.trackingNumber) updateFields.trackingNumber = dto.trackingNumber;
+  if (dto.status === OrderStatus.CANCELLED) {
+    updateFields.alegraSyncStatus = OrderAlegraSyncStatus.RESTORED;
+  }
 
   const saved = await orderModel.findOneAndUpdate(
     { orderNumber, status: previousStatus },
@@ -114,13 +186,11 @@ export async function executeUpdateOrderStatus(
     dto.status === OrderStatus.CANCELLED &&
     previousStatus !== OrderStatus.CANCELLED
   ) {
-    await Promise.all(
-      saved.items.map((item) =>
-        productModel.updateOne(
-          { slug: item.productSlug },
-          { $inc: { stock: item.quantity } },
-        ),
-      ),
+    await restoreCancelledOrderInventory(
+      deps,
+      saved,
+      orderNumber,
+      previousStatus === OrderStatus.PAID,
     );
   }
 

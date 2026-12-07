@@ -23,6 +23,8 @@ export interface ProvisionStaffOptions {
   role: UserRole;
   subrol?: string | null;
   adminPermissions?: string[];
+  assignedBranchId?: string | null;
+  assignedBranchName?: string | null;
   tipoContrato: string;
   creatorUserId: string;
   logger: Logger;
@@ -198,6 +200,12 @@ export async function provisionStaffUser(options: ProvisionStaffOptions) {
 
   if (adminPermissions) {
     updateFields.adminPermissions = adminPermissions;
+  }
+  if (options.assignedBranchId !== undefined) {
+    updateFields.assignedBranchId = options.assignedBranchId || null;
+  }
+  if (options.assignedBranchName !== undefined) {
+    updateFields.assignedBranchName = options.assignedBranchName || null;
   }
 
   let updatedUser: UserDocument;

@@ -23,6 +23,7 @@ export type AlegraDetailedRequestFn = <T>(
   method: AlegraHttpMethod,
   path: string,
   body?: unknown,
+  extraHeaders?: Record<string, string>,
 ) => Promise<AlegraDetailedResponse<T>>;
 
 export function isAlegraConfigured(
@@ -198,6 +199,15 @@ async function executeSingleAlegraFetch<T>(
     signal: AbortSignal.timeout(timeoutMs),
   });
 
+  // Alegra returns 303 on idempotent replay when Idempotency-Key matches an already-created invoice.
+  if (res.status === 303 && headers["Idempotency-Key"]) {
+    const data = await parseAlegraResponseBody<T>(res);
+    return {
+      result: { ok: true, status: res.status, data, errorText: null },
+      retryAfterMs: null,
+    };
+  }
+
   // OWASP A10: Reject unexpected 3xx redirects to prevent leaking Basic Auth credentials.
   if (res.status >= 300 && res.status < 400) {
     logger.warn(
@@ -237,6 +247,7 @@ async function executeSingleAlegraFetch<T>(
 function buildAlegraRequestHeaders(
   configService: ConfigService<EnvironmentConfig>,
   body: unknown,
+  extraHeaders?: Record<string, string>,
 ): Record<string, string> {
   const headers: Record<string, string> = {
     Authorization: getAlegraAuthHeader(configService),
@@ -244,6 +255,13 @@ function buildAlegraRequestHeaders(
   };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
+  }
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (v && k.toLowerCase() !== "authorization") {
+        headers[k] = v;
+      }
+    }
   }
   return headers;
 }
@@ -274,6 +292,7 @@ export async function makeAlegraDetailedRequest<T>(
   method: AlegraHttpMethod,
   path: string,
   body?: unknown,
+  extraHeaders?: Record<string, string>,
 ): Promise<AlegraDetailedResponse<T>> {
   if (!isAlegraConfigured(configService)) {
     logger.debug("Alegra not configured — skipping API call");
@@ -284,7 +303,7 @@ export async function makeAlegraDetailedRequest<T>(
   const url = `${getAlegraBaseUrl(configService)}${normalizedPath}`;
   const timeoutMs = getAlegraTimeoutMs(configService);
   const safePath = getSafePathForLog(normalizedPath);
-  const headers = buildAlegraRequestHeaders(configService, body);
+  const headers = buildAlegraRequestHeaders(configService, body, extraHeaders);
   const maxAttempts = method === "GET" ? 2 : 1;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -327,6 +346,7 @@ export async function makeAlegraRequest<T>(
   method: AlegraHttpMethod,
   path: string,
   body?: unknown,
+  extraHeaders?: Record<string, string>,
 ): Promise<T | null> {
   const res = await makeAlegraDetailedRequest<T>(
     configService,
@@ -334,6 +354,7 @@ export async function makeAlegraRequest<T>(
     method,
     path,
     body,
+    extraHeaders,
   );
   return res.ok ? res.data : null;
 }

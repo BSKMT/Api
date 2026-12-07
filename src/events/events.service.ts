@@ -1,4 +1,4 @@
-import { Injectable, Logger } from "@nestjs/common";
+import { Injectable, Logger, Optional } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
 import { KvCacheService } from "../kv/kv-cache.service";
@@ -42,6 +42,12 @@ import {
 } from "./events-ticket-dispatch.helper";
 import type { CoursePricing } from "./events.constants";
 import type { CoursePricingInput } from "./events-course-pricing.helpers";
+import { InventorySyncService } from "../inventory/inventory-sync.service";
+import {
+  InventoryEntityType,
+  InventoryReferenceType,
+} from "../inventory/schemas/inventory-movement.schema";
+import { invalidateAllEventCaches } from "../inventory/inventory-stock.helpers";
 
 export { MEMBER_LEVELS } from "./events.constants";
 export type { CoursePricing, CoursePricingInput };
@@ -66,6 +72,7 @@ export class EventsService {
     private readonly coursesService: CoursesService,
     private readonly birdEmailService: BirdEmailService,
     private readonly configService: ConfigService,
+    @Optional() private readonly inventorySyncService?: InventorySyncService,
   ) {}
 
   async registerForEvent(
@@ -73,6 +80,14 @@ export class EventsService {
     dto: RegisterEventDto,
     membershipLevel: string | null,
   ): Promise<EventRegistrationDocument> {
+    const seatsRequested = dto.attendanceMode === "with-companion" ? 2 : 1;
+    if (this.inventorySyncService) {
+      await this.inventorySyncService.verifyLiveEventCapacity(
+        dto.eventSlug,
+        seatsRequested,
+      );
+    }
+
     const registration = await executeRegisterForEvent(
       this.eventModel,
       this.eventRegistrationModel,
@@ -81,6 +96,41 @@ export class EventsService {
       membershipLevel,
       this.logger,
     );
+
+    await invalidateAllEventCaches(this.kvCache, dto.eventSlug);
+
+    // If registration is immediately CONFIRMED (free member solo), adjust Alegra POS stock
+    if (
+      registration.status === "CONFIRMED" &&
+      !registration.alegraStockSynced &&
+      this.inventorySyncService
+    ) {
+      const event = await this.eventModel
+        .findOne({ slug: dto.eventSlug })
+        .lean();
+      if (event?.alegraItemId && event.alegraSyncEnabled !== false) {
+        const adjId = await this.inventorySyncService
+          .adjustAlegraItemStockDelta({
+            entityType: InventoryEntityType.EVENT,
+            entitySlug: event.slug,
+            entityName: event.title,
+            alegraItemId: event.alegraItemId,
+            alegraWarehouseId: event.alegraWarehouseId ?? null,
+            type: "out",
+            quantity: registration.seatCount ?? seatsRequested,
+            referenceType: InventoryReferenceType.EVENT_REGISTRATION,
+            referenceId: String(registration._id),
+            notes: `Inscripción gratuita confirmada evento ${event.slug}`,
+          })
+          .catch(() => null);
+        if (adjId) {
+          await this.eventRegistrationModel.updateOne(
+            { _id: registration._id },
+            { $set: { alegraStockSynced: true, alegraAdjustmentId: adjId } },
+          );
+        }
+      }
+    }
 
     dispatchEventTicketIfEligible(registration, dto.eventSlug, {
       eventModel: this.eventModel,
@@ -106,6 +156,38 @@ export class EventsService {
       this.logger,
     );
 
+    // Free non-member registrations confirmed after waiver must also decrement Alegra stock
+    if (
+      registration.status === "CONFIRMED" &&
+      !registration.paymentConfirmed &&
+      !registration.alegraStockSynced &&
+      this.inventorySyncService
+    ) {
+      const event = await this.eventModel.findOne({ slug: eventSlug }).lean();
+      if (event?.alegraItemId && event.alegraSyncEnabled !== false) {
+        const adjId = await this.inventorySyncService
+          .adjustAlegraItemStockDelta({
+            entityType: InventoryEntityType.EVENT,
+            entitySlug: event.slug,
+            entityName: event.title,
+            alegraItemId: event.alegraItemId,
+            alegraWarehouseId: event.alegraWarehouseId ?? null,
+            type: "out",
+            quantity: registration.seatCount ?? 1,
+            referenceType: InventoryReferenceType.EVENT_REGISTRATION,
+            referenceId: String(registration._id),
+            notes: `Confirmación gratuita evento ${event.slug}`,
+          })
+          .catch(() => null);
+        if (adjId) {
+          await this.eventRegistrationModel.updateOne(
+            { _id: registration._id },
+            { $set: { alegraStockSynced: true, alegraAdjustmentId: adjId } },
+          );
+        }
+      }
+    }
+
     dispatchEventTicketIfEligible(registration, eventSlug, {
       eventModel: this.eventModel,
       eventRegistrationModel: this.eventRegistrationModel,
@@ -116,6 +198,26 @@ export class EventsService {
     });
 
     return registration;
+  }
+
+  async markRegistrationAlegraSynced(
+    userId: string,
+    eventSlug: string,
+  ): Promise<void> {
+    await this.eventRegistrationModel.updateOne(
+      { userId, eventSlug },
+      { $set: { alegraStockSynced: true } },
+    );
+  }
+
+  async markCourseEnrollmentAlegraSynced(
+    userId: string,
+    courseSlug: string,
+  ): Promise<void> {
+    await this.coursesService.markCourseEnrollmentAlegraSynced(
+      userId,
+      courseSlug,
+    );
   }
 
   async acceptWaiver(
@@ -227,7 +329,11 @@ export class EventsService {
   }
 
   async cancelRegistration(userId: string, eventSlug: string) {
-    return executeCancelRegistration(
+    const existing = await this.eventRegistrationModel
+      .findOne({ userId, eventSlug })
+      .select("seatCount alegraStockSynced paymentConfirmed")
+      .lean();
+    const res = await executeCancelRegistration(
       this.eventModel,
       this.eventRegistrationModel,
       this.notificationsService,
@@ -235,6 +341,31 @@ export class EventsService {
       eventSlug,
       this.logger,
     );
+    await invalidateAllEventCaches(this.kvCache, eventSlug);
+
+    if (
+      this.inventorySyncService &&
+      (existing?.alegraStockSynced || existing?.paymentConfirmed)
+    ) {
+      const event = await this.eventModel.findOne({ slug: eventSlug }).lean();
+      if (event?.alegraItemId && event.alegraSyncEnabled !== false) {
+        await this.inventorySyncService
+          .adjustAlegraItemStockDelta({
+            entityType: InventoryEntityType.EVENT,
+            entitySlug: event.slug,
+            entityName: event.title,
+            alegraItemId: event.alegraItemId,
+            alegraWarehouseId: event.alegraWarehouseId ?? null,
+            type: "in",
+            quantity: existing?.seatCount ?? 1,
+            referenceType: InventoryReferenceType.EVENT_REGISTRATION,
+            referenceId: `${eventSlug}:${userId}`,
+            notes: `Cupo liberado por cancelación de inscripción (${event.slug})`,
+          })
+          .catch(() => {});
+      }
+    }
+    return res;
   }
 
   async enrollInCourse(

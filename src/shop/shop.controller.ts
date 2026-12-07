@@ -156,11 +156,12 @@ export class ShopController {
   @HttpCode(HttpStatus.OK)
   async expireStalePendingOrders(
     @Headers("x-cron-secret") headerSecret: string | undefined,
+    @Headers("x-edge-secret") edgeSecret: string | undefined,
     @Headers("authorization") authorization: string | undefined,
   ) {
-    this.assertCronSecret(headerSecret, authorization);
+    this.assertCronSecret(headerSecret, authorization, edgeSecret);
     const startedAt = Date.now();
-    const expiredCount = await this.shopService.expireStalePendingOrders(60);
+    const expiredCount = await this.shopService.expireStalePendingOrders();
     const elapsed = Date.now() - startedAt;
     this.logger.log(
       `shop expire-pending cron completed in ${elapsed}ms — ${expiredCount} expired`,
@@ -171,21 +172,31 @@ export class ShopController {
   private assertCronSecret(
     headerSecret: string | undefined,
     authorization: string | undefined,
+    edgeSecret?: string,
   ): void {
     const expected =
       this.configService.get<string>("CRON_SECRET", { infer: true }) ?? "";
-    if (!expected) {
-      throw new UnauthorizedException("CRON_SECRET not configured");
-    }
+    const expectedEdge =
+      this.configService.get<string>("INTERNAL_EDGE_SECRET", { infer: true }) ??
+      "";
     const provided =
       headerSecret ??
       (authorization?.startsWith("Bearer ")
         ? authorization.slice("Bearer ".length)
         : undefined) ??
       "";
-    const expectedHash = createHash("sha256").update(expected).digest();
-    const providedHash = createHash("sha256").update(provided).digest();
-    if (!provided || !timingSafeEqual(providedHash, expectedHash)) {
+
+    const matchesSecret = (candidate: string, target: string): boolean => {
+      if (!candidate || !target) return false;
+      const a = createHash("sha256").update(candidate).digest();
+      const b = createHash("sha256").update(target).digest();
+      return timingSafeEqual(a, b);
+    };
+
+    const cronOk = matchesSecret(provided, expected);
+    const edgeOk = matchesSecret(edgeSecret?.trim() ?? "", expectedEdge);
+
+    if (!cronOk && !edgeOk) {
       this.logger.warn(
         "Unauthorized cron invocation — secret mismatch (or missing).",
       );

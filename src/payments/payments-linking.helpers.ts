@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import { Logger } from "@nestjs/common";
 import { TransactionDocument } from "./schemas/transaction.schema";
 import { ShopService } from "../shop/shop.service";
+import { OrderAlegraSyncStatus } from "../shop/schemas/order.schema";
 import { ArphaService } from "../arpha/arpha.service";
 import { EventsService } from "../events/events.service";
 import { AlegraService } from "../alegra/alegra.service";
@@ -27,6 +28,7 @@ export interface PaymentsLinkingDeps {
 export interface AlegraInvoicingDeps {
   shopService: ShopService;
   alegraService: AlegraService;
+  eventsService?: EventsService;
   logger: Logger;
 }
 
@@ -154,6 +156,130 @@ export async function linkPaymentByPurposeHelper(
   }
 }
 
+async function populateShopAlegraContext(
+  deps: AlegraInvoicingDeps,
+  transaction: TransactionDocument,
+  context: AlegraBillingContext,
+): Promise<string | null> {
+  if (!transaction.relatedReference) return null;
+
+  const order = await deps.shopService.getOrderByOrderNumber(
+    transaction.relatedReference,
+  );
+  if (!order?.items || !Array.isArray(order.items)) return null;
+
+  const products =
+    typeof deps.shopService.getProductsBySlugs === "function"
+      ? await deps.shopService.getProductsBySlugs(
+          order.items.map((i) => i.productSlug),
+        )
+      : [];
+  const bySlug = new Map(products.map((p) => [p.slug, p]));
+
+  context.warehouseId = order.alegraWarehouseId ?? null;
+  context.items = order.items.map((item) => {
+    const prod = bySlug.get(item.productSlug);
+    return {
+      alegraItemId: item.alegraItemId ?? prod?.alegraItemId ?? null,
+      name: item.productName,
+      description: `Producto BSK — ${item.productSlug}`,
+      reference: item.sku ?? prod?.sku ?? item.productSlug,
+      price: item.unitPrice,
+      quantity: item.quantity,
+    };
+  });
+  return order.orderNumber;
+}
+
+async function populateEventAlegraContext(
+  deps: AlegraInvoicingDeps,
+  transaction: TransactionDocument,
+  context: AlegraBillingContext,
+): Promise<void> {
+  if (!deps.eventsService) return;
+  const [event, registration] = await Promise.all([
+    deps.eventsService.getEventBySlug(transaction.eventSlug),
+    deps.eventsService.getRegistration(
+      transaction.userId,
+      transaction.eventSlug,
+    ),
+  ]);
+  if (!event) return;
+
+  const seatQty = registration?.seatCount ?? (transaction.hasCompanion ? 2 : 1);
+  const unitPrice =
+    seatQty > 1 ? Math.round(transaction.amount / seatQty) : transaction.amount;
+  context.warehouseId = event.alegraWarehouseId ?? null;
+  context.items = [
+    {
+      alegraItemId: event.alegraItemId ?? null,
+      name: event.title,
+      description: transaction.description,
+      reference: `evt-${event.slug}`.slice(0, 45),
+      price: unitPrice,
+      quantity: seatQty,
+    },
+  ];
+}
+
+async function populateCourseAlegraContext(
+  deps: AlegraInvoicingDeps,
+  transaction: TransactionDocument,
+  context: AlegraBillingContext,
+): Promise<void> {
+  if (!deps.eventsService) return;
+  const course = await deps.eventsService.getCourseBySlug(
+    transaction.eventSlug,
+  );
+  if (!course) return;
+
+  context.warehouseId = course.alegraWarehouseId ?? null;
+  context.items = [
+    {
+      alegraItemId: course.alegraItemId ?? null,
+      name: course.title,
+      description: transaction.description,
+      reference: `crs-${course.slug}`.slice(0, 45),
+      price: transaction.amount,
+      quantity: 1,
+    },
+  ];
+}
+
+async function markAlegraPostSyncState(
+  deps: AlegraInvoicingDeps,
+  transaction: TransactionDocument,
+  orderNumberToMark: string | null,
+): Promise<void> {
+  if (
+    orderNumberToMark &&
+    typeof deps.shopService.markOrderAlegraSynced === "function"
+  ) {
+    await deps.shopService
+      .markOrderAlegraSynced(orderNumberToMark, OrderAlegraSyncStatus.INVOICED)
+      .catch(() => {});
+  }
+  if (
+    transaction.purpose === "event" &&
+    typeof deps.eventsService?.markRegistrationAlegraSynced === "function"
+  ) {
+    await deps.eventsService
+      .markRegistrationAlegraSynced(transaction.userId, transaction.eventSlug)
+      .catch(() => {});
+  }
+  if (
+    transaction.purpose === "course" &&
+    typeof deps.eventsService?.markCourseEnrollmentAlegraSynced === "function"
+  ) {
+    await deps.eventsService
+      .markCourseEnrollmentAlegraSynced(
+        transaction.userId,
+        transaction.eventSlug,
+      )
+      .catch(() => {});
+  }
+}
+
 export async function processAlegraInvoicingHelper(
   deps: AlegraInvoicingDeps,
   transaction: TransactionDocument,
@@ -166,24 +292,24 @@ export async function processAlegraInvoicingHelper(
       amount: transaction.amount,
       description: transaction.description,
       paymentMethod: transaction.paymentMethod,
+      idempotencyKey: `bskmt-${transaction.purpose}-${transaction.reference}`,
     };
 
-    if (transaction.purpose === "shop" && transaction.relatedReference) {
-      const order = await deps.shopService.getOrderByOrderNumber(
-        transaction.relatedReference,
+    let orderNumberToMark: string | null = null;
+    if (transaction.purpose === "shop") {
+      orderNumberToMark = await populateShopAlegraContext(
+        deps,
+        transaction,
+        context,
       );
-      if (order?.items && Array.isArray(order.items)) {
-        context.items = order.items.map((item) => ({
-          name: item.productName,
-          description: `Producto BSK — ${item.productSlug}`,
-          reference: item.productSlug,
-          price: item.unitPrice,
-          quantity: item.quantity,
-        }));
-      }
+    } else if (transaction.purpose === "event") {
+      await populateEventAlegraContext(deps, transaction, context);
+    } else if (transaction.purpose === "course") {
+      await populateCourseAlegraContext(deps, transaction, context);
     }
 
     await deps.alegraService.processApprovedPayment(context);
+    await markAlegraPostSyncState(deps, transaction, orderNumberToMark);
   } catch (err: unknown) {
     deps.logger.warn(
       `Alegra invoicing skipped for ref=${maskReference(transaction.reference)}: ${err instanceof Error ? err.message : String(err)}`,

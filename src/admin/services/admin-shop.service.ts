@@ -4,10 +4,14 @@ import {
   NotFoundException,
   ConflictException,
   BadRequestException,
+  Optional,
 } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
 import { KvCacheService } from "../../kv/kv-cache.service";
+import { InventorySyncService } from "../../inventory/inventory-sync.service";
+import { InventoryBranchesService } from "../../inventory/inventory-branches.service";
+import { normalizeBranchStockEntry } from "../../inventory/inventory-stock.helpers";
 import {
   Product,
   ProductDocument,
@@ -43,6 +47,8 @@ export class AdminShopService {
     @InjectModel(User.name)
     private readonly userModel: Model<UserDocument>,
     private readonly kvCache: KvCacheService,
+    @Optional() private readonly inventorySyncService?: InventorySyncService,
+    @Optional() private readonly branchesService?: InventoryBranchesService,
   ) {}
 
   async listProducts(filters: AdminListProductsFilters) {
@@ -96,15 +102,41 @@ export class AdminShopService {
 
     const collectionName = dto.collectionName ?? dto.collection ?? "General";
     const isNewProduct = dto.isNewProduct ?? dto.isNew ?? false;
+    const initialStock = dto.stock ?? 0;
+
+    let initialBranchStocks: unknown[] = [];
+    if (this.branchesService) {
+      const defBranch = await this.branchesService
+        .getDefaultBranch()
+        .catch(() => null);
+      if (defBranch) {
+        initialBranchStocks = [
+          normalizeBranchStockEntry(
+            defBranch,
+            initialStock,
+            0,
+            dto.lowStockThreshold ?? 3,
+          ),
+        ];
+      }
+    }
+
+    const createPayload: Record<string, unknown> = { ...dto };
+    delete createPayload.syncToAlegra;
 
     const created = (
       await this.productModel.insertMany([
         {
-          ...dto,
+          ...createPayload,
           collectionName,
           isNewProduct,
+          sku: dto.sku?.trim() || dto.slug.slice(0, 45),
+          barcode: dto.barcode?.trim() || null,
+          unitCost: dto.unitCost ?? 0,
+          lowStockThreshold: dto.lowStockThreshold ?? 3,
           status: dto.status ?? ProductStatus.DRAFT,
-          stock: dto.stock ?? 0,
+          stock: initialStock,
+          branchStocks: initialBranchStocks,
           memberDiscountPercent: dto.memberDiscountPercent ?? 15,
           featured: dto.featured ?? true,
         },
@@ -114,8 +146,22 @@ export class AdminShopService {
     this.logger.log(
       `Product created: slug=${sanitizeForLog(dto.slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
+
+    if (dto.syncToAlegra !== false && this.inventorySyncService) {
+      const cfg = await this.inventorySyncService
+        .getSyncConfig()
+        .catch(() => null);
+      if (cfg?.syncEnabled && cfg.autoSyncProductsToAlegra) {
+        await this.inventorySyncService
+          .syncProductToAlegra(dto.slug)
+          .catch(() => {});
+      }
+    }
+
     await invalidateProductCacheHelper(this.kvCache);
-    return created;
+    return (
+      (await this.productModel.findOne({ slug: dto.slug }).lean()) ?? created
+    );
   }
 
   async updateProduct(
@@ -126,6 +172,7 @@ export class AdminShopService {
     const updateFields: Record<string, unknown> = { ...dto };
     delete updateFields._id;
     delete updateFields.slug;
+    delete updateFields.syncToAlegra;
     if (dto.collectionName !== undefined || dto.collection !== undefined) {
       updateFields.collectionName = dto.collectionName ?? dto.collection;
       delete updateFields.collection;
@@ -146,8 +193,20 @@ export class AdminShopService {
     this.logger.log(
       `Product updated: slug=${sanitizeForLog(slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
+
+    if (dto.syncToAlegra !== false && this.inventorySyncService) {
+      const cfg = await this.inventorySyncService
+        .getSyncConfig()
+        .catch(() => null);
+      if (cfg?.syncEnabled && cfg.autoSyncProductsToAlegra) {
+        await this.inventorySyncService
+          .syncProductToAlegra(slug)
+          .catch(() => {});
+      }
+    }
+
     await invalidateProductCacheHelper(this.kvCache, slug);
-    return updated;
+    return (await this.productModel.findOne({ slug }).lean()) ?? updated;
   }
 
   async deleteProduct(
@@ -191,6 +250,16 @@ export class AdminShopService {
     this.logger.log(
       `Product status set: slug=${sanitizeForLog(slug)} status=${status} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
+    if (this.inventorySyncService) {
+      const cfg = await this.inventorySyncService
+        .getSyncConfig()
+        .catch(() => null);
+      if (cfg?.syncEnabled && cfg.autoSyncProductsToAlegra) {
+        await this.inventorySyncService
+          .syncProductToAlegra(slug)
+          .catch(() => {});
+      }
+    }
     await invalidateProductCacheHelper(this.kvCache, slug);
     return product;
   }
@@ -280,13 +349,14 @@ export class AdminShopService {
     actorRole?: string,
   ): Promise<OrderDocument> {
     return executeUpdateOrderStatus(
-      this.orderModel,
-      this.productModel,
-      orderNumber,
-      dto,
-      actorId,
-      actorRole,
-      this.logger,
+      {
+        orderModel: this.orderModel,
+        productModel: this.productModel,
+        logger: this.logger,
+        kvCache: this.kvCache,
+        inventorySyncService: this.inventorySyncService,
+      },
+      { orderNumber, dto, actorId, actorRole },
     );
   }
 }

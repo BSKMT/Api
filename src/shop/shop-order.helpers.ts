@@ -5,10 +5,23 @@ import {
   NotFoundException,
 } from "@nestjs/common";
 import { Model } from "mongoose";
-import { OrderDocument, OrderStatus } from "./schemas/order.schema";
+import {
+  OrderAlegraSyncStatus,
+  OrderDocument,
+  OrderFulfillmentType,
+  OrderStatus,
+} from "./schemas/order.schema";
 import { ProductDocument } from "./schemas/product.schema";
 import type { TransactionDocument } from "../payments/schemas/transaction.schema";
 import type { KvCacheService } from "../kv/kv-cache.service";
+import type { InventorySyncService } from "../inventory/inventory-sync.service";
+import type { InventoryOperationsService } from "../inventory/inventory-operations.service";
+import {
+  InventoryEntityType,
+  InventoryMovementType,
+  InventoryReferenceType,
+} from "../inventory/schemas/inventory-movement.schema";
+import { invalidateAllShopCaches } from "../inventory/inventory-stock.helpers";
 import { CreateOrderDto } from "./dto/create-order.dto";
 import {
   maskAmount,
@@ -21,10 +34,12 @@ import {
   processOrderItems,
   rollbackStock,
   restoreOrderStock,
+  type SelectedOrderBranchContext,
 } from "./shop.helpers";
 
 const SHOP_ORDER_LOCK_TTL_SECONDS = 60;
 const SHOP_ORDER_LOCK_WINDOW_MS = 15_000;
+const DEFAULT_HOLD_MINUTES = 30;
 
 async function voidPendingShopTransactions(
   transactionModel: Model<TransactionDocument> | undefined,
@@ -55,11 +70,16 @@ export async function cancelPendingOrdersOlderThan(
   userId?: string,
   logger?: Logger,
   transactionModel?: Model<TransactionDocument>,
+  kvCache?: KvCacheService,
 ): Promise<number> {
   const log = logger ?? new Logger("ShopOrderHelpers");
   const filter: Record<string, unknown> = {
     status: OrderStatus.PENDING,
-    createdAt: { $lt: cutoff },
+    $or: [
+      { reservationExpiresAt: { $lte: new Date() } },
+      { reservationExpiresAt: null, createdAt: { $lt: cutoff } },
+      { reservationExpiresAt: { $exists: false }, createdAt: { $lt: cutoff } },
+    ],
   };
   if (userId) filter.userId = userId;
 
@@ -68,7 +88,12 @@ export async function cancelPendingOrdersOlderThan(
     staleOrders.map(async (stale) => {
       const updated = await orderModel.findOneAndUpdate(
         { _id: stale._id, status: OrderStatus.PENDING },
-        { $set: { status: OrderStatus.CANCELLED } },
+        {
+          $set: {
+            status: OrderStatus.CANCELLED,
+            alegraSyncStatus: OrderAlegraSyncStatus.RESTORED,
+          },
+        },
         { new: true },
       );
       if (updated) {
@@ -77,6 +102,7 @@ export async function cancelPendingOrdersOlderThan(
           updated,
           log,
           updated.orderNumber,
+          false,
         );
         await voidPendingShopTransactions(
           transactionModel,
@@ -88,7 +114,14 @@ export async function cancelPendingOrdersOlderThan(
       return 0;
     }),
   );
-  return cancellationResults.reduce<number>((acc, curr) => acc + curr, 0);
+  const count = cancellationResults.reduce<number>(
+    (acc, curr) => acc + curr,
+    0,
+  );
+  if (count > 0) {
+    await invalidateAllShopCaches(kvCache);
+  }
+  return count;
 }
 
 export interface CreateOrderDeps {
@@ -97,6 +130,132 @@ export interface CreateOrderDeps {
   logger: Logger;
   kvCache?: KvCacheService;
   transactionModel?: Model<TransactionDocument>;
+  inventorySyncService?: InventorySyncService;
+  inventoryOperationsService?: InventoryOperationsService;
+}
+
+async function acquireShopOrderLock(
+  kvCache: KvCacheService | undefined,
+  lockKey: string,
+): Promise<void> {
+  if (!kvCache) return;
+  const existingLock = await kvCache
+    .get<{ expiresAt: number }>(lockKey, true)
+    .catch(() => null);
+  if (existingLock && existingLock.expiresAt > Date.now()) {
+    throw new ConflictException(
+      "Ya tienes un pedido en proceso. Intenta nuevamente en unos segundos.",
+    );
+  }
+  await kvCache
+    .set(
+      lockKey,
+      { expiresAt: Date.now() + SHOP_ORDER_LOCK_WINDOW_MS },
+      SHOP_ORDER_LOCK_TTL_SECONDS,
+      true,
+    )
+    .catch(() => {});
+}
+
+async function resolveLiveCheckoutBranch(
+  inventorySyncService: InventorySyncService | undefined,
+  dto: CreateOrderDto,
+  fulfillmentType: OrderFulfillmentType,
+): Promise<SelectedOrderBranchContext | null> {
+  if (!inventorySyncService) return null;
+  const liveCheck =
+    await inventorySyncService.verifyLiveAvailabilityBeforeCheckout(
+      dto.items,
+      dto.branchId ?? null,
+      fulfillmentType,
+    );
+  if (!liveCheck.branch) return null;
+  return {
+    branchId: String(liveCheck.branch._id),
+    branchCode: liveCheck.branch.code,
+    branchName: liveCheck.branch.name,
+    alegraWarehouseId: liveCheck.branch.alegraWarehouseId ?? null,
+  };
+}
+
+async function recordOrderCreationMovements(
+  inventoryOperationsService: InventoryOperationsService | undefined,
+  orderItems: OrderDocument["items"],
+  selectedBranchCtx: SelectedOrderBranchContext | null,
+  params: {
+    orderNumber: string;
+    fulfillmentType: OrderFulfillmentType;
+    isFreeOrder: boolean;
+    userId: string;
+  },
+): Promise<void> {
+  if (!inventoryOperationsService) return;
+  await Promise.all(
+    orderItems.map((oi) =>
+      inventoryOperationsService.recordMovement({
+        entityType: InventoryEntityType.PRODUCT,
+        entitySlug: oi.productSlug,
+        entityName: oi.productName,
+        sku: oi.sku ?? oi.productSlug,
+        branchId: selectedBranchCtx?.branchId ?? null,
+        branchCode: selectedBranchCtx?.branchCode ?? null,
+        branchName: selectedBranchCtx?.branchName ?? null,
+        alegraItemId: oi.alegraItemId ?? null,
+        alegraWarehouseId: selectedBranchCtx?.alegraWarehouseId ?? null,
+        movementType: params.isFreeOrder
+          ? InventoryMovementType.ONLINE_SALE
+          : InventoryMovementType.ONLINE_RESERVE,
+        quantityDelta: -oi.quantity,
+        previousStock: 0,
+        newStock: 0,
+        referenceType: InventoryReferenceType.ORDER,
+        referenceId: params.orderNumber,
+        alegraSynced: false,
+        notes: `Reserva en línea (${params.fulfillmentType})`,
+        actorId: params.userId,
+      }),
+    ),
+  );
+}
+
+async function deductFreeOrderFromAlegra(
+  deps: Pick<CreateOrderDeps, "inventorySyncService" | "orderModel">,
+  saved: OrderDocument,
+  orderItems: OrderDocument["items"],
+  selectedBranchCtx: SelectedOrderBranchContext | null,
+  orderNumber: string,
+): Promise<void> {
+  if (!deps.inventorySyncService) return;
+  const syncService = deps.inventorySyncService;
+  const alegraItems = orderItems.filter(
+    (oi): oi is (typeof orderItems)[number] & { alegraItemId: string } =>
+      typeof oi.alegraItemId === "string" && oi.alegraItemId.length > 0,
+  );
+  await Promise.all(
+    alegraItems.map((oi) =>
+      syncService.adjustAlegraItemStockDelta({
+        entityType: InventoryEntityType.PRODUCT,
+        entitySlug: oi.productSlug,
+        entityName: oi.productName,
+        alegraItemId: oi.alegraItemId,
+        alegraWarehouseId: selectedBranchCtx?.alegraWarehouseId ?? null,
+        type: "out",
+        quantity: oi.quantity,
+        referenceType: InventoryReferenceType.ORDER,
+        referenceId: orderNumber,
+        notes: `Pedido BSKMT $0 (${orderNumber})`,
+      }),
+    ),
+  );
+  await deps.orderModel.updateOne(
+    { _id: saved._id },
+    {
+      $set: {
+        alegraStockDeducted: true,
+        alegraSyncStatus: OrderAlegraSyncStatus.ADJUSTED,
+      },
+    },
+  );
 }
 
 export async function executeCreateOrder(
@@ -105,34 +264,30 @@ export async function executeCreateOrder(
   dto: CreateOrderDto,
   membershipLevel: string | null,
 ) {
-  const { orderModel, productModel, logger, kvCache, transactionModel } = deps;
+  const {
+    orderModel,
+    productModel,
+    logger,
+    kvCache,
+    transactionModel,
+    inventorySyncService,
+    inventoryOperationsService,
+  } = deps;
   if (!dto.items || dto.items.length === 0) {
     throw new BadRequestException("El pedido debe tener al menos un item");
   }
 
   // HIGH-03: Serialize concurrent order creation per user to close the 3-pending-order TOCTOU window.
   const lockKey = `lock:shop-order:${userId}`;
-  if (kvCache) {
-    const existingLock = await kvCache
-      .get<{ expiresAt: number }>(lockKey, true)
-      .catch(() => null);
-    if (existingLock && existingLock.expiresAt > Date.now()) {
-      throw new ConflictException(
-        "Ya tienes un pedido en proceso. Intenta nuevamente en unos segundos.",
-      );
-    }
-    await kvCache
-      .set(
-        lockKey,
-        { expiresAt: Date.now() + SHOP_ORDER_LOCK_WINDOW_MS },
-        SHOP_ORDER_LOCK_TTL_SECONDS,
-        true,
-      )
-      .catch(() => {});
-  }
+  await acquireShopOrderLock(kvCache, lockKey);
 
   try {
-    const cutoff = new Date(Date.now() - 60 * 60 * 1000);
+    const syncConfig = inventorySyncService
+      ? await inventorySyncService.getSyncConfig().catch(() => null)
+      : null;
+    const holdMinutes =
+      syncConfig?.pendingOrderHoldMinutes ?? DEFAULT_HOLD_MINUTES;
+    const cutoff = new Date(Date.now() - holdMinutes * 60 * 1000);
     await cancelPendingOrdersOlderThan(
       orderModel,
       productModel,
@@ -140,6 +295,7 @@ export async function executeCreateOrder(
       userId,
       logger,
       transactionModel,
+      kvCache,
     );
 
     const pendingOrdersCount = await orderModel.countDocuments({
@@ -152,9 +308,23 @@ export async function executeCreateOrder(
       );
     }
 
+    const fulfillmentType =
+      dto.fulfillmentType ?? OrderFulfillmentType.SHIPPING;
+    // REAL-TIME ALEGRA POS LIVE VERIFICATION (ZERO OVERSELLING)
+    const selectedBranchCtx = await resolveLiveCheckoutBranch(
+      inventorySyncService,
+      dto,
+      fulfillmentType,
+    );
+
     const isMember = isShopMember(membershipLevel);
     const { total, publicTotal, memberDiscount, orderItems } =
-      await processOrderItems(productModel, dto.items, isMember);
+      await processOrderItems(
+        productModel,
+        dto.items,
+        isMember,
+        selectedBranchCtx,
+      );
 
     if (!Number.isFinite(total) || total < 0) {
       await rollbackStock(productModel, orderItems);
@@ -162,13 +332,24 @@ export async function executeCreateOrder(
     }
 
     const orderNumber = generateOrderNumber();
+    const isFreeOrder = total === 0;
     const order = new orderModel({
       userId,
       orderNumber,
       items: orderItems,
       total,
       memberDiscount,
-      status: total === 0 ? OrderStatus.PAID : OrderStatus.PENDING,
+      status: isFreeOrder ? OrderStatus.PAID : OrderStatus.PENDING,
+      fulfillmentType,
+      branchId: selectedBranchCtx?.branchId ?? null,
+      branchCode: selectedBranchCtx?.branchCode ?? null,
+      branchName: selectedBranchCtx?.branchName ?? null,
+      alegraWarehouseId: selectedBranchCtx?.alegraWarehouseId ?? null,
+      reservationExpiresAt: isFreeOrder
+        ? null
+        : new Date(Date.now() + holdMinutes * 60 * 1000),
+      alegraStockDeducted: false,
+      alegraSyncStatus: OrderAlegraSyncStatus.PENDING,
       shippingAddress: dto.shippingAddress ?? null,
     });
 
@@ -180,8 +361,27 @@ export async function executeCreateOrder(
       throw err;
     }
 
+    await invalidateAllShopCaches(kvCache);
+    await recordOrderCreationMovements(
+      inventoryOperationsService,
+      orderItems,
+      selectedBranchCtx,
+      { orderNumber, fulfillmentType, isFreeOrder, userId },
+    );
+
+    // For $0 free orders, deduct directly from Alegra via inventory adjustment since no DIAN invoice is issued
+    if (isFreeOrder) {
+      await deductFreeOrderFromAlegra(
+        deps,
+        saved,
+        orderItems,
+        selectedBranchCtx,
+        orderNumber,
+      );
+    }
+
     logger.log(
-      `Order created: ${orderNumber} user=${maskUserId(userId)} total=${maskAmount(total)} publicTotal=${maskAmount(publicTotal)} discount=${maskAmount(memberDiscount)} member=${isMember}`,
+      `Order created: ${orderNumber} user=${maskUserId(userId)} branch=${sanitizeForLog(selectedBranchCtx?.branchCode ?? "default")} total=${maskAmount(total)} publicTotal=${maskAmount(publicTotal)} discount=${maskAmount(memberDiscount)} member=${isMember}`,
     );
 
     return {
@@ -189,6 +389,10 @@ export async function executeCreateOrder(
       total: saved.total,
       memberDiscount: saved.memberDiscount,
       status: saved.status,
+      fulfillmentType: saved.fulfillmentType ?? fulfillmentType,
+      branchId: saved.branchId ?? null,
+      branchName: saved.branchName ?? null,
+      reservationExpiresAt: saved.reservationExpiresAt ?? null,
       requiresPayment: saved.status === OrderStatus.PENDING,
     };
   } finally {
@@ -198,17 +402,36 @@ export async function executeCreateOrder(
   }
 }
 
+export interface CancelOrderDeps {
+  orderModel: Model<OrderDocument>;
+  productModel: Model<ProductDocument>;
+  logger: Logger;
+  transactionModel?: Model<TransactionDocument>;
+  kvCache?: KvCacheService;
+  inventoryOperationsService?: InventoryOperationsService;
+}
+
 export async function executeCancelOrder(
-  orderModel: Model<OrderDocument>,
-  productModel: Model<ProductDocument>,
+  deps: CancelOrderDeps,
   userId: string,
   orderNumber: string,
-  logger: Logger,
-  transactionModel?: Model<TransactionDocument>,
 ): Promise<{ message: string }> {
+  const {
+    orderModel,
+    productModel,
+    logger,
+    transactionModel,
+    kvCache,
+    inventoryOperationsService,
+  } = deps;
   const order = await orderModel.findOneAndUpdate(
     { userId, orderNumber, status: OrderStatus.PENDING },
-    { $set: { status: OrderStatus.CANCELLED } },
+    {
+      $set: {
+        status: OrderStatus.CANCELLED,
+        alegraSyncStatus: OrderAlegraSyncStatus.RESTORED,
+      },
+    },
     { new: true },
   );
 
@@ -225,8 +448,38 @@ export async function executeCancelOrder(
     );
   }
 
-  await restoreOrderStock(productModel, order, logger, orderNumber);
+  await restoreOrderStock(productModel, order, logger, orderNumber, false);
   await voidPendingShopTransactions(transactionModel, orderNumber, logger);
+  await invalidateAllShopCaches(kvCache);
+
+  if (inventoryOperationsService) {
+    await Promise.all(
+      order.items.map((oi) =>
+        inventoryOperationsService.recordMovement({
+          entityType: InventoryEntityType.PRODUCT,
+          entitySlug: oi.productSlug,
+          entityName: oi.productName,
+          sku: oi.sku ?? oi.productSlug,
+          branchId: oi.branchId ?? order.branchId ?? null,
+          branchCode: order.branchCode ?? null,
+          branchName: order.branchName ?? null,
+          alegraItemId: oi.alegraItemId ?? null,
+          alegraWarehouseId:
+            oi.alegraWarehouseId ?? order.alegraWarehouseId ?? null,
+          movementType: InventoryMovementType.ONLINE_RELEASE,
+          quantityDelta: oi.quantity,
+          previousStock: 0,
+          newStock: 0,
+          referenceType: InventoryReferenceType.ORDER,
+          referenceId: orderNumber,
+          alegraSynced: false,
+          notes: "Reserva liberada por cancelación del cliente",
+          actorId: userId,
+        }),
+      ),
+    );
+  }
+
   logger.log(
     `Order cancelled: ${sanitizeForLog(orderNumber)} user=${maskUserId(userId)}`,
   );

@@ -23,6 +23,7 @@ const CSRF_EXEMPT_PATHS = new Set([
   "/api/internal/batch-ingest",
   "/api/membership/webhook",
   "/api/alegra/webhook",
+  "/api/alegra/webhook/batch",
   "/api/membership/internal/cron/sweep-pending",
   "/api/events/internal/cron/sweep-stale-registrations",
   "/api/shop/internal/cron/expire-pending",

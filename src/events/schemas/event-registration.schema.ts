@@ -78,6 +78,15 @@ export class EventRegistration {
   @Prop({ type: Date, default: null })
   confirmationEmailSentAt?: Date | null;
 
+  @Prop({ type: Number, default: 1 })
+  seatCount?: number;
+
+  @Prop({ default: false })
+  alegraStockSynced?: boolean;
+
+  @Prop({ type: String, default: null })
+  alegraAdjustmentId?: string | null;
+
   createdAt!: Date;
 
   updatedAt!: Date;

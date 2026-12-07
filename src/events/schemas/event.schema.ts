@@ -177,6 +177,33 @@ export class Event {
 
   @Prop({ type: String, default: null })
   coordinatorEmail?: string | null;
+
+  @Prop({ type: String, default: null, index: true })
+  branchId?: string | null;
+
+  @Prop({ type: String, default: null })
+  branchName?: string | null;
+
+  @Prop({ type: String, default: null })
+  alegraItemId?: string | null;
+
+  @Prop({ type: String, default: null })
+  alegraWarehouseId?: string | null;
+
+  @Prop({ default: true })
+  alegraSyncEnabled?: boolean;
+
+  @Prop({ type: String, default: "UNLINKED" })
+  alegraSyncStatus?: string;
+
+  @Prop({ type: Date, default: null })
+  alegraLastSyncedAt?: Date | null;
+
+  @Prop({ type: String, default: null })
+  alegraLastSyncError?: string | null;
+
+  @Prop({ type: Number, default: 0 })
+  posSoldCount?: number;
 }
 
 export const EventSchema = SchemaFactory.createForClass(Event);
@@ -184,3 +211,4 @@ export const EventSchema = SchemaFactory.createForClass(Event);
 EventSchema.index({ date: 1, status: 1 });
 EventSchema.index({ category: 1, status: 1 });
 EventSchema.index({ featured: 1, status: 1 });
+EventSchema.index({ alegraItemId: 1 }, { sparse: true });

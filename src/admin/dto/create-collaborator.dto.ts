@@ -64,6 +64,14 @@ export class CreateCollaboratorDto {
 
   @IsString()
   @IsOptional()
+  assignedBranchId?: string;
+
+  @IsString()
+  @IsOptional()
+  assignedBranchName?: string;
+
+  @IsString()
+  @IsOptional()
   tipoContrato?: string;
 
   @IsString()

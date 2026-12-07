@@ -70,17 +70,43 @@ export function aggregateOrderItems(
   }));
 }
 
+export interface SelectedOrderBranchContext {
+  branchId: string;
+  branchCode: string;
+  branchName: string;
+  alegraWarehouseId: string | null;
+}
+
+export interface OrderItemReservationRecord {
+  productSlug: string;
+  quantity: number;
+  branchId?: string | null;
+}
+
 export async function rollbackStock(
   productModel: Model<ProductDocument>,
-  items: { productSlug: string; quantity: number }[],
+  items: OrderItemReservationRecord[],
 ): Promise<void> {
   await Promise.all(
-    items.map((item) =>
-      productModel.updateOne(
+    items.map(async (item) => {
+      if (item.branchId) {
+        const res = await productModel.updateOne(
+          { slug: item.productSlug, "branchStocks.branchId": item.branchId },
+          {
+            $inc: {
+              stock: item.quantity,
+              "branchStocks.$.reserved": -item.quantity,
+              "branchStocks.$.available": item.quantity,
+            },
+          },
+        );
+        if (res.modifiedCount > 0) return;
+      }
+      await productModel.updateOne(
         { slug: item.productSlug },
         { $inc: { stock: item.quantity } },
-      ),
-    ),
+      );
+    }),
   );
 }
 
@@ -88,12 +114,55 @@ export async function processOrderItems(
   productModel: Model<ProductDocument>,
   items: { productSlug: string; quantity: number }[],
   isMember: boolean,
+  branch?: SelectedOrderBranchContext | null,
 ) {
   // HIGH-03: Deduplicate and cap per-slug quantities before reserving stock.
   const aggregatedItems = aggregateOrderItems(items);
 
   const reservations = await Promise.all(
     aggregatedItems.map(async (item) => {
+      if (branch?.branchId) {
+        const branchReserved = await productModel.findOneAndUpdate(
+          {
+            slug: item.productSlug,
+            status: ProductStatus.PUBLISHED,
+            stock: { $gte: item.quantity },
+            branchStocks: {
+              $elemMatch: {
+                branchId: branch.branchId,
+                available: { $gte: item.quantity },
+              },
+            },
+          },
+          {
+            $inc: {
+              stock: -item.quantity,
+              "branchStocks.$.reserved": item.quantity,
+              "branchStocks.$.available": -item.quantity,
+            },
+          },
+          { new: true },
+        );
+        if (branchReserved) {
+          return { item, product: branchReserved, branchReserved: true };
+        }
+        // Fallback only if product does not yet have branchStocks initialized
+        const legacyProduct = await productModel.findOneAndUpdate(
+          {
+            slug: item.productSlug,
+            status: ProductStatus.PUBLISHED,
+            stock: { $gte: item.quantity },
+            $or: [
+              { branchStocks: { $exists: false } },
+              { branchStocks: { $size: 0 } },
+            ],
+          },
+          { $inc: { stock: -item.quantity } },
+          { new: true },
+        );
+        return { item, product: legacyProduct, branchReserved: false };
+      }
+
       const product = await productModel.findOneAndUpdate(
         {
           slug: item.productSlug,
@@ -103,7 +172,7 @@ export async function processOrderItems(
         { $inc: { stock: -item.quantity } },
         { new: true },
       );
-      return { item, product };
+      return { item, product, branchReserved: false };
     }),
   );
 
@@ -111,7 +180,13 @@ export async function processOrderItems(
   if (failed) {
     const successfulReservations = reservations.flatMap((r) =>
       r.product
-        ? [{ productSlug: r.item.productSlug, quantity: r.item.quantity }]
+        ? [
+            {
+              productSlug: r.item.productSlug,
+              quantity: r.item.quantity,
+              branchId: r.branchReserved ? (branch?.branchId ?? null) : null,
+            },
+          ]
         : [],
     );
     await rollbackStock(productModel, successfulReservations);
@@ -129,6 +204,10 @@ export async function processOrderItems(
     unitPrice: number;
     quantity: number;
     subtotal: number;
+    sku?: string | null;
+    alegraItemId?: string | null;
+    branchId?: string | null;
+    alegraWarehouseId?: string | null;
   }> = [];
 
   try {
@@ -151,6 +230,10 @@ export async function processOrderItems(
         unitPrice: pricing.unitPrice,
         quantity: item.quantity,
         subtotal: pricing.subtotal,
+        sku: product.sku ?? product.slug,
+        alegraItemId: product.alegraItemId ?? null,
+        branchId: branch?.branchId ?? null,
+        alegraWarehouseId: branch?.alegraWarehouseId ?? null,
       });
     }
 
@@ -158,7 +241,14 @@ export async function processOrderItems(
       throw new BadRequestException("Total de pedido inválido");
     }
   } catch (err) {
-    await rollbackStock(productModel, aggregatedItems);
+    await rollbackStock(
+      productModel,
+      reservations.map((r) => ({
+        productSlug: r.item.productSlug,
+        quantity: r.item.quantity,
+        branchId: r.branchReserved ? (branch?.branchId ?? null) : null,
+      })),
+    );
     throw err;
   }
 
@@ -170,9 +260,34 @@ export async function restoreOrderStock(
   order: OrderDocument,
   logger: Logger,
   orderNumber: string,
+  wasPaid = false,
 ): Promise<void> {
   await Promise.all(
     order.items.map(async (item) => {
+      const targetBranchId = item.branchId ?? order.branchId ?? null;
+      if (targetBranchId) {
+        const branchUpdate = wasPaid
+          ? {
+              $inc: {
+                stock: item.quantity,
+                "branchStocks.$.stock": item.quantity,
+                "branchStocks.$.available": item.quantity,
+              },
+            }
+          : {
+              $inc: {
+                stock: item.quantity,
+                "branchStocks.$.reserved": -item.quantity,
+                "branchStocks.$.available": item.quantity,
+              },
+            };
+        const branchResult = await productModel.updateOne(
+          { slug: item.productSlug, "branchStocks.branchId": targetBranchId },
+          branchUpdate,
+        );
+        if (branchResult.modifiedCount > 0) return;
+      }
+
       const restoreResult = await productModel.updateOne(
         { slug: item.productSlug },
         { $inc: { stock: item.quantity } },

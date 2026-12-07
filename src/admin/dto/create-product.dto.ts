@@ -75,4 +75,39 @@ export class CreateProductDto {
   @IsEnum(ProductStatus)
   @IsOptional()
   status?: ProductStatus;
+
+  @IsString()
+  @MaxLength(45)
+  @IsOptional()
+  sku?: string;
+
+  @IsString()
+  @MaxLength(64)
+  @IsOptional()
+  barcode?: string;
+
+  @IsNumber()
+  @Min(0)
+  @Max(100_000_000)
+  @IsOptional()
+  unitCost?: number;
+
+  @IsInt()
+  @Min(0)
+  @Max(10_000)
+  @IsOptional()
+  lowStockThreshold?: number;
+
+  @IsBoolean()
+  @IsOptional()
+  trackInventory?: boolean;
+
+  @IsString()
+  @MaxLength(64)
+  @IsOptional()
+  alegraItemId?: string;
+
+  @IsBoolean()
+  @IsOptional()
+  syncToAlegra?: boolean;
 }

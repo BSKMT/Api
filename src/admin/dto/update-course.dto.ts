@@ -148,4 +148,28 @@ export class UpdateCourseDto {
   @IsString()
   @IsOptional()
   coordinatorEmail?: string;
+
+  @IsString()
+  @MaxLength(64)
+  @IsOptional()
+  branchId?: string;
+
+  @IsString()
+  @MaxLength(150)
+  @IsOptional()
+  branchName?: string;
+
+  @IsString()
+  @MaxLength(64)
+  @IsOptional()
+  alegraItemId?: string;
+
+  @IsString()
+  @MaxLength(64)
+  @IsOptional()
+  alegraWarehouseId?: string;
+
+  @IsBoolean()
+  @IsOptional()
+  alegraSyncEnabled?: boolean;
 }

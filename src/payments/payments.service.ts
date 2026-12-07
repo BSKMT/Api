@@ -310,6 +310,7 @@ export class PaymentsService {
       {
         shopService: this.shopService,
         alegraService: this.alegraService,
+        eventsService: this.eventsService,
         logger: this.logger,
       },
       transaction,

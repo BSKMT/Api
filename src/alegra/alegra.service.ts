@@ -10,6 +10,16 @@ import type {
   AlegraWebhookPayload,
   AlegraBillingContext,
   AlegraInvoicePdfDetails,
+  AlegraInvoiceResponse,
+  AlegraInventoryAdjustmentCreate,
+  AlegraInventoryAdjustmentResponse,
+  AlegraItem,
+  AlegraItemCreate,
+  AlegraItemUpdate,
+  AlegraWarehouse,
+  AlegraWarehouseCreate,
+  AlegraWarehouseTransferCreate,
+  AlegraWarehouseTransferResponse,
   CreatedInvoiceData,
   ResolvedAlegraContact,
 } from "./alegra.interfaces";
@@ -50,10 +60,29 @@ import {
   queryInvoicePdfUrlByTransaction,
 } from "./alegra-query.helpers";
 import { processInvoiceWebhookEvent } from "./alegra-webhook.helpers";
+import {
+  executeCheckWebhooksSupport,
+  executeCreateInventoryAdjustment,
+  executeCreateItem,
+  executeCreateWarehouse,
+  executeCreateWarehouseTransfer,
+  executeFindItemByReference,
+  executeGetItemById,
+  executeListAllItems,
+  executeListRecentInvoices,
+  executeListWarehouses,
+  executeUpdateItem,
+  executeUpdateWarehouse,
+} from "./alegra-inventory.helpers";
+
+export type AlegraInventoryWebhookHandler = (
+  payload: AlegraWebhookPayload,
+) => Promise<void>;
 
 @Injectable()
 export class AlegraService {
   private readonly logger = new Logger(AlegraService.name);
+  private inventoryWebhookHandler: AlegraInventoryWebhookHandler | null = null;
 
   constructor(
     @InjectModel(AlegraInvoice.name)
@@ -68,10 +97,21 @@ export class AlegraService {
     return isAlegraConfigured(this.configService);
   }
 
+  isAlegraEnabled(): boolean {
+    return this.isConfigured();
+  }
+
+  registerInventoryWebhookHandler(
+    handler: AlegraInventoryWebhookHandler,
+  ): void {
+    this.inventoryWebhookHandler = handler;
+  }
+
   private async makeRequest<T>(
     method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     path: string,
     body?: unknown,
+    extraHeaders?: Record<string, string>,
   ): Promise<T | null> {
     return makeAlegraRequest<T>(
       this.configService,
@@ -79,6 +119,7 @@ export class AlegraService {
       method,
       path,
       body,
+      extraHeaders,
     );
   }
 
@@ -86,6 +127,7 @@ export class AlegraService {
     method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     path: string,
     body?: unknown,
+    extraHeaders?: Record<string, string>,
   ): Promise<AlegraDetailedResponse<T>> {
     return makeAlegraDetailedRequest<T>(
       this.configService,
@@ -93,6 +135,7 @@ export class AlegraService {
       method,
       path,
       body,
+      extraHeaders,
     );
   }
 
@@ -139,7 +182,7 @@ export class AlegraService {
     }
     return executeCreateInvoiceDetailed(
       (m, p, b) => this.makeRequest(m, p, b),
-      (m, p, b) => this.makeDetailedRequest(m, p, b),
+      (m, p, b, h) => this.makeDetailedRequest(m, p, b, h),
       this.configService,
       this.kvCache,
       context,
@@ -296,24 +339,190 @@ export class AlegraService {
     }
 
     const safeSubject = sanitizeForLog(subject.slice(0, 100));
+    const lowerSubject = safeSubject.toLowerCase();
     this.logger.log(`Alegra webhook received: subject=${safeSubject}`);
     try {
-      if (safeSubject.toLowerCase().includes("invoice")) {
+      if (lowerSubject.includes("invoice")) {
         await processInvoiceWebhookEvent(
           this.invoiceModel,
           payload,
           safeSubject,
           this.logger,
         );
-      } else if (safeSubject.toLowerCase().includes("client")) {
+      } else if (lowerSubject.includes("client")) {
         this.logger.debug(`Alegra client webhook: ${safeSubject.slice(0, 80)}`);
-      } else if (safeSubject.toLowerCase().includes("item")) {
+      } else if (lowerSubject.includes("item")) {
         this.logger.debug(`Alegra item webhook: ${safeSubject.slice(0, 80)}`);
+      }
+
+      if (
+        this.inventoryWebhookHandler &&
+        (lowerSubject.includes("invoice") ||
+          lowerSubject.includes("item") ||
+          lowerSubject.includes("inventory") ||
+          lowerSubject.includes("adjustment") ||
+          lowerSubject.includes("transfer"))
+      ) {
+        await this.inventoryWebhookHandler(payload);
       }
     } catch (err: unknown) {
       this.logger.error(
         `Alegra webhook processing failed: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
       );
     }
+  }
+
+  /* ─── Inventory, Warehouses & POS Sync API Methods ────────────── */
+
+  async listWarehouses(): Promise<AlegraWarehouse[]> {
+    if (!this.isConfigured()) return [];
+    return executeListWarehouses(
+      (m, p, b, h) => this.makeDetailedRequest(m, p, b, h),
+      this.logger,
+    );
+  }
+
+  async createWarehouse(
+    payload: AlegraWarehouseCreate,
+  ): Promise<AlegraWarehouse | null> {
+    if (!this.isConfigured()) return null;
+    return executeCreateWarehouse(
+      (m, p, b, h) => this.makeDetailedRequest(m, p, b, h),
+      payload,
+      this.logger,
+    );
+  }
+
+  async updateWarehouse(
+    warehouseId: string,
+    payload: Partial<AlegraWarehouseCreate> & { status?: "active" | "inactive" },
+  ): Promise<AlegraWarehouse | null> {
+    if (!this.isConfigured()) return null;
+    return executeUpdateWarehouse(
+      (m, p, b, h) => this.makeDetailedRequest(m, p, b, h),
+      warehouseId,
+      payload,
+      this.logger,
+    );
+  }
+
+  async listAllItems(maxPages?: number): Promise<AlegraItem[]> {
+    if (!this.isConfigured()) return [];
+    return executeListAllItems(
+      (m, p, b, h) => this.makeDetailedRequest(m, p, b, h),
+      this.logger,
+      maxPages,
+    );
+  }
+
+  async getItemById(
+    itemId: string,
+  ): Promise<{ ok: boolean; status: number; item: AlegraItem | null }> {
+    if (!this.isConfigured()) {
+      return { ok: false, status: 0, item: null };
+    }
+    return executeGetItemById(
+      (m, p, b, h) => this.makeDetailedRequest(m, p, b, h),
+      itemId,
+      this.logger,
+    );
+  }
+
+  async findItemByReference(reference: string): Promise<AlegraItem | null> {
+    if (!this.isConfigured()) return null;
+    return executeFindItemByReference(
+      (m, p, b, h) => this.makeDetailedRequest(m, p, b, h),
+      reference,
+    );
+  }
+
+  async createItem(
+    payload: AlegraItemCreate,
+  ): Promise<{ item: AlegraItem | null; error: string | null }> {
+    if (!this.isConfigured()) {
+      return { item: null, error: "Alegra not configured" };
+    }
+    return executeCreateItem(
+      (m, p, b, h) => this.makeDetailedRequest(m, p, b, h),
+      payload,
+      this.logger,
+    );
+  }
+
+  async updateItem(
+    itemId: string,
+    payload: AlegraItemUpdate,
+  ): Promise<{ item: AlegraItem | null; error: string | null }> {
+    if (!this.isConfigured()) {
+      return { item: null, error: "Alegra not configured" };
+    }
+    return executeUpdateItem(
+      (m, p, b, h) => this.makeDetailedRequest(m, p, b, h),
+      itemId,
+      payload,
+      this.logger,
+    );
+  }
+
+  async createInventoryAdjustment(
+    payload: AlegraInventoryAdjustmentCreate,
+  ): Promise<{
+    adjustment: AlegraInventoryAdjustmentResponse | null;
+    error: string | null;
+  }> {
+    if (!this.isConfigured()) {
+      return { adjustment: null, error: "Alegra not configured" };
+    }
+    return executeCreateInventoryAdjustment(
+      (m, p, b, h) => this.makeDetailedRequest(m, p, b, h),
+      payload,
+      this.logger,
+    );
+  }
+
+  async createWarehouseTransfer(
+    payload: AlegraWarehouseTransferCreate,
+  ): Promise<{
+    transfer: AlegraWarehouseTransferResponse | null;
+    error: string | null;
+  }> {
+    if (!this.isConfigured()) {
+      return { transfer: null, error: "Alegra not configured" };
+    }
+    return executeCreateWarehouseTransfer(
+      (m, p, b, h) => this.makeDetailedRequest(m, p, b, h),
+      payload,
+      this.logger,
+    );
+  }
+
+  async listRecentInvoices(
+    sinceDateYmd: string,
+    maxPages?: number,
+  ): Promise<AlegraInvoiceResponse[]> {
+    if (!this.isConfigured()) return [];
+    return executeListRecentInvoices(
+      (m, p, b, h) => this.makeDetailedRequest(m, p, b, h),
+      sinceDateYmd,
+      this.logger,
+      maxPages,
+    );
+  }
+
+  async checkWebhooksSupport(): Promise<{
+    supported: boolean;
+    status: number;
+  }> {
+    if (!this.isConfigured()) {
+      return { supported: false, status: 0 };
+    }
+    return executeCheckWebhooksSupport((m, p, b, h) =>
+      this.makeDetailedRequest(m, p, b, h),
+    );
+  }
+
+  async hasKnownInvoice(alegraInvoiceId: string): Promise<boolean> {
+    const exists = await this.invoiceModel.exists({ alegraInvoiceId });
+    return Boolean(exists);
   }
 }

@@ -13,7 +13,20 @@ import {
   ProductDocument,
   ProductStatus,
 } from "./schemas/product.schema";
-import { Order, OrderDocument, OrderStatus } from "./schemas/order.schema";
+import {
+  Order,
+  OrderAlegraSyncStatus,
+  OrderDocument,
+  OrderStatus,
+} from "./schemas/order.schema";
+import { InventorySyncService } from "../inventory/inventory-sync.service";
+import { InventoryOperationsService } from "../inventory/inventory-operations.service";
+import {
+  InventoryEntityType,
+  InventoryMovementType,
+  InventoryReferenceType,
+} from "../inventory/schemas/inventory-movement.schema";
+import { invalidateAllShopCaches } from "../inventory/inventory-stock.helpers";
 import {
   WishlistItem,
   WishlistItemDocument,
@@ -49,6 +62,10 @@ export class ShopService implements OnModuleInit {
     @Optional()
     @InjectModel(Transaction.name)
     private readonly transactionModel?: Model<TransactionDocument>,
+    @Optional()
+    private readonly inventorySyncService?: InventorySyncService,
+    @Optional()
+    private readonly inventoryOperationsService?: InventoryOperationsService,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -152,6 +169,8 @@ export class ShopService implements OnModuleInit {
         logger: this.logger,
         kvCache: this.kvCache,
         transactionModel: this.transactionModel,
+        inventorySyncService: this.inventorySyncService,
+        inventoryOperationsService: this.inventoryOperationsService,
       },
       userId,
       dto,
@@ -168,6 +187,7 @@ export class ShopService implements OnModuleInit {
       {
         transactionReference,
         status: OrderStatus.PAID,
+        reservationExpiresAt: null,
       },
       { new: true },
     );
@@ -178,11 +198,76 @@ export class ShopService implements OnModuleInit {
       );
     }
 
+    // Convert branch reservation (reserved -> physical stock sold)
+    await Promise.all(
+      order.items.map(async (item) => {
+        const targetBranchId = item.branchId ?? order.branchId ?? null;
+        if (targetBranchId) {
+          await this.productModel.updateOne(
+            { slug: item.productSlug, "branchStocks.branchId": targetBranchId },
+            {
+              $inc: {
+                "branchStocks.$.stock": -item.quantity,
+                "branchStocks.$.reserved": -item.quantity,
+              },
+            },
+          );
+        }
+        if (this.inventoryOperationsService) {
+          await this.inventoryOperationsService.recordMovement({
+            entityType: InventoryEntityType.PRODUCT,
+            entitySlug: item.productSlug,
+            entityName: item.productName,
+            sku: item.sku ?? item.productSlug,
+            branchId: targetBranchId,
+            branchCode: order.branchCode ?? null,
+            branchName: order.branchName ?? null,
+            alegraItemId: item.alegraItemId ?? null,
+            alegraWarehouseId:
+              item.alegraWarehouseId ?? order.alegraWarehouseId ?? null,
+            movementType: InventoryMovementType.ONLINE_SALE,
+            quantityDelta: -item.quantity,
+            previousStock: 0,
+            newStock: 0,
+            referenceType: InventoryReferenceType.ORDER,
+            referenceId: orderNumber,
+            alegraSynced: false,
+            notes: `Pago aprobado (${transactionReference})`,
+            actorId: order.userId,
+          });
+        }
+      }),
+    );
+
+    await invalidateAllShopCaches(this.kvCache);
+
     this.logger.log(
       `Order payment linked: ${sanitizeForLog(orderNumber)} ref=${maskReference(transactionReference)}`,
     );
 
     return order;
+  }
+
+  async markOrderAlegraSynced(
+    orderNumber: string,
+    status: OrderAlegraSyncStatus,
+  ): Promise<void> {
+    await this.orderModel.updateOne(
+      { orderNumber },
+      {
+        $set: {
+          alegraStockDeducted:
+            status === OrderAlegraSyncStatus.INVOICED ||
+            status === OrderAlegraSyncStatus.ADJUSTED,
+          alegraSyncStatus: status,
+        },
+      },
+    );
+  }
+
+  async getProductsBySlugs(slugs: string[]): Promise<ProductDocument[]> {
+    if (!slugs || slugs.length === 0) return [];
+    return this.productModel.find({ slug: { $in: slugs } }).lean();
   }
 
   async getMyOrders(userId: string): Promise<OrderDocument[]> {
@@ -209,17 +294,30 @@ export class ShopService implements OnModuleInit {
     orderNumber: string,
   ): Promise<{ message: string }> {
     return executeCancelOrder(
-      this.orderModel,
-      this.productModel,
+      {
+        orderModel: this.orderModel,
+        productModel: this.productModel,
+        logger: this.logger,
+        transactionModel: this.transactionModel,
+        kvCache: this.kvCache,
+        inventoryOperationsService: this.inventoryOperationsService,
+      },
       userId,
       orderNumber,
-      this.logger,
-      this.transactionModel,
     );
   }
 
-  async expireStalePendingOrders(maxAgeMinutes = 60): Promise<number> {
-    const cutoff = new Date(Date.now() - maxAgeMinutes * 60 * 1000);
+  async expireStalePendingOrders(maxAgeMinutes?: number): Promise<number> {
+    let effectiveMinutes = maxAgeMinutes ?? 30;
+    if (maxAgeMinutes === undefined && this.inventorySyncService) {
+      const cfg = await this.inventorySyncService
+        .getSyncConfig()
+        .catch(() => null);
+      if (cfg?.pendingOrderHoldMinutes) {
+        effectiveMinutes = cfg.pendingOrderHoldMinutes;
+      }
+    }
+    const cutoff = new Date(Date.now() - effectiveMinutes * 60 * 1000);
     return cancelPendingOrdersOlderThan(
       this.orderModel,
       this.productModel,
@@ -227,6 +325,7 @@ export class ShopService implements OnModuleInit {
       undefined,
       this.logger,
       this.transactionModel,
+      this.kvCache,
     );
   }
 

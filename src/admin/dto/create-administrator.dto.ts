@@ -15,6 +15,7 @@ export const VALID_ADMIN_MODULES = [
   "courses",
   "events",
   "store",
+  "inventory",
   "membership",
   "arpha",
   "eliminations",
@@ -83,6 +84,14 @@ export class CreateAdministratorDto {
   @IsString()
   @IsOptional()
   subrol?: string;
+
+  @IsString()
+  @IsOptional()
+  assignedBranchId?: string;
+
+  @IsString()
+  @IsOptional()
+  assignedBranchName?: string;
 
   @IsString()
   @IsOptional()

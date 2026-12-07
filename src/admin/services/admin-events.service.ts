@@ -4,10 +4,16 @@ import {
   NotFoundException,
   ConflictException,
   BadRequestException,
+  Optional,
 } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
 import { KvCacheService } from "../../kv/kv-cache.service";
+import { InventorySyncService } from "../../inventory/inventory-sync.service";
+import {
+  InventoryEntityType,
+  InventoryReferenceType,
+} from "../../inventory/schemas/inventory-movement.schema";
 import {
   Event,
   EventDocument,
@@ -42,6 +48,7 @@ export class AdminEventsService {
     @InjectModel(EventRegistration.name)
     private readonly registrationModel: Model<EventRegistrationDocument>,
     private readonly kvCache: KvCacheService,
+    @Optional() private readonly inventorySyncService?: InventorySyncService,
   ) {}
 
   async listEvents(filters: {
@@ -118,8 +125,20 @@ export class AdminEventsService {
     this.logger.log(
       `Event created: slug=${sanitizeForLog(dto.slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
+    if (dto.alegraSyncEnabled !== false && this.inventorySyncService) {
+      const cfg = await this.inventorySyncService
+        .getSyncConfig()
+        .catch(() => null);
+      if (cfg?.syncEnabled && cfg.autoSyncEventsToAlegra) {
+        await this.inventorySyncService
+          .syncEventToAlegra(dto.slug)
+          .catch(() => {});
+      }
+    }
     await invalidateEventCacheHelper(this.kvCache);
-    return created;
+    return (
+      (await this.eventModel.findOne({ slug: dto.slug }).lean()) ?? created
+    );
   }
 
   async updateEvent(
@@ -159,8 +178,19 @@ export class AdminEventsService {
     this.logger.log(
       `Event updated: slug=${sanitizeForLog(slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
+    if (dto.alegraSyncEnabled !== false && this.inventorySyncService) {
+      const cfg = await this.inventorySyncService
+        .getSyncConfig()
+        .catch(() => null);
+      if (cfg?.syncEnabled && cfg.autoSyncEventsToAlegra) {
+        await this.inventorySyncService.syncEventToAlegra(slug).catch(() => {});
+      }
+    }
     await invalidateEventCacheHelper(this.kvCache, slug);
-    return updated as EventDocument;
+    return (
+      ((await this.eventModel.findOne({ slug }).lean()) as EventDocument) ??
+      (updated as EventDocument)
+    );
   }
 
   async deleteEvent(slug: string, actorId = ""): Promise<{ message: string }> {
@@ -200,6 +230,14 @@ export class AdminEventsService {
     this.logger.log(
       `Event status set: slug=${sanitizeForLog(slug)} status=${status} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
+    if (this.inventorySyncService) {
+      const cfg = await this.inventorySyncService
+        .getSyncConfig()
+        .catch(() => null);
+      if (cfg?.syncEnabled && cfg.autoSyncEventsToAlegra) {
+        await this.inventorySyncService.syncEventToAlegra(slug).catch(() => {});
+      }
+    }
     await invalidateEventCacheHelper(this.kvCache, slug);
     return event;
   }
@@ -269,12 +307,39 @@ export class AdminEventsService {
   }
 
   async adminCancelRegistration(registrationId: string, actorId = "") {
-    return executeAdminCancelRegistration(
+    const cancelled = await executeAdminCancelRegistration(
       this.registrationModel,
       this.eventModel,
       registrationId,
       this.logger,
       actorId,
     );
+    await invalidateEventCacheHelper(this.kvCache, cancelled.eventSlug);
+
+    if (
+      this.inventorySyncService &&
+      (cancelled.alegraStockSynced || cancelled.paymentConfirmed)
+    ) {
+      const event = await this.eventModel
+        .findOne({ slug: cancelled.eventSlug })
+        .lean();
+      if (event?.alegraItemId && event.alegraSyncEnabled !== false) {
+        await this.inventorySyncService
+          .adjustAlegraItemStockDelta({
+            entityType: InventoryEntityType.EVENT,
+            entitySlug: event.slug,
+            entityName: event.title,
+            alegraItemId: event.alegraItemId,
+            alegraWarehouseId: event.alegraWarehouseId ?? null,
+            type: "in",
+            quantity: cancelled.seatCount ?? 1,
+            referenceType: InventoryReferenceType.EVENT_REGISTRATION,
+            referenceId: registrationId,
+            notes: `Cupo liberado por cancelación administrativa (${event.slug})`,
+          })
+          .catch(() => {});
+      }
+    }
+    return cancelled;
   }
 }

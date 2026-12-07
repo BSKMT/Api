@@ -64,29 +64,42 @@ export async function incrementEventRegisteredCount(
   eventModel: Model<EventDocument>,
   eventSlug: string,
   event: { maxCapacity?: number | null },
+  seatCount = 1,
 ): Promise<void> {
   const maxCap = event.maxCapacity;
+  const safeSeats = Math.max(1, Math.floor(seatCount));
 
   if (maxCap != null && maxCap > 0) {
     const updateResult = await eventModel.findOneAndUpdate(
       {
         slug: eventSlug,
         $expr: {
-          $lt: [{ $ifNull: ["$registeredCount", 0] }, maxCap],
+          $lte: [
+            {
+              $add: [
+                { $ifNull: ["$registeredCount", 0] },
+                { $ifNull: ["$posSoldCount", 0] },
+                safeSeats,
+              ],
+            },
+            maxCap,
+          ],
         },
       },
-      { $inc: { registeredCount: 1 } },
+      { $inc: { registeredCount: safeSeats } },
       { new: true },
     );
     if (!updateResult) {
       throw new BadRequestException(
-        "El evento ha alcanzado su capacidad máxima",
+        safeSeats > 1
+          ? "No hay suficientes cupos disponibles para ti y tu acompañante."
+          : "El evento ha alcanzado su capacidad máxima",
       );
     }
   } else {
     await eventModel.updateOne(
       { slug: eventSlug },
-      { $inc: { registeredCount: 1 } },
+      { $inc: { registeredCount: safeSeats } },
     );
   }
 }
@@ -121,6 +134,8 @@ export async function updateCancelledRegistration(
     userId,
   });
 
+  const seatCount = dto.attendanceMode === "with-companion" ? 2 : 1;
+
   // M-05: Atomically claim CANCELLED -> new status before incrementing capacity.
   const saved = await eventRegistrationModel.findOneAndUpdate(
     { _id: existing._id, status: "CANCELLED" },
@@ -128,6 +143,9 @@ export async function updateCancelledRegistration(
       $set: {
         registrationType: dto.registrationType,
         attendanceMode: dto.attendanceMode,
+        seatCount,
+        alegraStockSynced: false,
+        alegraAdjustmentId: null,
         status,
         membershipStatus,
         confirmedAt: status === "CONFIRMED" ? new Date() : null,
@@ -154,7 +172,12 @@ export async function updateCancelledRegistration(
   }
 
   try {
-    await incrementEventRegisteredCount(eventModel, dto.eventSlug, event);
+    await incrementEventRegisteredCount(
+      eventModel,
+      dto.eventSlug,
+      event,
+      seatCount,
+    );
   } catch (err) {
     await eventRegistrationModel.updateOne(
       { _id: saved._id },
@@ -176,12 +199,15 @@ export async function createNewRegistration(
   logger: Logger,
 ): Promise<EventRegistrationDocument> {
   const { dto, status, membershipStatus, userId, event } = state;
+  const seatCount = dto.attendanceMode === "with-companion" ? 2 : 1;
   const checkInCode = generateCheckInCode("EVT");
   const registration = new eventRegistrationModel({
     userId,
     eventSlug: dto.eventSlug,
     registrationType: dto.registrationType,
     attendanceMode: dto.attendanceMode,
+    seatCount,
+    alegraStockSynced: false,
     status,
     membershipStatus,
     confirmedAt: status === "CONFIRMED" ? new Date() : null,
@@ -208,7 +234,12 @@ export async function createNewRegistration(
   }
 
   try {
-    await incrementEventRegisteredCount(eventModel, dto.eventSlug, event);
+    await incrementEventRegisteredCount(
+      eventModel,
+      dto.eventSlug,
+      event,
+      seatCount,
+    );
   } catch (err) {
     await eventRegistrationModel.deleteOne({ _id: saved._id }).exec();
     throw err;

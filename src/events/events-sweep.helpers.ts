@@ -62,9 +62,10 @@ export async function executeCancelRegistration(
     throw new BadRequestException("El registro ya está cancelado");
   }
 
+  const seatsToRelease = Math.max(1, registration.seatCount ?? 1);
   await eventModel.findOneAndUpdate(
-    { slug: eventSlug, registeredCount: { $gt: 0 } },
-    { $inc: { registeredCount: -1 } },
+    { slug: eventSlug, registeredCount: { $gte: seatsToRelease } },
+    { $inc: { registeredCount: -seatsToRelease } },
   );
 
   logger.log(`Registration cancelled: user=${userId} event=${eventSlug}`);
@@ -130,9 +131,10 @@ export async function executeSweepStaleRegistrations(
         { new: true },
       );
       if (!cancelled) return false;
+      const seatsToRelease = Math.max(1, cancelled.seatCount ?? 1);
       await eventModel.findOneAndUpdate(
-        { slug: reg.eventSlug, registeredCount: { $gt: 0 } },
-        { $inc: { registeredCount: -1 } },
+        { slug: reg.eventSlug, registeredCount: { $gte: seatsToRelease } },
+        { $inc: { registeredCount: -seatsToRelease } },
       );
       return true;
     }),

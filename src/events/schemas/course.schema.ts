@@ -114,6 +114,33 @@ export class Course {
 
   @Prop({ type: String, default: null })
   coordinatorEmail?: string | null;
+
+  @Prop({ type: String, default: null, index: true })
+  branchId?: string | null;
+
+  @Prop({ type: String, default: null })
+  branchName?: string | null;
+
+  @Prop({ type: String, default: null })
+  alegraItemId?: string | null;
+
+  @Prop({ type: String, default: null })
+  alegraWarehouseId?: string | null;
+
+  @Prop({ default: true })
+  alegraSyncEnabled?: boolean;
+
+  @Prop({ type: String, default: "UNLINKED" })
+  alegraSyncStatus?: string;
+
+  @Prop({ type: Date, default: null })
+  alegraLastSyncedAt?: Date | null;
+
+  @Prop({ type: String, default: null })
+  alegraLastSyncError?: string | null;
+
+  @Prop({ type: Number, default: 0 })
+  posSoldCount?: number;
 }
 
 export const CourseSchema = SchemaFactory.createForClass(Course);
@@ -121,3 +148,4 @@ export const CourseSchema = SchemaFactory.createForClass(Course);
 CourseSchema.index({ level: 1, status: 1 });
 CourseSchema.index({ format: 1, status: 1 });
 CourseSchema.index({ featured: 1, status: 1 });
+CourseSchema.index({ alegraItemId: 1 }, { sparse: true });

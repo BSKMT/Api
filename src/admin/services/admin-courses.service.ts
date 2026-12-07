@@ -4,10 +4,16 @@ import {
   NotFoundException,
   ConflictException,
   BadRequestException,
+  Optional,
 } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
 import { KvCacheService } from "../../kv/kv-cache.service";
+import { InventorySyncService } from "../../inventory/inventory-sync.service";
+import {
+  InventoryEntityType,
+  InventoryReferenceType,
+} from "../../inventory/schemas/inventory-movement.schema";
 import {
   Course,
   CourseDocument,
@@ -36,6 +42,7 @@ export class AdminCoursesService {
     @InjectModel(CourseEnrollment.name)
     private readonly enrollmentModel: Model<CourseEnrollmentDocument>,
     private readonly kvCache: KvCacheService,
+    @Optional() private readonly inventorySyncService?: InventorySyncService,
   ) {}
 
   private async invalidateCourseCache(slug?: string): Promise<void> {
@@ -119,8 +126,20 @@ export class AdminCoursesService {
     this.logger.log(
       `Course created: slug=${sanitizeForLog(dto.slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
+    if (dto.alegraSyncEnabled !== false && this.inventorySyncService) {
+      const cfg = await this.inventorySyncService
+        .getSyncConfig()
+        .catch(() => null);
+      if (cfg?.syncEnabled && cfg.autoSyncCoursesToAlegra) {
+        await this.inventorySyncService
+          .syncCourseToAlegra(dto.slug)
+          .catch(() => {});
+      }
+    }
     await this.invalidateCourseCache();
-    return created;
+    return (
+      (await this.courseModel.findOne({ slug: dto.slug }).lean()) ?? created
+    );
   }
 
   async updateCourse(
@@ -159,8 +178,18 @@ export class AdminCoursesService {
     this.logger.log(
       `Course updated: slug=${sanitizeForLog(slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
+    if (dto.alegraSyncEnabled !== false && this.inventorySyncService) {
+      const cfg = await this.inventorySyncService
+        .getSyncConfig()
+        .catch(() => null);
+      if (cfg?.syncEnabled && cfg.autoSyncCoursesToAlegra) {
+        await this.inventorySyncService
+          .syncCourseToAlegra(slug)
+          .catch(() => {});
+      }
+    }
     await this.invalidateCourseCache(slug);
-    return updated;
+    return (await this.courseModel.findOne({ slug }).lean()) ?? updated;
   }
 
   async deleteCourse(slug: string, actorId = ""): Promise<{ message: string }> {
@@ -201,6 +230,16 @@ export class AdminCoursesService {
     this.logger.log(
       `Course status set: slug=${sanitizeForLog(slug)} status=${status} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
+    if (this.inventorySyncService) {
+      const cfg = await this.inventorySyncService
+        .getSyncConfig()
+        .catch(() => null);
+      if (cfg?.syncEnabled && cfg.autoSyncCoursesToAlegra) {
+        await this.inventorySyncService
+          .syncCourseToAlegra(slug)
+          .catch(() => {});
+      }
+    }
     await this.invalidateCourseCache(slug);
     return course;
   }
@@ -251,6 +290,32 @@ export class AdminCoursesService {
       { slug: enrollment.courseSlug, enrolledCount: { $gt: 0 } },
       { $inc: { enrolledCount: -1 } },
     );
+    await this.invalidateCourseCache(enrollment.courseSlug);
+
+    if (
+      this.inventorySyncService &&
+      (enrollment.alegraStockSynced || enrollment.paymentConfirmed)
+    ) {
+      const course = await this.courseModel
+        .findOne({ slug: enrollment.courseSlug })
+        .lean();
+      if (course?.alegraItemId && course.alegraSyncEnabled !== false) {
+        await this.inventorySyncService
+          .adjustAlegraItemStockDelta({
+            entityType: InventoryEntityType.COURSE,
+            entitySlug: course.slug,
+            entityName: course.title,
+            alegraItemId: course.alegraItemId,
+            alegraWarehouseId: course.alegraWarehouseId ?? null,
+            type: "in",
+            quantity: 1,
+            referenceType: InventoryReferenceType.COURSE_ENROLLMENT,
+            referenceId: enrollmentId,
+            notes: `Cupo liberado por cancelación administrativa curso (${course.slug})`,
+          })
+          .catch(() => {});
+      }
+    }
 
     this.logger.log(
       `Enrollment admin-cancelled: id=${sanitizeForLog(enrollmentId)} actor=${sanitizeForLog(actorId || "unknown")}`,

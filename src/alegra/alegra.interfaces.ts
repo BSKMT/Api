@@ -94,6 +94,7 @@ export interface AlegraInvoiceCreate {
   dueDate: string;
   client: string;
   items: AlegraInvoiceItem[];
+  warehouse?: { id: string } | string;
   status?: string;
   seller?: string;
   observations?: string;
@@ -120,7 +121,10 @@ export interface AlegraInvoiceResponse {
   };
   date: string;
   dueDate: string;
+  datetime?: string;
   client: { id: string; name: string };
+  warehouse?: { id: string; name?: string } | null;
+  originApp?: string;
   status: string;
   total: number;
   balance: number;
@@ -129,6 +133,7 @@ export interface AlegraInvoiceResponse {
     id: string;
     name: string;
     description: string | null;
+    reference?: string | null;
     price: number;
     quantity: number;
   }>;
@@ -174,6 +179,7 @@ export interface AlegraPaymentResponse {
 /* ─── Internal DTOs ─────────────────────────────────────────────── */
 
 export interface AlegraBillingItem {
+  alegraItemId?: string | null;
   name: string;
   description?: string;
   reference?: string;
@@ -188,6 +194,11 @@ export interface AlegraBillingContext {
   amount: number;
   description: string;
   items?: AlegraBillingItem[];
+  warehouseId?: string | null;
+  sellerId?: string | null;
+  bankAccountId?: string | null;
+  numberTemplateId?: string | null;
+  idempotencyKey?: string | null;
   paymentMethod?: string | null;
   customerEmail?: string | null;
 }
