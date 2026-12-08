@@ -221,19 +221,21 @@ export class AlegraService {
     );
   }
 
-  async processApprovedPayment(context: AlegraBillingContext): Promise<void> {
+  async processApprovedPayment(
+    context: AlegraBillingContext,
+  ): Promise<boolean> {
     if (!this.isConfigured()) {
       this.logger.debug(
         `Alegra not configured — skipping invoicing for ref=${maskReference(context.transactionReference)}`,
       );
-      return;
+      return false;
     }
 
     if (!Number.isFinite(context.amount) || context.amount <= 0) {
       this.logger.debug(
         `Zero/non-positive amount for ref=${maskReference(context.transactionReference)} — skipping DIAN electronic invoice`,
       );
-      return;
+      return false;
     }
 
     const claimed = await claimInvoiceProcessingLock(
@@ -242,14 +244,25 @@ export class AlegraService {
       this.logger,
     );
     if (!claimed) {
-      return;
+      const existing = await this.invoiceModel
+        .findOne({
+          transactionReference: context.transactionReference,
+          purpose: context.purpose,
+        })
+        .select("alegraInvoiceId status")
+        .lean();
+      return Boolean(
+        existing &&
+          existing.alegraInvoiceId !== "0" &&
+          existing.status !== "FAILED",
+      );
     }
 
     this.logger.log(
       `Processing Alegra invoicing: ref=${maskReference(context.transactionReference)} purpose=${context.purpose} amount=${maskAmount(context.amount)}`,
     );
 
-    await executeApprovedPaymentFlow(
+    return executeApprovedPaymentFlow(
       context,
       {
         ensureContactFn: (uid) => this.resolveContact(uid),
@@ -331,7 +344,10 @@ export class AlegraService {
     );
   }
 
-  async handleWebhook(payload: AlegraWebhookPayload): Promise<void> {
+  async handleWebhook(
+    payload: AlegraWebhookPayload,
+    options?: { rethrowOnError?: boolean },
+  ): Promise<void> {
     const subject = payload?.subject;
     if (!subject || typeof subject !== "string") {
       this.logger.warn("Alegra webhook received without subject");
@@ -369,6 +385,9 @@ export class AlegraService {
       this.logger.error(
         `Alegra webhook processing failed: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
       );
+      if (options?.rethrowOnError) {
+        throw err;
+      }
     }
   }
 

@@ -71,6 +71,7 @@ export async function cancelPendingOrdersOlderThan(
   logger?: Logger,
   transactionModel?: Model<TransactionDocument>,
   kvCache?: KvCacheService,
+  inventoryOperationsService?: InventoryOperationsService,
 ): Promise<number> {
   const log = logger ?? new Logger("ShopOrderHelpers");
   const filter: Record<string, unknown> = {
@@ -97,7 +98,7 @@ export async function cancelPendingOrdersOlderThan(
         { new: true },
       );
       if (updated) {
-        await restoreOrderStock(
+        const snapshots = await restoreOrderStock(
           productModel,
           updated,
           log,
@@ -109,6 +110,34 @@ export async function cancelPendingOrdersOlderThan(
           updated.orderNumber,
           log,
         );
+        if (inventoryOperationsService) {
+          await Promise.all(
+            updated.items.map((oi) => {
+              const snap = snapshots.get(oi.productSlug);
+              return inventoryOperationsService.recordMovement({
+                entityType: InventoryEntityType.PRODUCT,
+                entitySlug: oi.productSlug,
+                entityName: oi.productName,
+                sku: oi.sku ?? oi.productSlug,
+                branchId: oi.branchId ?? updated.branchId ?? null,
+                branchCode: updated.branchCode ?? null,
+                branchName: updated.branchName ?? null,
+                alegraItemId: oi.alegraItemId ?? null,
+                alegraWarehouseId:
+                  oi.alegraWarehouseId ?? updated.alegraWarehouseId ?? null,
+                movementType: InventoryMovementType.ONLINE_RELEASE,
+                quantityDelta: oi.quantity,
+                previousStock: snap?.previousStock ?? 0,
+                newStock: snap?.newStock ?? 0,
+                referenceType: InventoryReferenceType.ORDER,
+                referenceId: updated.orderNumber,
+                alegraSynced: false,
+                notes: "Reserva liberada automáticamente por expiración",
+                actorId: updated.userId,
+              });
+            }),
+          );
+        }
         return 1;
       }
       return 0;
@@ -187,12 +216,14 @@ async function recordOrderCreationMovements(
     fulfillmentType: OrderFulfillmentType;
     isFreeOrder: boolean;
     userId: string;
+    stockSnapshots?: Map<string, { previousStock: number; newStock: number }>;
   },
 ): Promise<void> {
   if (!inventoryOperationsService) return;
   await Promise.all(
-    orderItems.map((oi) =>
-      inventoryOperationsService.recordMovement({
+    orderItems.map((oi) => {
+      const snap = params.stockSnapshots?.get(oi.productSlug);
+      return inventoryOperationsService.recordMovement({
         entityType: InventoryEntityType.PRODUCT,
         entitySlug: oi.productSlug,
         entityName: oi.productName,
@@ -206,15 +237,15 @@ async function recordOrderCreationMovements(
           ? InventoryMovementType.ONLINE_SALE
           : InventoryMovementType.ONLINE_RESERVE,
         quantityDelta: -oi.quantity,
-        previousStock: 0,
-        newStock: 0,
+        previousStock: snap?.previousStock ?? 0,
+        newStock: snap?.newStock ?? 0,
         referenceType: InventoryReferenceType.ORDER,
         referenceId: params.orderNumber,
         alegraSynced: false,
         notes: `Reserva en línea (${params.fulfillmentType})`,
         actorId: params.userId,
-      }),
-    ),
+      });
+    }),
   );
 }
 
@@ -231,28 +262,36 @@ async function deductFreeOrderFromAlegra(
     (oi): oi is (typeof orderItems)[number] & { alegraItemId: string } =>
       typeof oi.alegraItemId === "string" && oi.alegraItemId.length > 0,
   );
-  await Promise.all(
+  if (alegraItems.length === 0) {
+    return;
+  }
+  const results = await Promise.all(
     alegraItems.map((oi) =>
-      syncService.adjustAlegraItemStockDelta({
-        entityType: InventoryEntityType.PRODUCT,
-        entitySlug: oi.productSlug,
-        entityName: oi.productName,
-        alegraItemId: oi.alegraItemId,
-        alegraWarehouseId: selectedBranchCtx?.alegraWarehouseId ?? null,
-        type: "out",
-        quantity: oi.quantity,
-        referenceType: InventoryReferenceType.ORDER,
-        referenceId: orderNumber,
-        notes: `Pedido BSKMT $0 (${orderNumber})`,
-      }),
+      syncService
+        .adjustAlegraItemStockDelta({
+          entityType: InventoryEntityType.PRODUCT,
+          entitySlug: oi.productSlug,
+          entityName: oi.productName,
+          alegraItemId: oi.alegraItemId,
+          alegraWarehouseId: selectedBranchCtx?.alegraWarehouseId ?? null,
+          type: "out",
+          quantity: oi.quantity,
+          referenceType: InventoryReferenceType.ORDER,
+          referenceId: orderNumber,
+          notes: `Pedido BSKMT $0 (${orderNumber})`,
+        })
+        .catch(() => null),
     ),
   );
+  const allSucceeded = results.every((adjId) => Boolean(adjId));
   await deps.orderModel.updateOne(
     { _id: saved._id },
     {
       $set: {
-        alegraStockDeducted: true,
-        alegraSyncStatus: OrderAlegraSyncStatus.ADJUSTED,
+        alegraStockDeducted: allSucceeded,
+        alegraSyncStatus: allSucceeded
+          ? OrderAlegraSyncStatus.ADJUSTED
+          : OrderAlegraSyncStatus.FAILED,
       },
     },
   );
@@ -296,6 +335,7 @@ export async function executeCreateOrder(
       logger,
       transactionModel,
       kvCache,
+      inventoryOperationsService,
     );
 
     const pendingOrdersCount = await orderModel.countDocuments({
@@ -318,7 +358,7 @@ export async function executeCreateOrder(
     );
 
     const isMember = isShopMember(membershipLevel);
-    const { total, publicTotal, memberDiscount, orderItems } =
+    const { total, publicTotal, memberDiscount, orderItems, stockSnapshots } =
       await processOrderItems(
         productModel,
         dto.items,
@@ -361,12 +401,39 @@ export async function executeCreateOrder(
       throw err;
     }
 
+    if (isFreeOrder && selectedBranchCtx?.branchId) {
+      // Convert branch reservation immediately to physical sold stock for $0 PAID orders.
+      await Promise.all(
+        orderItems.map((oi) =>
+          productModel.updateOne(
+            {
+              slug: oi.productSlug,
+              branchStocks: {
+                $elemMatch: {
+                  branchId: selectedBranchCtx.branchId,
+                  stock: { $gte: oi.quantity },
+                  reserved: { $gte: oi.quantity },
+                },
+              },
+            },
+            {
+              $inc: {
+                "branchStocks.$.stock": -oi.quantity,
+                "branchStocks.$.reserved": -oi.quantity,
+                __v: 1,
+              },
+            },
+          ),
+        ),
+      );
+    }
+
     await invalidateAllShopCaches(kvCache);
     await recordOrderCreationMovements(
       inventoryOperationsService,
       orderItems,
       selectedBranchCtx,
-      { orderNumber, fulfillmentType, isFreeOrder, userId },
+      { orderNumber, fulfillmentType, isFreeOrder, userId, stockSnapshots },
     );
 
     // For $0 free orders, deduct directly from Alegra via inventory adjustment since no DIAN invoice is issued
@@ -448,14 +515,21 @@ export async function executeCancelOrder(
     );
   }
 
-  await restoreOrderStock(productModel, order, logger, orderNumber, false);
+  const snapshots = await restoreOrderStock(
+    productModel,
+    order,
+    logger,
+    orderNumber,
+    false,
+  );
   await voidPendingShopTransactions(transactionModel, orderNumber, logger);
   await invalidateAllShopCaches(kvCache);
 
   if (inventoryOperationsService) {
     await Promise.all(
-      order.items.map((oi) =>
-        inventoryOperationsService.recordMovement({
+      order.items.map((oi) => {
+        const snap = snapshots.get(oi.productSlug);
+        return inventoryOperationsService.recordMovement({
           entityType: InventoryEntityType.PRODUCT,
           entitySlug: oi.productSlug,
           entityName: oi.productName,
@@ -468,15 +542,15 @@ export async function executeCancelOrder(
             oi.alegraWarehouseId ?? order.alegraWarehouseId ?? null,
           movementType: InventoryMovementType.ONLINE_RELEASE,
           quantityDelta: oi.quantity,
-          previousStock: 0,
-          newStock: 0,
+          previousStock: snap?.previousStock ?? 0,
+          newStock: snap?.newStock ?? 0,
           referenceType: InventoryReferenceType.ORDER,
           referenceId: orderNumber,
           alegraSynced: false,
           notes: "Reserva liberada por cancelación del cliente",
           actorId: userId,
-        }),
-      ),
+        });
+      }),
     );
   }
 

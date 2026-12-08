@@ -1,6 +1,8 @@
 import {
   IsString,
   IsDateString,
+  IsEmail,
+  IsMongoId,
   IsOptional,
   IsEnum,
   IsNumber,
@@ -22,8 +24,12 @@ import {
   CourseStatus,
 } from "../../events/schemas/course.schema";
 
+const ALEGRA_ID_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
+
 export class UpdateCourseDto {
   @IsString()
+  @MinLength(2)
+  @MaxLength(120)
   @Matches(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
   @IsOptional()
   slug?: string;
@@ -49,14 +55,17 @@ export class UpdateCourseDto {
   format?: CourseFormat;
 
   @IsString()
+  @MaxLength(60)
   @IsOptional()
   icon?: string;
 
   @IsString()
+  @MaxLength(10000)
   @IsOptional()
   description?: string;
 
   @IsUrl({ protocols: ["https"], require_protocol: true })
+  @MaxLength(500)
   @IsOptional()
   heroImage?: string;
 
@@ -137,20 +146,21 @@ export class UpdateCourseDto {
   @IsOptional()
   itinerary?: Array<Record<string, unknown>>;
 
-  @IsString()
+  @IsMongoId()
   @IsOptional()
   coordinatorId?: string;
 
   @IsString()
+  @MaxLength(150)
   @IsOptional()
   coordinatorName?: string;
 
-  @IsString()
+  @IsEmail()
+  @MaxLength(160)
   @IsOptional()
   coordinatorEmail?: string;
 
-  @IsString()
-  @MaxLength(64)
+  @IsMongoId()
   @IsOptional()
   branchId?: string;
 
@@ -161,11 +171,13 @@ export class UpdateCourseDto {
 
   @IsString()
   @MaxLength(64)
+  @Matches(ALEGRA_ID_REGEX)
   @IsOptional()
   alegraItemId?: string;
 
   @IsString()
   @MaxLength(64)
+  @Matches(ALEGRA_ID_REGEX)
   @IsOptional()
   alegraWarehouseId?: string;
 

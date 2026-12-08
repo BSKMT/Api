@@ -197,8 +197,12 @@ async function populateEventAlegraContext(
   context: AlegraBillingContext,
 ): Promise<void> {
   if (!deps.eventsService) return;
+  const eventLookup =
+    typeof deps.eventsService.getInternalEventForInvoicing === "function"
+      ? deps.eventsService.getInternalEventForInvoicing(transaction.eventSlug)
+      : deps.eventsService.getEventBySlug(transaction.eventSlug);
   const [event, registration] = await Promise.all([
-    deps.eventsService.getEventBySlug(transaction.eventSlug),
+    eventLookup,
     deps.eventsService.getRegistration(
       transaction.userId,
       transaction.eventSlug,
@@ -206,17 +210,43 @@ async function populateEventAlegraContext(
   ]);
   if (!event) return;
 
-  const seatQty = registration?.seatCount ?? (transaction.hasCompanion ? 2 : 1);
-  const unitPrice =
-    seatQty > 1 ? Math.round(transaction.amount / seatQty) : transaction.amount;
+  const seatQty = Math.max(
+    1,
+    registration?.seatCount ?? (transaction.hasCompanion ? 2 : 1),
+  );
   context.warehouseId = event.alegraWarehouseId ?? null;
+  const ref = `evt-${event.slug}`.slice(0, 45);
+  const baseUnitPrice = Math.floor(transaction.amount / seatQty);
+  const remainder = Math.round(transaction.amount) - baseUnitPrice * seatQty;
+  if (seatQty > 1 && remainder !== 0) {
+    // Split odd totals across exact-sum lines so Alegra deducts all seats without balance mismatch.
+    context.items = [
+      {
+        alegraItemId: event.alegraItemId ?? null,
+        name: event.title,
+        description: transaction.description,
+        reference: ref,
+        price: baseUnitPrice,
+        quantity: seatQty - 1,
+      },
+      {
+        alegraItemId: event.alegraItemId ?? null,
+        name: event.title,
+        description: transaction.description,
+        reference: ref,
+        price: baseUnitPrice + remainder,
+        quantity: 1,
+      },
+    ];
+    return;
+  }
   context.items = [
     {
       alegraItemId: event.alegraItemId ?? null,
       name: event.title,
       description: transaction.description,
-      reference: `evt-${event.slug}`.slice(0, 45),
-      price: unitPrice,
+      reference: ref,
+      price: baseUnitPrice,
       quantity: seatQty,
     },
   ];
@@ -228,9 +258,12 @@ async function populateCourseAlegraContext(
   context: AlegraBillingContext,
 ): Promise<void> {
   if (!deps.eventsService) return;
-  const course = await deps.eventsService.getCourseBySlug(
-    transaction.eventSlug,
-  );
+  const course =
+    typeof deps.eventsService.getInternalCourseForInvoicing === "function"
+      ? await deps.eventsService.getInternalCourseForInvoicing(
+          transaction.eventSlug,
+        )
+      : await deps.eventsService.getCourseBySlug(transaction.eventSlug);
   if (!course) return;
 
   context.warehouseId = course.alegraWarehouseId ?? null;
@@ -250,7 +283,19 @@ async function markAlegraPostSyncState(
   deps: AlegraInvoicingDeps,
   transaction: TransactionDocument,
   orderNumberToMark: string | null,
+  invoiced: boolean,
 ): Promise<void> {
+  if (!invoiced) {
+    if (
+      orderNumberToMark &&
+      typeof deps.shopService.markOrderAlegraSynced === "function"
+    ) {
+      await deps.shopService
+        .markOrderAlegraSynced(orderNumberToMark, OrderAlegraSyncStatus.FAILED)
+        .catch(() => {});
+    }
+    return;
+  }
   if (
     orderNumberToMark &&
     typeof deps.shopService.markOrderAlegraSynced === "function"
@@ -308,8 +353,13 @@ export async function processAlegraInvoicingHelper(
       await populateCourseAlegraContext(deps, transaction, context);
     }
 
-    await deps.alegraService.processApprovedPayment(context);
-    await markAlegraPostSyncState(deps, transaction, orderNumberToMark);
+    const invoiced = await deps.alegraService.processApprovedPayment(context);
+    await markAlegraPostSyncState(
+      deps,
+      transaction,
+      orderNumberToMark,
+      invoiced === true,
+    );
   } catch (err: unknown) {
     deps.logger.warn(
       `Alegra invoicing skipped for ref=${maskReference(transaction.reference)}: ${err instanceof Error ? err.message : String(err)}`,

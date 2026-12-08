@@ -1,4 +1,10 @@
-import { Injectable, Logger, ConflictException } from "@nestjs/common";
+import { randomUUID } from "node:crypto";
+import {
+  Injectable,
+  Logger,
+  ConflictException,
+  Optional,
+} from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
 import { User, UserDocument, UserRole } from "../../users/schemas/user.schema";
@@ -11,6 +17,10 @@ import {
 import { normalizeStaffPayload } from "./contractor-payload.helpers";
 import { provisionStaffUser } from "./contractor-provision.helpers";
 import { BirdContactService } from "../../bird/bird-contact.service";
+import {
+  AuditSeverity,
+  SecurityAuditService,
+} from "../../common/audit/security-audit.service";
 
 @Injectable()
 export class ContractorManagementService {
@@ -18,8 +28,29 @@ export class ContractorManagementService {
 
   constructor(
     @InjectModel(User.name) private readonly userModel: Model<UserDocument>,
-    private readonly birdContactService?: BirdContactService,
+    @Optional() private readonly birdContactService?: BirdContactService,
+    @Optional() private readonly securityAudit?: SecurityAuditService,
   ) {}
+
+  private emitStaffAudit(
+    eventType: string,
+    severity: AuditSeverity,
+    creatorUserId: string,
+    path: string,
+    details: Record<string, unknown>,
+  ): void {
+    void this.securityAudit?.recordEvent({
+      requestId: randomUUID(),
+      eventType,
+      severity,
+      clientIp: "staff-provisioning",
+      method: "POST",
+      path,
+      statusCode: 201,
+      userId: creatorUserId || null,
+      details,
+    });
+  }
 
   private async ensureEmailNotRegistered(email: string) {
     const existingUser = await this.userModel.findOne({ email }).lean();
@@ -54,6 +85,18 @@ export class ContractorManagementService {
       logger: this.logger,
       birdContactService: this.birdContactService,
     });
+
+    this.emitStaffAudit(
+      "STAFF_COLLABORATOR_CREATED",
+      AuditSeverity.INFO,
+      creatorUserId,
+      "/api/admin/staff/collaborators",
+      {
+        targetRole: UserRole.GESTOR,
+        subrol,
+        assignedBranchId: dto.assignedBranchId ?? null,
+      },
+    );
 
     return {
       message: "Gestor de operaciones (campo/oficina) registrado exitosamente.",
@@ -96,6 +139,19 @@ export class ContractorManagementService {
       birdContactService: this.birdContactService,
     });
 
+    this.emitStaffAudit(
+      "STAFF_ADMINISTRATOR_CREATED",
+      AuditSeverity.WARN,
+      creatorUserId,
+      "/api/admin/staff/administrators",
+      {
+        targetRole: UserRole.ADMIN,
+        subrol,
+        adminPermissions,
+        assignedBranchId: dto.assignedBranchId ?? null,
+      },
+    );
+
     return {
       message: "Administrador ejecutivo registrado exitosamente.",
       administrator: {
@@ -126,6 +182,16 @@ export class ContractorManagementService {
       logger: this.logger,
       birdContactService: this.birdContactService,
     });
+
+    this.emitStaffAudit(
+      "STAFF_SUPERADMIN_CREATED",
+      AuditSeverity.WARN,
+      creatorUserId,
+      "/api/admin/staff/superadmins",
+      {
+        targetRole: UserRole.SUPERADMIN,
+      },
+    );
 
     return {
       message: "Superadministrador registrado exitosamente.",

@@ -43,7 +43,7 @@ export const BranchStockEntrySchema = new MongooseSchema(
   { _id: false },
 );
 
-@Schema({ timestamps: true })
+@Schema({ timestamps: true, optimisticConcurrency: true })
 export class Product {
   @Prop({ required: true, unique: true, index: true })
   slug!: string;

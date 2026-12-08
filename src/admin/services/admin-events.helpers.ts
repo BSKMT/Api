@@ -54,20 +54,31 @@ export function sanitizeRegistrationsForActor<T>(
 export async function incrementSeatOnReconfirm(
   eventModel: Model<EventDocument>,
   eventSlug: string,
+  seatCount = 1,
 ): Promise<void> {
   const event = await eventModel.findOne({ slug: eventSlug });
   if (!event) return;
 
+  const safeSeats = Math.max(1, Math.floor(seatCount));
   const maxCap = event.maxCapacity;
   if (maxCap != null && maxCap > 0) {
     const updateResult = await eventModel.findOneAndUpdate(
       {
         slug: eventSlug,
         $expr: {
-          $lt: [{ $ifNull: ["$registeredCount", 0] }, maxCap],
+          $lte: [
+            {
+              $add: [
+                { $ifNull: ["$registeredCount", 0] },
+                { $ifNull: ["$posSoldCount", 0] },
+                safeSeats,
+              ],
+            },
+            maxCap,
+          ],
         },
       },
-      { $inc: { registeredCount: 1 } },
+      { $inc: { registeredCount: safeSeats } },
       { new: true },
     );
     if (!updateResult) {
@@ -78,7 +89,7 @@ export async function incrementSeatOnReconfirm(
   } else {
     await eventModel.updateOne(
       { slug: eventSlug },
-      { $inc: { registeredCount: 1 } },
+      { $inc: { registeredCount: safeSeats } },
     );
   }
 }
@@ -123,8 +134,13 @@ export async function executeAdminConfirmRegistration(
   }
 
   const prevStatus = registration.status;
+  const seatsToClaim = Math.max(1, registration.seatCount ?? 1);
   if (prevStatus === "CANCELLED") {
-    await incrementSeatOnReconfirm(eventModel, registration.eventSlug);
+    await incrementSeatOnReconfirm(
+      eventModel,
+      registration.eventSlug,
+      seatsToClaim,
+    );
   }
 
   const updated = await registrationModel.findOneAndUpdate(
@@ -135,8 +151,11 @@ export async function executeAdminConfirmRegistration(
   if (!updated) {
     if (prevStatus === "CANCELLED") {
       await eventModel.updateOne(
-        { slug: registration.eventSlug, registeredCount: { $gt: 0 } },
-        { $inc: { registeredCount: -1 } },
+        {
+          slug: registration.eventSlug,
+          registeredCount: { $gte: seatsToClaim },
+        },
+        { $inc: { registeredCount: -seatsToClaim } },
       );
     }
     throw new BadRequestException(
@@ -155,14 +174,23 @@ export async function executeAdminCancelRegistration(
   registrationId: string,
   logger: Logger,
   actorId = "",
-): Promise<EventRegistrationDocument> {
-  // M-05: Atomic cancellation prevents double-decrement of registeredCount.
-  const updated = await registrationModel.findOneAndUpdate(
+): Promise<{
+  registration: EventRegistrationDocument;
+  hadAlegraStockSynced: boolean;
+}> {
+  // M-05 / B-05: Atomically cancel and clear alegraStockSynced returning pre-update snapshot.
+  const prior = await registrationModel.findOneAndUpdate(
     { _id: registrationId, status: { $ne: "CANCELLED" } },
-    { $set: { status: "CANCELLED", confirmedAt: null } },
-    { new: true },
+    {
+      $set: {
+        status: "CANCELLED",
+        confirmedAt: null,
+        alegraStockSynced: false,
+      },
+    },
+    { new: false },
   );
-  if (!updated) {
+  if (!prior) {
     const existing = await registrationModel.findById(registrationId).lean();
     if (!existing) {
       throw new NotFoundException("Registro no encontrado");
@@ -170,14 +198,26 @@ export async function executeAdminCancelRegistration(
     throw new BadRequestException("El registro ya está cancelado");
   }
 
-  const seatsToRelease = Math.max(1, updated.seatCount ?? 1);
+  const seatsToRelease = Math.max(1, prior.seatCount ?? 1);
   await eventModel.findOneAndUpdate(
-    { slug: updated.eventSlug, registeredCount: { $gte: seatsToRelease } },
+    { slug: prior.eventSlug, registeredCount: { $gte: seatsToRelease } },
     { $inc: { registeredCount: -seatsToRelease } },
   );
 
   logger.log(
     `Registration admin-cancelled: id=${sanitizeForLog(registrationId)} actor=${sanitizeForLog(actorId || "unknown")}`,
   );
-  return updated;
+  const priorPlain = (
+    typeof prior.toObject === "function" ? prior.toObject() : prior
+  ) as Record<string, unknown>;
+  const cancelled = {
+    ...priorPlain,
+    status: "CANCELLED",
+    confirmedAt: null,
+    alegraStockSynced: false,
+  } as unknown as EventRegistrationDocument;
+  return {
+    registration: cancelled,
+    hadAlegraStockSynced: Boolean(prior.alegraStockSynced),
+  };
 }

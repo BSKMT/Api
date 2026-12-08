@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import {
   BadRequestException,
   ConflictException,
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
@@ -21,6 +23,10 @@ import {
   slugifyBranchName,
 } from "./inventory-stock.helpers";
 import { sanitizeForLog } from "../common/utils/log-redact.util";
+import {
+  AuditSeverity,
+  SecurityAuditService,
+} from "../common/audit/security-audit.service";
 
 @Injectable()
 export class InventoryBranchesService {
@@ -31,7 +37,27 @@ export class InventoryBranchesService {
     private readonly branchModel: Model<BranchDocument>,
     private readonly alegraService: AlegraService,
     private readonly kvCache: KvCacheService,
+    @Optional() private readonly securityAudit?: SecurityAuditService,
   ) {}
+
+  private emitBranchAudit(
+    eventType: string,
+    actorId: string,
+    path: string,
+    details: Record<string, unknown>,
+  ): void {
+    void this.securityAudit?.recordEvent({
+      requestId: randomUUID(),
+      eventType,
+      severity: AuditSeverity.INFO,
+      clientIp: "inventory-branches",
+      method: "POST",
+      path,
+      statusCode: 200,
+      userId: actorId || null,
+      details,
+    });
+  }
 
   async listBranches(includeInactive = true): Promise<BranchDocument[]> {
     const filter: Record<string, unknown> = includeInactive
@@ -48,9 +74,12 @@ export class InventoryBranchesService {
     if (cached) return cached;
 
     const branches = await this.branchModel
-      .find({ status: BranchStatus.ACTIVE })
+      .find({
+        status: BranchStatus.ACTIVE,
+        type: { $ne: BranchType.WAREHOUSE },
+      })
       .select(
-        "code slug name type isDefault isOnlineFulfillmentEnabled allowsPickup allowsPosSales address city department phone schedule coordinates alegraWarehouseId",
+        "code slug name type isDefault isOnlineFulfillmentEnabled allowsPickup allowsPosSales address city department phone schedule coordinates",
       )
       .sort({ isDefault: -1, createdAt: 1 })
       .lean();
@@ -134,9 +163,12 @@ export class InventoryBranchesService {
     }
 
     const totalExisting = await this.branchModel.countDocuments();
+    const effectiveStatus = dto.status ?? BranchStatus.ACTIVE;
     const shouldBeDefault = dto.isDefault ?? totalExisting === 0;
-    if (shouldBeDefault) {
-      await this.branchModel.updateMany({}, { $set: { isDefault: false } });
+    if (shouldBeDefault && effectiveStatus !== BranchStatus.ACTIVE) {
+      throw new BadRequestException(
+        "La sucursal principal debe estar en estado ACTIVE.",
+      );
     }
 
     const created = await this.branchModel.create({
@@ -144,7 +176,7 @@ export class InventoryBranchesService {
       slug,
       name: dto.name.trim(),
       type: dto.type ?? BranchType.STORE,
-      status: dto.status ?? BranchStatus.ACTIVE,
+      status: effectiveStatus,
       isDefault: shouldBeDefault,
       isOnlineFulfillmentEnabled: dto.isOnlineFulfillmentEnabled ?? true,
       allowsPickup: dto.allowsPickup ?? true,
@@ -166,9 +198,22 @@ export class InventoryBranchesService {
       managerName: dto.managerName?.trim() || null,
     });
 
+    if (shouldBeDefault) {
+      await this.branchModel.updateMany(
+        { _id: { $ne: created._id } },
+        { $set: { isDefault: false } },
+      );
+    }
+
     this.logger.log(
       `Branch created: code=${sanitizeForLog(code)} alegraWh=${sanitizeForLog(alegraWarehouseId ?? "none")} actor=${sanitizeForLog(actorId || "system")}`,
     );
+    this.emitBranchAudit("BRANCH_CREATED", actorId, "/api/admin/branches", {
+      branchId: String(created._id),
+      code,
+      type: created.type,
+      isDefault: shouldBeDefault,
+    });
     await invalidateBranchesCache(this.kvCache);
     return created;
   }
@@ -181,6 +226,25 @@ export class InventoryBranchesService {
     const existing = await this.branchModel.findById(id);
     if (!existing) {
       throw new NotFoundException("Sucursal no encontrada");
+    }
+
+    const nextStatus = dto.status ?? existing.status;
+    if (existing.isDefault) {
+      if (dto.status === BranchStatus.INACTIVE) {
+        throw new BadRequestException(
+          "No puedes desactivar la sucursal principal. Designa otra sucursal activa como principal primero.",
+        );
+      }
+      if (dto.isDefault === false) {
+        throw new BadRequestException(
+          "No puedes quitar el rol de sucursal principal directamente. Marca otra sucursal activa como principal.",
+        );
+      }
+    }
+    if (dto.isDefault === true && nextStatus !== BranchStatus.ACTIVE) {
+      throw new BadRequestException(
+        "Solo una sucursal en estado ACTIVE puede ser marcada como principal.",
+      );
     }
 
     if (dto.isDefault === true) {
@@ -223,6 +287,17 @@ export class InventoryBranchesService {
     this.logger.log(
       `Branch updated: id=${sanitizeForLog(id)} actor=${sanitizeForLog(actorId || "system")}`,
     );
+    this.emitBranchAudit(
+      "BRANCH_UPDATED",
+      actorId,
+      `/api/admin/branches/${id}`,
+      {
+        branchId: id,
+        code: updated.code,
+        status: updated.status,
+        isDefault: updated.isDefault,
+      },
+    );
     await invalidateBranchesCache(this.kvCache);
     return updated;
   }
@@ -253,19 +328,22 @@ export class InventoryBranchesService {
     state.usedCodes.add(uniqueCode);
     state.usedSlugs.add(uniqueSlug);
 
-    const isDefault = Boolean(wh.isDefault) || !state.hasDefault;
+    const isInitialBootstrapDefault = !state.hasDefault;
+    const isDefault = isInitialBootstrapDefault;
     if (isDefault) state.hasDefault = true;
 
     return {
       code: uniqueCode,
       slug: uniqueSlug,
       name: wh.name || `Bodega ${whId}`,
-      type: BranchType.STORE,
+      type: isInitialBootstrapDefault ? BranchType.STORE : BranchType.WAREHOUSE,
       status:
         wh.status === "inactive" ? BranchStatus.INACTIVE : BranchStatus.ACTIVE,
       isDefault,
-      isOnlineFulfillmentEnabled: true,
-      allowsPickup: true,
+      // Fail-closed: newly discovered secondary Alegra warehouses require explicit admin opt-in
+      // before being exposed for public online fulfillment or store pickup.
+      isOnlineFulfillmentEnabled: isInitialBootstrapDefault,
+      allowsPickup: isInitialBootstrapDefault,
       allowsPosSales: true,
       address: wh.address ?? null,
       alegraWarehouseId: whId,
@@ -341,7 +419,7 @@ export class InventoryBranchesService {
     return { toUpdate, toCreate };
   }
 
-  async syncWarehousesFromAlegra(): Promise<{
+  async syncWarehousesFromAlegra(actorId = ""): Promise<{
     synced: number;
     created: number;
     updated: number;
@@ -386,6 +464,18 @@ export class InventoryBranchesService {
     ]);
 
     const summary = [...updatedSummaries, ...createdSummaries];
+    if (actorId) {
+      this.emitBranchAudit(
+        "BRANCHES_SYNCED_FROM_ALEGRA",
+        actorId,
+        "/api/admin/branches/sync-alegra",
+        {
+          synced: summary.length,
+          created: createdSummaries.length,
+          updated: updatedSummaries.length,
+        },
+      );
+    }
     await invalidateBranchesCache(this.kvCache);
     return {
       synced: summary.length,
@@ -395,7 +485,7 @@ export class InventoryBranchesService {
     };
   }
 
-  async deleteBranch(id: string): Promise<{ message: string }> {
+  async deleteBranch(id: string, actorId = ""): Promise<{ message: string }> {
     const branch = await this.branchModel.findById(id);
     if (!branch) {
       throw new NotFoundException("Sucursal no encontrada");
@@ -412,6 +502,15 @@ export class InventoryBranchesService {
         allowsPickup: false,
       },
     });
+    this.logger.log(
+      `Branch deactivated: id=${sanitizeForLog(id)} code=${sanitizeForLog(branch.code)} actor=${sanitizeForLog(actorId || "system")}`,
+    );
+    this.emitBranchAudit(
+      "BRANCH_DEACTIVATED",
+      actorId,
+      `/api/admin/branches/${id}`,
+      { branchId: id, code: branch.code },
+    );
     await invalidateBranchesCache(this.kvCache);
     return { message: "Sucursal desactivada exitosamente" };
   }

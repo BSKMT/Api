@@ -151,6 +151,17 @@ export class AdminEventsService {
       throw new NotFoundException("Evento no encontrado");
     }
 
+    const occupied = (event.registeredCount ?? 0) + (event.posSoldCount ?? 0);
+    if (
+      dto.maxCapacity !== undefined &&
+      dto.maxCapacity > 0 &&
+      dto.maxCapacity < occupied
+    ) {
+      throw new BadRequestException(
+        `No puedes reducir el aforo máximo por debajo de los cupos ocupados (${occupied}).`,
+      );
+    }
+
     const update: Record<string, unknown> = { ...dto };
     delete update._id;
     delete update.slug;
@@ -307,19 +318,17 @@ export class AdminEventsService {
   }
 
   async adminCancelRegistration(registrationId: string, actorId = "") {
-    const cancelled = await executeAdminCancelRegistration(
-      this.registrationModel,
-      this.eventModel,
-      registrationId,
-      this.logger,
-      actorId,
-    );
+    const { registration: cancelled, hadAlegraStockSynced } =
+      await executeAdminCancelRegistration(
+        this.registrationModel,
+        this.eventModel,
+        registrationId,
+        this.logger,
+        actorId,
+      );
     await invalidateEventCacheHelper(this.kvCache, cancelled.eventSlug);
 
-    if (
-      this.inventorySyncService &&
-      (cancelled.alegraStockSynced || cancelled.paymentConfirmed)
-    ) {
+    if (this.inventorySyncService && hadAlegraStockSynced) {
       const event = await this.eventModel
         .findOne({ slug: cancelled.eventSlug })
         .lean();

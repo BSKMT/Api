@@ -3,8 +3,9 @@ import type { KvCacheService } from "../kv/kv-cache.service";
 import { type EventDocument, EventStatus } from "./schemas/event.schema";
 import { type CourseDocument, CourseStatus } from "./schemas/course.schema";
 
-// AUD-M03: Never expose internal metadata (e.g. private virtual links) or staff PII on public routes.
-const PUBLIC_CATALOG_PROJECTION = "-metadata -coordinatorId -coordinatorEmail";
+// AUD-M03 / PR.DS-01: Never expose internal metadata, staff PII, or Alegra ERP/POS internals on public routes.
+const PUBLIC_CATALOG_PROJECTION =
+  "-metadata -coordinatorId -coordinatorEmail -alegraItemId -alegraWarehouseId -alegraSyncEnabled -alegraSyncStatus -alegraLastSyncedAt -alegraLastSyncError -posSoldCount";
 
 export async function queryUpcomingEvents(
   eventModel: Model<EventDocument>,

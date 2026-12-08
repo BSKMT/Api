@@ -88,6 +88,13 @@ export class InventorySyncConfig {
   @Prop({ type: String, default: null })
   updatedBy!: string | null;
 
+  /**
+   * Distributed single-flight lease preventing concurrent full reconciliations
+   * from exhausting Alegra's 150 req/min rate limit or racing product writes.
+   */
+  @Prop({ type: Date, default: null })
+  reconcileLockUntil?: Date | null;
+
   createdAt?: Date;
   updatedAt?: Date;
 }

@@ -173,7 +173,7 @@ export async function executeCreateItem(
     logger.warn(
       `Failed to create Alegra item ref=${sanitizeForLog(payload.reference ?? payload.name)} (${err})`,
     );
-    return { item: null, error: res.errorText?.slice(0, 300) || err };
+    return { item: null, error: err };
   }
   return { item: res.data, error: null };
 }
@@ -197,7 +197,7 @@ export async function executeUpdateItem(
     logger.warn(
       `Failed to update Alegra item id=${sanitizeForLog(itemId)} (${err})`,
     );
-    return { item: null, error: res.errorText?.slice(0, 300) || err };
+    return { item: null, error: err };
   }
   return { item: res.data, error: null };
 }
@@ -223,7 +223,7 @@ export async function executeCreateInventoryAdjustment(
     logger.warn(
       `Failed to create Alegra inventory adjustment (${err}): ${sanitizeForLog(res.errorText?.slice(0, 200) ?? "")}`,
     );
-    return { adjustment: null, error: res.errorText?.slice(0, 300) || err };
+    return { adjustment: null, error: err };
   }
   return { adjustment: res.data, error: null };
 }
@@ -252,7 +252,7 @@ export async function executeCreateWarehouseTransfer(
     logger.warn(
       `Failed to create Alegra warehouse transfer (${err}): ${sanitizeForLog(res.errorText?.slice(0, 200) ?? "")}`,
     );
-    return { transfer: null, error: res.errorText?.slice(0, 300) || err };
+    return { transfer: null, error: err };
   }
   return { transfer: res.data, error: null };
 }

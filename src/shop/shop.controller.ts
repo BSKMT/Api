@@ -48,6 +48,12 @@ export class ShopController {
   ) {}
 
   @Public()
+  @Throttle({
+    default: { ttl: 60000, limit: 120 },
+    short: { ttl: 1000, limit: 20 },
+    medium: { ttl: 10000, limit: 60 },
+    long: { ttl: 60000, limit: 120 },
+  })
   @Get("products")
   async getProducts(
     @Query("limit") limit?: string,
@@ -65,6 +71,12 @@ export class ShopController {
   }
 
   @Public()
+  @Throttle({
+    default: { ttl: 60000, limit: 120 },
+    short: { ttl: 1000, limit: 20 },
+    medium: { ttl: 10000, limit: 60 },
+    long: { ttl: 60000, limit: 120 },
+  })
   @Get("upcoming")
   async getUpcomingReleases(@Query("limit") limit?: string) {
     return this.shopService.getUpcomingReleases(
@@ -73,6 +85,12 @@ export class ShopController {
   }
 
   @Public()
+  @Throttle({
+    default: { ttl: 60000, limit: 120 },
+    short: { ttl: 1000, limit: 20 },
+    medium: { ttl: 10000, limit: 60 },
+    long: { ttl: 60000, limit: 120 },
+  })
   @Get("product/:slug")
   async getProductBySlug(@Param("slug") slug: string) {
     const product = await this.shopService.getProductBySlug(slug);
@@ -153,6 +171,12 @@ export class ShopController {
   }
 
   @Public()
+  @Throttle({
+    default: { ttl: 60000, limit: 10 },
+    short: { ttl: 1000, limit: 2 },
+    medium: { ttl: 10000, limit: 4 },
+    long: { ttl: 60000, limit: 10 },
+  })
   @All("internal/cron/expire-pending")
   @HttpCode(HttpStatus.OK)
   async expireStalePendingOrders(
@@ -180,16 +204,19 @@ export class ShopController {
     edgeSecret?: string,
   ): void {
     const expected =
-      this.configService.get<string>("CRON_SECRET", { infer: true }) ?? "";
-    const expectedEdge =
-      this.configService.get<string>("INTERNAL_EDGE_SECRET", { infer: true }) ??
+      this.configService.get<string>("CRON_SECRET", { infer: true })?.trim() ??
       "";
-    const provided =
+    const expectedEdge =
+      this.configService
+        .get<string>("INTERNAL_EDGE_SECRET", { infer: true })
+        ?.trim() ?? "";
+    const provided = (
       headerSecret ??
       (authorization?.startsWith("Bearer ")
         ? authorization.slice("Bearer ".length)
         : undefined) ??
-      "";
+      ""
+    ).trim();
 
     const matchesSecret = (candidate: string, target: string): boolean => {
       if (!candidate || !target) return false;

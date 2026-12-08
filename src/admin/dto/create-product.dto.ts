@@ -27,18 +27,22 @@ export class CreateProductDto {
   name!: string;
 
   @IsString()
+  @MaxLength(100)
   @IsOptional()
   collectionName?: string;
 
   @IsString()
+  @MaxLength(100)
   @IsOptional()
   collection?: string;
 
   @IsString()
+  @MaxLength(5000)
   @IsOptional()
   description?: string;
 
   @IsUrl({ protocols: ["https"], require_protocol: true })
+  @MaxLength(500)
   @IsOptional()
   image?: string;
 
@@ -104,6 +108,7 @@ export class CreateProductDto {
 
   @IsString()
   @MaxLength(64)
+  @Matches(/^[A-Za-z0-9_-]{1,64}$/)
   @IsOptional()
   alegraItemId?: string;
 

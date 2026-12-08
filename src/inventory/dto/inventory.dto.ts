@@ -6,6 +6,8 @@ import {
   IsNumber,
   IsInt,
   IsObject,
+  IsEmail,
+  IsMongoId,
   MinLength,
   MaxLength,
   Matches,
@@ -16,6 +18,8 @@ import {
 import { Type } from "class-transformer";
 import { BranchStatus, BranchType } from "../schemas/branch.schema";
 import { InventoryEntityType } from "../schemas/inventory-movement.schema";
+
+const ALEGRA_ID_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
 
 export class BranchCoordinatesDto {
   @IsNumber()
@@ -92,7 +96,7 @@ export class CreateBranchDto {
   @IsOptional()
   phone?: string;
 
-  @IsString()
+  @IsEmail()
   @MaxLength(160)
   @IsOptional()
   email?: string;
@@ -110,6 +114,7 @@ export class CreateBranchDto {
 
   @IsString()
   @MaxLength(64)
+  @Matches(ALEGRA_ID_REGEX)
   @IsOptional()
   alegraWarehouseId?: string;
 
@@ -119,21 +124,23 @@ export class CreateBranchDto {
 
   @IsString()
   @MaxLength(64)
+  @Matches(ALEGRA_ID_REGEX)
   @IsOptional()
   alegraSellerId?: string;
 
   @IsString()
   @MaxLength(64)
+  @Matches(ALEGRA_ID_REGEX)
   @IsOptional()
   alegraBankAccountId?: string;
 
   @IsString()
   @MaxLength(64)
+  @Matches(ALEGRA_ID_REGEX)
   @IsOptional()
   alegraNumberTemplateId?: string;
 
-  @IsString()
-  @MaxLength(64)
+  @IsMongoId()
   @IsOptional()
   managerUserId?: string;
 
@@ -194,7 +201,7 @@ export class UpdateBranchDto {
   @IsOptional()
   phone?: string | null;
 
-  @IsString()
+  @IsEmail()
   @MaxLength(160)
   @IsOptional()
   email?: string | null;
@@ -212,26 +219,29 @@ export class UpdateBranchDto {
 
   @IsString()
   @MaxLength(64)
+  @Matches(ALEGRA_ID_REGEX)
   @IsOptional()
   alegraWarehouseId?: string | null;
 
   @IsString()
   @MaxLength(64)
+  @Matches(ALEGRA_ID_REGEX)
   @IsOptional()
   alegraSellerId?: string | null;
 
   @IsString()
   @MaxLength(64)
+  @Matches(ALEGRA_ID_REGEX)
   @IsOptional()
   alegraBankAccountId?: string | null;
 
   @IsString()
   @MaxLength(64)
+  @Matches(ALEGRA_ID_REGEX)
   @IsOptional()
   alegraNumberTemplateId?: string | null;
 
-  @IsString()
-  @MaxLength(64)
+  @IsMongoId()
   @IsOptional()
   managerUserId?: string | null;
 
@@ -250,8 +260,7 @@ export class AdjustStockDto {
   @MaxLength(120)
   entitySlug!: string;
 
-  @IsString()
-  @MaxLength(64)
+  @IsMongoId()
   @IsOptional()
   branchId?: string;
 
@@ -287,14 +296,10 @@ export class TransferStockDto {
   @MaxLength(120)
   productSlug!: string;
 
-  @IsString()
-  @MinLength(2)
-  @MaxLength(64)
+  @IsMongoId()
   originBranchId!: string;
 
-  @IsString()
-  @MinLength(2)
-  @MaxLength(64)
+  @IsMongoId()
   destinationBranchId!: string;
 
   @IsInt()
@@ -379,13 +384,13 @@ export class UpdateInventorySyncConfigDto {
   @Type(() => Number)
   reconcileIntervalMinutes?: number;
 
-  @IsString()
-  @MaxLength(64)
+  @IsMongoId()
   @IsOptional()
   defaultOnlineBranchId?: string | null;
 
   @IsString()
   @MaxLength(64)
+  @Matches(ALEGRA_ID_REGEX)
   @IsOptional()
   defaultAlegraWarehouseId?: string | null;
 

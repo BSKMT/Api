@@ -47,6 +47,38 @@ import {
   executeRemoveFromWishlist,
 } from "./shop-wishlist.helpers";
 
+const PUBLIC_PRODUCT_PROJECTION =
+  "-unitCost -alegraItemId -alegraSyncStatus -alegraLastSyncedAt -alegraLastSyncError -lowStockThreshold -trackInventory -allowBackorder";
+
+function sanitizePublicProduct(product: ProductDocument): ProductDocument {
+  const {
+    unitCost: _unitCost,
+    alegraItemId: _alegraItemId,
+    alegraSyncStatus: _alegraSyncStatus,
+    alegraLastSyncedAt: _alegraLastSyncedAt,
+    alegraLastSyncError: _alegraLastSyncError,
+    lowStockThreshold: _lowStockThreshold,
+    trackInventory: _trackInventory,
+    allowBackorder: _allowBackorder,
+    branchStocks,
+    ...rest
+  } = product as unknown as Record<string, unknown>;
+
+  const safeBranchStocks = Array.isArray(branchStocks)
+    ? (branchStocks as Array<Record<string, unknown>>).map((bs) => ({
+        branchId: bs.branchId,
+        branchCode: bs.branchCode,
+        branchName: bs.branchName,
+        available: typeof bs.available === "number" ? bs.available : 0,
+      }))
+    : [];
+
+  return {
+    ...rest,
+    branchStocks: safeBranchStocks,
+  } as unknown as ProductDocument;
+}
+
 @Injectable()
 export class ShopService implements OnModuleInit {
   private readonly logger = new Logger(ShopService.name);
@@ -113,11 +145,13 @@ export class ShopService implements OnModuleInit {
       filter.$or = [{ collectionName: collection }, { collection: collection }];
     }
 
-    const result = await this.productModel
+    const rawResult = await this.productModel
       .find(filter)
+      .select(PUBLIC_PRODUCT_PROJECTION)
       .sort({ featured: -1, createdAt: -1 })
       .limit(limit)
       .lean();
+    const result = rawResult.map((p) => sanitizePublicProduct(p));
 
     // M-11: Avoid KV cache key explosion by only caching valid collections with results (or unfiltered listings).
     if (!collection || (cleanCollection && result.length > 0)) {
@@ -131,14 +165,16 @@ export class ShopService implements OnModuleInit {
     const cached = await this.kvCache.get<ProductDocument[]>(cacheKey);
     if (cached) return cached;
 
-    const result = await this.productModel
+    const rawResult = await this.productModel
       .find({
         status: ProductStatus.PUBLISHED,
         $or: [{ isNewProduct: true }, { isNew: true }],
       })
+      .select(PUBLIC_PRODUCT_PROJECTION)
       .sort({ createdAt: -1 })
       .limit(limit)
       .lean();
+    const result = rawResult.map((p) => sanitizePublicProduct(p));
 
     await this.kvCache.set(cacheKey, result, 300);
     return result;
@@ -149,9 +185,11 @@ export class ShopService implements OnModuleInit {
     const cached = await this.kvCache.get<ProductDocument>(cacheKey);
     if (cached) return cached;
 
-    const result = await this.productModel
+    const rawResult = await this.productModel
       .findOne({ slug, status: ProductStatus.PUBLISHED })
+      .select(PUBLIC_PRODUCT_PROJECTION)
       .lean();
+    const result = rawResult ? sanitizePublicProduct(rawResult) : null;
 
     if (result) await this.kvCache.set(cacheKey, result, 300);
     return result;
@@ -198,20 +236,42 @@ export class ShopService implements OnModuleInit {
       );
     }
 
-    // Convert branch reservation (reserved -> physical stock sold)
+    // Convert branch reservation (reserved -> physical stock sold) with non-negative preconditions
     await Promise.all(
       order.items.map(async (item) => {
         const targetBranchId = item.branchId ?? order.branchId ?? null;
+        let previousStock = 0;
+        let newStock = 0;
         if (targetBranchId) {
-          await this.productModel.updateOne(
-            { slug: item.productSlug, "branchStocks.branchId": targetBranchId },
-            {
-              $inc: {
-                "branchStocks.$.stock": -item.quantity,
-                "branchStocks.$.reserved": -item.quantity,
+          const updatedProduct = await this.productModel
+            .findOneAndUpdate(
+              {
+                slug: item.productSlug,
+                branchStocks: {
+                  $elemMatch: {
+                    branchId: targetBranchId,
+                    stock: { $gte: item.quantity },
+                    reserved: { $gte: item.quantity },
+                  },
+                },
               },
-            },
+              {
+                $inc: {
+                  "branchStocks.$.stock": -item.quantity,
+                  "branchStocks.$.reserved": -item.quantity,
+                  __v: 1,
+                },
+              },
+              { new: true },
+            )
+            .lean();
+          const entry = updatedProduct?.branchStocks?.find(
+            (b) => b.branchId === targetBranchId,
           );
+          if (entry) {
+            newStock = entry.stock;
+            previousStock = entry.stock + item.quantity;
+          }
         }
         if (this.inventoryOperationsService) {
           await this.inventoryOperationsService.recordMovement({
@@ -227,8 +287,8 @@ export class ShopService implements OnModuleInit {
               item.alegraWarehouseId ?? order.alegraWarehouseId ?? null,
             movementType: InventoryMovementType.ONLINE_SALE,
             quantityDelta: -item.quantity,
-            previousStock: 0,
-            newStock: 0,
+            previousStock,
+            newStock,
             referenceType: InventoryReferenceType.ORDER,
             referenceId: orderNumber,
             alegraSynced: false,
@@ -273,6 +333,9 @@ export class ShopService implements OnModuleInit {
   async getMyOrders(userId: string): Promise<OrderDocument[]> {
     return this.orderModel
       .find({ userId })
+      .select(
+        "-alegraWarehouseId -alegraStockDeducted -alegraSyncStatus -items.alegraItemId -items.alegraWarehouseId",
+      )
       .sort({ createdAt: -1 })
       .limit(200)
       .lean();
@@ -326,6 +389,7 @@ export class ShopService implements OnModuleInit {
       this.logger,
       this.transactionModel,
       this.kvCache,
+      this.inventoryOperationsService,
     );
   }
 

@@ -169,10 +169,37 @@ export class AdminShopService {
     dto: UpdateProductDto,
     actorId = "",
   ): Promise<ProductDocument> {
+    const existing = await this.productModel.findOne({ slug }).lean();
+    if (!existing) {
+      throw new NotFoundException("Producto no encontrado");
+    }
+
     const updateFields: Record<string, unknown> = { ...dto };
     delete updateFields._id;
     delete updateFields.slug;
     delete updateFields.syncToAlegra;
+
+    // Prevent bypassing multi-branch inventory kardex / Alegra sync via raw catalog PUT.
+    const hasBranchStocks =
+      Array.isArray(existing.branchStocks) && existing.branchStocks.length > 0;
+    if (hasBranchStocks && dto.stock !== undefined) {
+      if (dto.stock !== existing.stock) {
+        throw new BadRequestException(
+          "Este producto usa inventario multisede. Modifica el stock desde el módulo de Inventario (Ajustes/Traslados) para preservar el kardex y Alegra POS.",
+        );
+      }
+      delete updateFields.stock;
+    }
+    if (
+      dto.alegraItemId !== undefined &&
+      dto.alegraItemId !== existing.alegraItemId
+    ) {
+      throw new BadRequestException(
+        "Usa el módulo de Inventario (Vincular con Alegra) para cambiar el ítem de Alegra asociado.",
+      );
+    }
+    delete updateFields.alegraItemId;
+
     if (dto.collectionName !== undefined || dto.collection !== undefined) {
       updateFields.collectionName = dto.collectionName ?? dto.collection;
       delete updateFields.collection;

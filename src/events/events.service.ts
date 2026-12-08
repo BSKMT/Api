@@ -73,7 +73,7 @@ export class EventsService {
     private readonly birdEmailService: BirdEmailService,
     private readonly configService: ConfigService,
     @Optional() private readonly inventorySyncService?: InventorySyncService,
-  ) {}
+  ) { }
 
   async registerForEvent(
     userId: string,
@@ -290,7 +290,8 @@ export class EventsService {
   async getRegistrationsByUser(userId: string) {
     const regs = await this.eventRegistrationModel
       .find({ userId })
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .limit(200);
 
     const pendingSaves = regs
       .filter((reg) =>
@@ -316,6 +317,17 @@ export class EventsService {
     return queryEventBySlug(this.eventModel, this.kvCache, slug);
   }
 
+  async getInternalEventForInvoicing(slug: string) {
+    return this.eventModel
+      .findOne({ slug })
+      .select("slug title alegraItemId alegraWarehouseId")
+      .lean();
+  }
+
+  async getInternalCourseForInvoicing(slug: string) {
+    return this.coursesService.getInternalCourseForInvoicing(slug);
+  }
+
   async getAvailableCourses(limit: number = 6) {
     return this.coursesService.getAvailableCourses(limit);
   }
@@ -329,10 +341,6 @@ export class EventsService {
   }
 
   async cancelRegistration(userId: string, eventSlug: string) {
-    const existing = await this.eventRegistrationModel
-      .findOne({ userId, eventSlug })
-      .select("seatCount alegraStockSynced paymentConfirmed")
-      .lean();
     const res = await executeCancelRegistration(
       this.eventModel,
       this.eventRegistrationModel,
@@ -343,10 +351,7 @@ export class EventsService {
     );
     await invalidateAllEventCaches(this.kvCache, eventSlug);
 
-    if (
-      this.inventorySyncService &&
-      (existing?.alegraStockSynced || existing?.paymentConfirmed)
-    ) {
+    if (this.inventorySyncService && res.hadAlegraStockSynced) {
       const event = await this.eventModel.findOne({ slug: eventSlug }).lean();
       if (event?.alegraItemId && event.alegraSyncEnabled !== false) {
         await this.inventorySyncService
@@ -357,15 +362,15 @@ export class EventsService {
             alegraItemId: event.alegraItemId,
             alegraWarehouseId: event.alegraWarehouseId ?? null,
             type: "in",
-            quantity: existing?.seatCount ?? 1,
+            quantity: res.seatCount,
             referenceType: InventoryReferenceType.EVENT_REGISTRATION,
             referenceId: `${eventSlug}:${userId}`,
             notes: `Cupo liberado por cancelación de inscripción (${event.slug})`,
           })
-          .catch(() => {});
+          .catch(() => { });
       }
     }
-    return res;
+    return { message: res.message };
   }
 
   async enrollInCourse(

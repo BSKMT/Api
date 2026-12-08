@@ -140,6 +140,8 @@ export async function handleReEnrollment(
         progress: 0,
         paymentConfirmed: !pricing.requiresPayment,
         transactionReference: null,
+        alegraStockSynced: false,
+        alegraAdjustmentId: null,
         completedAt: null,
         certificateId: null,
         attendanceConfirmed: false,

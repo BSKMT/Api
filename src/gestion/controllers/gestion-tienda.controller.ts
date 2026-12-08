@@ -1,9 +1,8 @@
 import {
+  All,
   Controller,
+  ForbiddenException,
   Get,
-  Post,
-  Put,
-  Patch,
   Body,
   Param,
   Query,
@@ -12,6 +11,7 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  MethodNotAllowedException,
   NotFoundException,
   BadRequestException,
 } from "@nestjs/common";
@@ -21,7 +21,7 @@ import { Model } from "mongoose";
 import { SessionGuard } from "../../auth/session.guard";
 import { GestionGuard } from "../../common/guards/gestion.guard";
 import { RequireSubroles } from "../../common/decorators/subroles.decorator";
-import { UserSubrole } from "../../users/schemas/user.schema";
+import { UserRole, UserSubrole } from "../../users/schemas/user.schema";
 import { IsString, MinLength, MaxLength, Matches } from "class-validator";
 import { Transform } from "class-transformer";
 import {
@@ -37,13 +37,39 @@ import {
   AuditSeverity,
 } from "../../common/audit/security-audit.service";
 
+interface AuthenticatedGestionUser {
+  userId: string;
+  email?: string;
+  role?: string;
+  subrol?: string | null;
+  adminPermissions?: string[];
+  assignedBranchId?: string | null;
+}
+
 interface AuthenticatedGestionRequest extends Request {
-  user: {
-    userId: string;
-    email?: string;
-    role?: string;
-    subrol?: string | null;
-  };
+  user: AuthenticatedGestionUser;
+}
+
+function getEnforcedBranchId(user?: AuthenticatedGestionUser): string | null {
+  if (!user) return null;
+  if (user.role === (UserRole.SUPERADMIN as string)) return null;
+  if (
+    user.role === (UserRole.ADMIN as string) &&
+    Array.isArray(user.adminPermissions) &&
+    user.adminPermissions.includes("*")
+  ) {
+    return null;
+  }
+  const assigned = user.assignedBranchId?.trim();
+  return assigned || null;
+}
+
+function assertWriteMethod(method?: string): void {
+  if (method !== "POST" && method !== "PUT" && method !== "PATCH") {
+    throw new MethodNotAllowedException(
+      "Only POST, PUT and PATCH are supported",
+    );
+  }
 }
 
 class DispatchOrderDto {
@@ -71,6 +97,7 @@ export class GestionTiendaController {
 
   @Get("orders")
   async listOrders(
+    @Req() req: AuthenticatedGestionRequest,
     @Query("status") status?: unknown,
     @Query("branchId") branchId?: unknown,
     @Query("fulfillmentType") fulfillmentType?: unknown,
@@ -83,9 +110,17 @@ export class GestionTiendaController {
         filter.status = cleanStatus;
       }
     }
-    const branchIdStr = ensureString(branchId);
-    if (branchIdStr?.trim()) {
-      filter.branchId = branchIdStr.trim();
+    const enforcedBranch = getEnforcedBranchId(req.user);
+    const branchIdStr = ensureString(branchId)?.trim();
+    if (enforcedBranch) {
+      if (branchIdStr && branchIdStr !== enforcedBranch) {
+        throw new ForbiddenException(
+          "Solo puedes consultar pedidos de tu sucursal asignada.",
+        );
+      }
+      filter.branchId = enforcedBranch;
+    } else if (branchIdStr) {
+      filter.branchId = branchIdStr;
     }
     const fulfillmentStr = ensureString(fulfillmentType);
     if (fulfillmentStr) {
@@ -105,22 +140,40 @@ export class GestionTiendaController {
       .limit(100)
       .lean();
 
-    return { orders };
+    // PR.DS-01: Minimize residential PII — expose shippingAddress only on active SHIPPING orders (PAID/SHIPPED).
+    const sanitizedOrders = orders.map((order) => {
+      const needsAddress =
+        (order.fulfillmentType ?? OrderFulfillmentType.SHIPPING) ===
+          OrderFulfillmentType.SHIPPING &&
+        (order.status === OrderStatus.PAID ||
+          order.status === OrderStatus.SHIPPED);
+      return needsAddress ? order : { ...order, shippingAddress: null };
+    });
+
+    return { orders: sanitizedOrders };
   }
 
-  @Post("orders/:id/dispatch")
-  @Put("orders/:id/dispatch")
-  @Patch("orders/:id/dispatch")
+  @All("orders/:id/dispatch")
   @HttpCode(HttpStatus.OK)
   async dispatchOrder(
     @Param("id", ParseObjectIdPipe) id: string,
     @Body() dto: DispatchOrderDto,
     @Req() req: AuthenticatedGestionRequest,
   ) {
+    assertWriteMethod(req.method);
     const cleanTracking = dto.trackingNumber.trim();
+    const enforcedBranch = getEnforcedBranchId(req.user);
+    const matchFilter: Record<string, unknown> = {
+      _id: id,
+      status: OrderStatus.PAID,
+    };
+    if (enforcedBranch) {
+      matchFilter.branchId = enforcedBranch;
+    }
+
     // AUD-L01: Atomic state transition PAID -> SHIPPED
     const order = await this.orderModel.findOneAndUpdate(
-      { _id: id, status: OrderStatus.PAID },
+      matchFilter,
       { $set: { status: OrderStatus.SHIPPED, trackingNumber: cleanTracking } },
       { new: true },
     );
@@ -129,6 +182,11 @@ export class GestionTiendaController {
       const existing = await this.orderModel.findById(id).lean();
       if (!existing) {
         throw new NotFoundException("Orden no encontrada");
+      }
+      if (enforcedBranch && existing.branchId !== enforcedBranch) {
+        throw new ForbiddenException(
+          "Solo puedes despachar pedidos de tu sucursal asignada.",
+        );
       }
       throw new BadRequestException(
         `Solo se pueden despachar órdenes en estado PAID (estado actual: ${existing.status}).`,
@@ -157,17 +215,25 @@ export class GestionTiendaController {
     };
   }
 
-  @Post("orders/:id/deliver")
-  @Put("orders/:id/deliver")
-  @Patch("orders/:id/deliver")
+  @All("orders/:id/deliver")
   @HttpCode(HttpStatus.OK)
   async deliverOrder(
     @Param("id", ParseObjectIdPipe) id: string,
     @Req() req: AuthenticatedGestionRequest,
   ) {
+    assertWriteMethod(req.method);
+    const enforcedBranch = getEnforcedBranchId(req.user);
+    const matchFilter: Record<string, unknown> = {
+      _id: id,
+      status: OrderStatus.SHIPPED,
+    };
+    if (enforcedBranch) {
+      matchFilter.branchId = enforcedBranch;
+    }
+
     // AUD-L01: Atomic state transition SHIPPED -> DELIVERED
     const order = await this.orderModel.findOneAndUpdate(
-      { _id: id, status: OrderStatus.SHIPPED },
+      matchFilter,
       { $set: { status: OrderStatus.DELIVERED } },
       { new: true },
     );
@@ -176,6 +242,11 @@ export class GestionTiendaController {
       const existing = await this.orderModel.findById(id).lean();
       if (!existing) {
         throw new NotFoundException("Orden no encontrada");
+      }
+      if (enforcedBranch && existing.branchId !== enforcedBranch) {
+        throw new ForbiddenException(
+          "Solo puedes gestionar pedidos de tu sucursal asignada.",
+        );
       }
       throw new BadRequestException(
         `Solo se pueden marcar como entregadas órdenes en estado SHIPPED (estado actual: ${existing.status}).`,
@@ -203,20 +274,25 @@ export class GestionTiendaController {
     };
   }
 
-  @Post("orders/:id/pickup-complete")
-  @Put("orders/:id/pickup-complete")
-  @Patch("orders/:id/pickup-complete")
+  @All("orders/:id/pickup-complete")
   @HttpCode(HttpStatus.OK)
   async completePickupOrder(
     @Param("id", ParseObjectIdPipe) id: string,
     @Req() req: AuthenticatedGestionRequest,
   ) {
+    assertWriteMethod(req.method);
+    const enforcedBranch = getEnforcedBranchId(req.user);
+    const matchFilter: Record<string, unknown> = {
+      _id: id,
+      status: OrderStatus.PAID,
+      fulfillmentType: OrderFulfillmentType.PICKUP,
+    };
+    if (enforcedBranch) {
+      matchFilter.branchId = enforcedBranch;
+    }
+
     const order = await this.orderModel.findOneAndUpdate(
-      {
-        _id: id,
-        status: OrderStatus.PAID,
-        fulfillmentType: OrderFulfillmentType.PICKUP,
-      },
+      matchFilter,
       {
         $set: {
           status: OrderStatus.DELIVERED,
@@ -230,6 +306,11 @@ export class GestionTiendaController {
       const existing = await this.orderModel.findById(id).lean();
       if (!existing) {
         throw new NotFoundException("Orden no encontrada");
+      }
+      if (enforcedBranch && existing.branchId !== enforcedBranch) {
+        throw new ForbiddenException(
+          "Solo puedes completar entregas presenciales de tu sucursal asignada.",
+        );
       }
       if (existing.fulfillmentType !== OrderFulfillmentType.PICKUP) {
         throw new BadRequestException(

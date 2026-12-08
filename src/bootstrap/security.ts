@@ -121,13 +121,15 @@ function validateCsrfHeaderIfPresent(req: Request, secret: string): boolean {
     return false;
   }
 
-  // If the request carries session cookies without a CSRF token, require verified CF origin (BFF proxy)
+  // If the request carries session cookies without a CSRF cookie, only exempt
+  // trusted server-to-server BFF proxy requests (`x-cf-origin-secret`), never
+  // general Cloudflare-proxied browser traffic (`x-bskmt-origin-secret`).
   const isSessionCookie = hasSessionTokenCookie(cookieHeader);
   if (isSessionCookie) {
-    const isCfVerified =
-      (req as Request & { cfOriginVerified?: boolean }).cfOriginVerified ===
+    const isBffVerified =
+      (req as Request & { bffOriginVerified?: boolean }).bffOriginVerified ===
       true;
-    if (!isCfVerified) {
+    if (!isBffVerified) {
       return false;
     }
   }
@@ -149,6 +151,23 @@ function isVercelInternalCronOrHealthPath(rawPath = ""): boolean {
   return (
     VERCEL_INTERNAL_PATHS.has(normalizedPath) ||
     normalizedPath.startsWith("/api/internal/cron/")
+  );
+}
+
+export function isBffOriginVerified(
+  req: Pick<Request, "headers">,
+  cfOriginSecret: string,
+  isProduction: boolean,
+): boolean {
+  if (!cfOriginSecret) {
+    return !isProduction;
+  }
+  const cfHeader = req.headers["x-cf-origin-secret"];
+  const provided = Array.isArray(cfHeader) ? cfHeader[0] : cfHeader;
+  return (
+    typeof provided === "string" &&
+    provided.length > 0 &&
+    isConstantTimeMatch(provided, cfOriginSecret)
   );
 }
 
@@ -237,8 +256,22 @@ export function setupSecurityMiddleware(
         .json({ message: "Direct origin access is not allowed" });
     }
 
-    (req as Request & { cfOriginVerified?: boolean }).cfOriginVerified =
-      originCheck.verified;
+    (
+      req as Request & {
+        cfOriginVerified?: boolean;
+        bffOriginVerified?: boolean;
+      }
+    ).cfOriginVerified = originCheck.verified;
+    (
+      req as Request & {
+        cfOriginVerified?: boolean;
+        bffOriginVerified?: boolean;
+      }
+    ).bffOriginVerified = isBffOriginVerified(
+      req,
+      cfOriginSecret,
+      isProduction,
+    );
     applyVerifiedCloudflareIp(req, originCheck.verified);
 
     res.setHeader(
@@ -287,12 +320,12 @@ export function setupSecurityMiddleware(
   const devOrigins = isProduction
     ? []
     : [
-        `${localDevScheme}://localhost:3000`,
-        `${localDevScheme}://localhost:4321`,
-        `${localDevScheme}://localhost:4322`,
-        `${localDevScheme}://localhost:5173`,
-        "https://10.0.2.2",
-      ];
+      `${localDevScheme}://localhost:3000`,
+      `${localDevScheme}://localhost:4321`,
+      `${localDevScheme}://localhost:4322`,
+      `${localDevScheme}://localhost:5173`,
+      "https://10.0.2.2",
+    ];
   const rawAllowedOrigins = [
     ...configuredOrigins,
     "https://bskmt.com",

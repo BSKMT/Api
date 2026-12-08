@@ -1,18 +1,19 @@
 import {
+  All,
   Body,
   Controller,
   Delete,
   Get,
   HttpCode,
   HttpStatus,
+  MethodNotAllowedException,
   Param,
-  Patch,
   Post,
-  Put,
   Query,
   Req,
   UseGuards,
 } from "@nestjs/common";
+import { Throttle } from "@nestjs/throttler";
 import type { Request } from "express";
 import { SessionGuard } from "../../auth/session.guard";
 import { RolesGuard } from "../../common/guards/roles.guard";
@@ -22,12 +23,19 @@ import { InventoryBranchesService } from "../inventory-branches.service";
 import { CreateBranchDto, UpdateBranchDto } from "../dto/inventory.dto";
 
 interface AuthenticatedRequest extends Request {
-  user: { userId: string; email?: string; role?: string };
+  user: {
+    userId: string;
+    email?: string;
+    name?: string | null;
+    role?: string;
+    adminPermissions?: string[];
+    assignedBranchId?: string | null;
+  };
 }
 
 @Controller("admin/branches")
 @UseGuards(SessionGuard, RolesGuard)
-@Roles(Role.ADMIN, Role.EVENT_MANAGER)
+@Roles(Role.ADMIN)
 export class AdminBranchesController {
   constructor(private readonly branchesService: InventoryBranchesService) {}
 
@@ -50,24 +58,35 @@ export class AdminBranchesController {
     return this.branchesService.createBranch(dto, req.user.userId);
   }
 
-  @Put(":id")
-  @Patch(":id")
+  @All(":id")
   async update(
     @Req() req: AuthenticatedRequest,
     @Param("id", ParseObjectIdPipe) id: string,
     @Body() dto: UpdateBranchDto,
   ) {
+    if (req.method !== "PUT" && req.method !== "PATCH") {
+      throw new MethodNotAllowedException("Only PUT and PATCH are supported");
+    }
     return this.branchesService.updateBranch(id, dto, req.user.userId);
   }
 
   @Delete(":id")
-  async deactivate(@Param("id", ParseObjectIdPipe) id: string) {
-    return this.branchesService.deleteBranch(id);
+  async deactivate(
+    @Req() req: AuthenticatedRequest,
+    @Param("id", ParseObjectIdPipe) id: string,
+  ) {
+    return this.branchesService.deleteBranch(id, req.user.userId);
   }
 
   @Post("sync-alegra")
+  @Throttle({
+    default: { ttl: 60000, limit: 2 },
+    short: { ttl: 1000, limit: 1 },
+    medium: { ttl: 10000, limit: 2 },
+    long: { ttl: 60000, limit: 2 },
+  })
   @HttpCode(HttpStatus.OK)
-  async syncFromAlegra() {
-    return this.branchesService.syncWarehousesFromAlegra();
+  async syncFromAlegra(@Req() req: AuthenticatedRequest) {
+    return this.branchesService.syncWarehousesFromAlegra(req.user.userId);
   }
 }

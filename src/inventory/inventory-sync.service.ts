@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   BadRequestException,
   ConflictException,
@@ -5,9 +6,10 @@ import {
   Logger,
   NotFoundException,
   OnModuleInit,
+  Optional,
 } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
-import { Model } from "mongoose";
+import { Model, Types } from "mongoose";
 import {
   AlegraCatalogSyncStatus,
   Product,
@@ -21,10 +23,18 @@ import {
   EventStatus,
 } from "../events/schemas/event.schema";
 import {
+  EventRegistration,
+  EventRegistrationDocument,
+} from "../events/schemas/event-registration.schema";
+import {
   Course,
   CourseDocument,
   CourseStatus,
 } from "../events/schemas/course.schema";
+import {
+  CourseEnrollment,
+  CourseEnrollmentDocument,
+} from "../events/schemas/course-enrollment.schema";
 import { Branch, BranchDocument, BranchStatus } from "./schemas/branch.schema";
 import {
   InventoryEntityType,
@@ -63,6 +73,14 @@ import {
   reconcileSingleProductFromAlegraItem,
 } from "./inventory-sync-reconcile.helpers";
 import { sanitizeForLog } from "../common/utils/log-redact.util";
+import { isValidAlegraId } from "../alegra/alegra.constants";
+import {
+  AuditSeverity,
+  SecurityAuditService,
+} from "../common/audit/security-audit.service";
+
+const MAX_WEBHOOK_ITEM_IDS = 50;
+const RECONCILE_LOCK_TTL_MS = 90_000;
 
 export interface LiveCheckoutVerificationResult {
   branch: BranchDocument | null;
@@ -90,7 +108,60 @@ export class InventorySyncService implements OnModuleInit {
     private readonly branchesService: InventoryBranchesService,
     private readonly operationsService: InventoryOperationsService,
     private readonly kvCache: KvCacheService,
+    @Optional()
+    @InjectModel(EventRegistration.name)
+    private readonly eventRegistrationModel?: Model<EventRegistrationDocument>,
+    @Optional()
+    @InjectModel(CourseEnrollment.name)
+    private readonly courseEnrollmentModel?: Model<CourseEnrollmentDocument>,
+    @Optional()
+    private readonly securityAudit?: SecurityAuditService,
   ) {}
+
+  private emitSyncAudit(
+    eventType: string,
+    actorId: string,
+    path: string,
+    details: Record<string, unknown>,
+  ): void {
+    void this.securityAudit?.recordEvent({
+      requestId: randomUUID(),
+      eventType,
+      severity: AuditSeverity.INFO,
+      clientIp: "inventory-sync",
+      method: "POST",
+      path,
+      statusCode: 200,
+      userId: actorId || null,
+      details,
+    });
+  }
+
+  private async countSyncedEventSeats(
+    eventSlug: string,
+  ): Promise<number | undefined> {
+    if (!this.eventRegistrationModel) return undefined;
+    const rows = await this.eventRegistrationModel
+      .find({
+        eventSlug,
+        status: { $ne: "CANCELLED" },
+        alegraStockSynced: true,
+      })
+      .select("seatCount")
+      .lean();
+    return rows.reduce((sum, r) => sum + Math.max(1, r.seatCount ?? 1), 0);
+  }
+
+  private async countSyncedCourseSeats(
+    courseSlug: string,
+  ): Promise<number | undefined> {
+    if (!this.courseEnrollmentModel) return undefined;
+    return this.courseEnrollmentModel.countDocuments({
+      courseSlug,
+      status: { $ne: "CANCELLED" },
+      alegraStockSynced: true,
+    });
+  }
 
   onModuleInit(): void {
     this.alegraService.registerInventoryWebhookHandler((payload) =>
@@ -108,6 +179,23 @@ export class InventorySyncService implements OnModuleInit {
     dto: UpdateInventorySyncConfigDto,
     actorId = "",
   ): Promise<InventorySyncConfigDocument> {
+    if (dto.defaultOnlineBranchId) {
+      if (!Types.ObjectId.isValid(dto.defaultOnlineBranchId)) {
+        throw new BadRequestException("ID de sucursal predeterminada inválido");
+      }
+      const branch = await this.branchModel
+        .findOne({
+          _id: dto.defaultOnlineBranchId,
+          status: BranchStatus.ACTIVE,
+        })
+        .select("_id")
+        .lean();
+      if (!branch) {
+        throw new BadRequestException(
+          "La sucursal predeterminada seleccionada no existe o está inactiva.",
+        );
+      }
+    }
     const cfg = await this.getSyncConfig();
     const patch: Record<string, unknown> = {
       ...dto,
@@ -117,6 +205,23 @@ export class InventorySyncService implements OnModuleInit {
       { _id: cfg._id },
       { $set: patch },
       { new: true },
+    );
+    this.logger.log(
+      `InventorySyncConfig updated by actor=${sanitizeForLog(actorId || "system")} syncEnabled=${String(updated?.syncEnabled ?? cfg.syncEnabled)} strictLiveCheck=${String(updated?.strictLiveCheckOnCheckout ?? cfg.strictLiveCheckOnCheckout)}`,
+    );
+    this.emitSyncAudit(
+      "INVENTORY_SYNC_CONFIG_UPDATED",
+      actorId,
+      "/api/admin/inventory/config",
+      {
+        changedFields: Object.keys(dto),
+        syncEnabled: updated?.syncEnabled ?? cfg.syncEnabled,
+        strictLiveCheckOnCheckout:
+          updated?.strictLiveCheckOnCheckout ?? cfg.strictLiveCheckOnCheckout,
+        strictFailClosedOnAlegraError:
+          updated?.strictFailClosedOnAlegraError ??
+          cfg.strictFailClosedOnAlegraError,
+      },
     );
     return updated ?? cfg;
   }
@@ -152,7 +257,7 @@ export class InventorySyncService implements OnModuleInit {
   private async resolveDefaultWarehouseId(
     branchId?: string | null,
   ): Promise<{ branch: BranchDocument | null; warehouseId: string | null }> {
-    if (branchId) {
+    if (branchId && Types.ObjectId.isValid(branchId)) {
       const b = await this.branchModel.findById(branchId).lean();
       if (b) return { branch: b, warehouseId: b.alegraWarehouseId ?? null };
     }
@@ -491,12 +596,10 @@ export class InventorySyncService implements OnModuleInit {
     return { synced: true, alegraItemId: course.alegraItemId, error: null };
   }
 
-  async linkAlegraItem(dto: LinkAlegraItemDto) {
+  async linkAlegraItem(dto: LinkAlegraItemDto, actorId = "") {
     const live = await this.alegraService.getItemById(dto.alegraItemId);
     if (!live.ok || !live.item) {
-      throw new NotFoundException(
-        `No se encontró el ítem ${dto.alegraItemId} en Alegra`,
-      );
+      throw new NotFoundException("No se encontró el ítem solicitado en Alegra");
     }
     const branches = await this.branchesService.listBranches(true);
 
@@ -524,6 +627,16 @@ export class InventorySyncService implements OnModuleInit {
         product.alegraLastSyncedAt = new Date();
         await product.save();
       }
+      this.emitSyncAudit(
+        "INVENTORY_ALEGRA_ITEM_LINKED",
+        actorId,
+        "/api/admin/inventory/link",
+        {
+          entityType: InventoryEntityType.PRODUCT,
+          entitySlug: product.slug,
+          alegraItemId: dto.alegraItemId,
+        },
+      );
       await invalidateAllShopCaches(this.kvCache, product.slug);
       return {
         linked: true,
@@ -535,6 +648,7 @@ export class InventorySyncService implements OnModuleInit {
     if (dto.entityType === InventoryEntityType.EVENT) {
       const event = await this.eventModel.findOne({ slug: dto.entitySlug });
       if (!event) throw new NotFoundException("Evento no encontrado");
+      const syncedOnlineOccupied = await this.countSyncedEventSeats(event.slug);
       await reconcileEventOrCourseFromAlegraItem({
         entityType: InventoryEntityType.EVENT,
         doc: event,
@@ -542,7 +656,18 @@ export class InventorySyncService implements OnModuleInit {
         recordMovement: (m) => this.operationsService.recordMovement(m),
         referenceType: InventoryReferenceType.ADMIN_MANUAL,
         referenceId: `LINK-${dto.alegraItemId}`,
+        syncedOnlineOccupied,
       });
+      this.emitSyncAudit(
+        "INVENTORY_ALEGRA_ITEM_LINKED",
+        actorId,
+        "/api/admin/inventory/link",
+        {
+          entityType: InventoryEntityType.EVENT,
+          entitySlug: event.slug,
+          alegraItemId: dto.alegraItemId,
+        },
+      );
       await invalidateAllEventCaches(this.kvCache, event.slug);
       return {
         linked: true,
@@ -553,6 +678,7 @@ export class InventorySyncService implements OnModuleInit {
 
     const course = await this.courseModel.findOne({ slug: dto.entitySlug });
     if (!course) throw new NotFoundException("Curso no encontrado");
+    const syncedOnlineOccupied = await this.countSyncedCourseSeats(course.slug);
     await reconcileEventOrCourseFromAlegraItem({
       entityType: InventoryEntityType.COURSE,
       doc: course,
@@ -560,7 +686,18 @@ export class InventorySyncService implements OnModuleInit {
       recordMovement: (m) => this.operationsService.recordMovement(m),
       referenceType: InventoryReferenceType.ADMIN_MANUAL,
       referenceId: `LINK-${dto.alegraItemId}`,
+      syncedOnlineOccupied,
     });
+    this.emitSyncAudit(
+      "INVENTORY_ALEGRA_ITEM_LINKED",
+      actorId,
+      "/api/admin/inventory/link",
+      {
+        entityType: InventoryEntityType.COURSE,
+        entitySlug: course.slug,
+        alegraItemId: dto.alegraItemId,
+      },
+    );
     await invalidateAllCourseCaches(this.kvCache, course.slug);
     return {
       linked: true,
@@ -580,6 +717,11 @@ export class InventorySyncService implements OnModuleInit {
     if (!selected) {
       throw new BadRequestException(
         "La sucursal seleccionada no está activa o no existe.",
+      );
+    }
+    if (!selected.isOnlineFulfillmentEnabled) {
+      throw new BadRequestException(
+        `La sucursal ${selected.name} no está habilitada para despacho de compras en línea.`,
       );
     }
     if (fulfillmentType === "PICKUP" && !selected.allowsPickup) {
@@ -603,8 +745,10 @@ export class InventorySyncService implements OnModuleInit {
       activeBranches.length > 0;
     if (!shouldCheckLive) return false;
 
+    const targetSlugs = Array.from(new Set(items.map((i) => i.productSlug)));
     const pendingBySlug = await aggregatePendingOnlineReservations(
       this.orderModel,
+      targetSlugs,
     );
     const seenSlugs = new Set<string>();
     const targets: Array<ProductDocument & { alegraItemId: string }> = [];
@@ -676,17 +820,25 @@ export class InventorySyncService implements OnModuleInit {
     activeBranches: BranchDocument[],
     items: Array<{ productSlug: string; quantity: number }>,
     bySlug: Map<string, ProductDocument>,
+    fulfillmentType: "SHIPPING" | "PICKUP",
   ): BranchDocument | null {
     if (activeBranches.length === 0) return null;
-    const onlineBranches = activeBranches.filter(
-      (b) => b.isOnlineFulfillmentEnabled,
+    const eligibleBranches = activeBranches.filter(
+      (b) =>
+        b.isOnlineFulfillmentEnabled &&
+        (fulfillmentType !== "PICKUP" || b.allowsPickup),
     );
+    if (eligibleBranches.length === 0) {
+      throw new ConflictException(
+        fulfillmentType === "PICKUP"
+          ? "No hay sucursales habilitadas para recogida presencial en línea."
+          : "No hay sucursales habilitadas para despacho en línea en este momento.",
+      );
+    }
     return (
-      onlineBranches.find((branch) =>
+      eligibleBranches.find((branch) =>
         this.branchCanFulfillItems(branch, items, bySlug),
-      ) ??
-      onlineBranches[0] ??
-      activeBranches[0]
+      ) ?? eligibleBranches[0]
     );
   }
 
@@ -751,7 +903,12 @@ export class InventorySyncService implements OnModuleInit {
 
     const selectedBranch =
       preferredBranch ??
-      this.selectDefaultCheckoutBranch(activeBranches, items, bySlug);
+      this.selectDefaultCheckoutBranch(
+        activeBranches,
+        items,
+        bySlug,
+        fulfillmentType,
+      );
 
     this.assertBranchHasStockForItems(selectedBranch, items, bySlug);
 
@@ -780,6 +937,9 @@ export class InventorySyncService implements OnModuleInit {
     ) {
       const liveRes = await this.alegraService.getItemById(event.alegraItemId);
       if (liveRes.ok && liveRes.item) {
+        const syncedOnlineOccupied = await this.countSyncedEventSeats(
+          event.slug,
+        );
         await reconcileEventOrCourseFromAlegraItem({
           entityType: InventoryEntityType.EVENT,
           doc: event,
@@ -787,6 +947,7 @@ export class InventorySyncService implements OnModuleInit {
           recordMovement: (m) => this.operationsService.recordMovement(m),
           referenceType: InventoryReferenceType.EVENT_REGISTRATION,
           referenceId: `LIVE-EVT-${event.slug}`,
+          syncedOnlineOccupied,
         });
         await invalidateAllEventCaches(this.kvCache, event.slug);
       } else if (config.strictFailClosedOnAlegraError) {
@@ -829,6 +990,9 @@ export class InventorySyncService implements OnModuleInit {
     ) {
       const liveRes = await this.alegraService.getItemById(course.alegraItemId);
       if (liveRes.ok && liveRes.item) {
+        const syncedOnlineOccupied = await this.countSyncedCourseSeats(
+          course.slug,
+        );
         await reconcileEventOrCourseFromAlegraItem({
           entityType: InventoryEntityType.COURSE,
           doc: course,
@@ -836,6 +1000,7 @@ export class InventorySyncService implements OnModuleInit {
           recordMovement: (m) => this.operationsService.recordMovement(m),
           referenceType: InventoryReferenceType.COURSE_ENROLLMENT,
           referenceId: `LIVE-CRS-${course.slug}`,
+          syncedOnlineOccupied,
         });
         await invalidateAllCourseCaches(this.kvCache, course.slug);
       } else if (config.strictFailClosedOnAlegraError) {
@@ -990,6 +1155,9 @@ export class InventorySyncService implements OnModuleInit {
             : undefined) ?? itemsByRef.get(refKey);
         if (!matched) return 0;
 
+        const syncedOnlineOccupied = await this.countSyncedEventSeats(
+          event.slug,
+        );
         const res = await reconcileEventOrCourseFromAlegraItem({
           entityType: InventoryEntityType.EVENT,
           doc: event,
@@ -997,6 +1165,7 @@ export class InventorySyncService implements OnModuleInit {
           recordMovement: (m) => this.operationsService.recordMovement(m),
           referenceType: InventoryReferenceType.CRON_RECONCILE,
           referenceId: refId,
+          syncedOnlineOccupied,
         });
         return res.changed ? 1 : 0;
       }),
@@ -1023,6 +1192,9 @@ export class InventorySyncService implements OnModuleInit {
             : undefined) ?? itemsByRef.get(refKey);
         if (!matched) return 0;
 
+        const syncedOnlineOccupied = await this.countSyncedCourseSeats(
+          course.slug,
+        );
         const res = await reconcileEventOrCourseFromAlegraItem({
           entityType: InventoryEntityType.COURSE,
           doc: course,
@@ -1030,6 +1202,7 @@ export class InventorySyncService implements OnModuleInit {
           recordMovement: (m) => this.operationsService.recordMovement(m),
           referenceType: InventoryReferenceType.CRON_RECONCILE,
           referenceId: refId,
+          syncedOnlineOccupied,
         });
         return res.changed ? 1 : 0;
       }),
@@ -1080,7 +1253,7 @@ export class InventorySyncService implements OnModuleInit {
    * FULL BIDIRECTIONAL RECONCILIATION (Cron every 2 min + manual trigger).
    * Works even on Alegra plans where /webhooks/subscriptions returns 403!
    */
-  async reconcileAllFromAlegra(triggerSource = "manual") {
+  async reconcileAllFromAlegra(triggerSource = "manual", actorId = "") {
     const startedAt = Date.now();
     const config = await this.getSyncConfig();
     if (!config.syncEnabled || !this.alegraService.isAlegraEnabled()) {
@@ -1092,89 +1265,150 @@ export class InventorySyncService implements OnModuleInit {
       };
     }
 
-    const warehouseSync = await this.branchesService.syncWarehousesFromAlegra();
-    const [branches, alegraItems, products, events, courses, pendingAll] =
-      await Promise.all([
-        this.branchesService.listBranches(true),
-        this.alegraService.listAllItems(),
-        this.productModel.find({ status: { $ne: ProductStatus.DISCONTINUED } }),
-        this.eventModel.find({
-          status: { $in: [EventStatus.PUBLISHED, EventStatus.DRAFT] },
-        }),
-        this.courseModel.find({
-          status: { $in: [CourseStatus.PUBLISHED, CourseStatus.DRAFT] },
-        }),
-        aggregatePendingOnlineReservations(this.orderModel),
-      ]);
-
-    const { itemsById, itemsByRef } = this.buildAlegraItemIndex(alegraItems);
-    const refId = `SYNC-${triggerSource}-${Date.now()}`;
-
-    const [productsUpdated, eventsUpdated, coursesUpdated] = await Promise.all([
-      this.reconcileProductsBatch(
-        products,
-        itemsById,
-        itemsByRef,
-        branches,
-        pendingAll,
-        refId,
-      ),
-      this.reconcileEventsBatch(events, itemsById, itemsByRef, refId),
-      this.reconcileCoursesBatch(courses, itemsById, itemsByRef, refId),
-    ]);
-
-    const posInvoicesDetected = config.posSalesPollingEnabled
-      ? await this.pollExternalPosSales(branches, products, events, courses)
-      : 0;
-
-    if (productsUpdated > 0) await invalidateAllShopCaches(this.kvCache);
-    if (eventsUpdated > 0) await invalidateAllEventCaches(this.kvCache);
-    if (coursesUpdated > 0) await invalidateAllCourseCaches(this.kvCache);
-
-    const summary = {
-      triggerSource,
-      warehousesSynced: warehouseSync.synced,
-      alegraItemsScanned: alegraItems.length,
-      productsUpdated,
-      eventsUpdated,
-      coursesUpdated,
-      posInvoicesDetected,
-      elapsedMs: Date.now() - startedAt,
-    };
-
-    await this.configModel.updateOne(
-      { _id: config._id },
-      {
-        $set: {
-          lastFullSyncAt: new Date(),
-          lastPosInvoicePollAt: new Date(),
-          lastFullSyncStatus: SyncRunStatus.OK,
-          lastFullSyncSummary: summary,
+    // Acquire atomic MongoDB single-flight lease so concurrent cron/webhook/manual runs
+    // cannot stampede Alegra's 150 req/min rate limit or race product reconciliations.
+    const now = new Date();
+    const leaseUntil = new Date(now.getTime() + RECONCILE_LOCK_TTL_MS);
+    const hasLockFn = typeof this.configModel.findOneAndUpdate === "function";
+    if (hasLockFn) {
+      const acquired = await this.configModel.findOneAndUpdate(
+        {
+          _id: config._id,
+          $or: [
+            { reconcileLockUntil: null },
+            { reconcileLockUntil: { $exists: false } },
+            { reconcileLockUntil: { $lt: now } },
+          ],
         },
-      },
-    );
+        { $set: { reconcileLockUntil: leaseUntil } },
+        { new: true },
+      );
+      if (!acquired) {
+        return {
+          skipped: true,
+          reason: "Reconciliation already in progress",
+        };
+      }
+    }
 
-    this.logger.log(
-      `Alegra inventory sync completed (${sanitizeForLog(triggerSource)}): products=${productsUpdated} events=${eventsUpdated} courses=${coursesUpdated} posMovements=${posInvoicesDetected} (${summary.elapsedMs}ms)`,
-    );
-    return summary;
+    try {
+      const warehouseSync =
+        await this.branchesService.syncWarehousesFromAlegra();
+      const [branches, alegraItems, products, events, courses, pendingAll] =
+        await Promise.all([
+          this.branchesService.listBranches(true),
+          this.alegraService.listAllItems(),
+          this.productModel
+            .find({ status: { $ne: ProductStatus.DISCONTINUED } })
+            .limit(1000),
+          this.eventModel
+            .find({
+              status: { $in: [EventStatus.PUBLISHED, EventStatus.DRAFT] },
+            })
+            .limit(500),
+          this.courseModel
+            .find({
+              status: { $in: [CourseStatus.PUBLISHED, CourseStatus.DRAFT] },
+            })
+            .limit(500),
+          aggregatePendingOnlineReservations(this.orderModel),
+        ]);
+
+      const { itemsById, itemsByRef } = this.buildAlegraItemIndex(alegraItems);
+      const refId = `SYNC-${triggerSource}-${Date.now()}`;
+
+      const [productsUpdated, eventsUpdated, coursesUpdated] =
+        await Promise.all([
+          this.reconcileProductsBatch(
+            products,
+            itemsById,
+            itemsByRef,
+            branches,
+            pendingAll,
+            refId,
+          ),
+          this.reconcileEventsBatch(events, itemsById, itemsByRef, refId),
+          this.reconcileCoursesBatch(courses, itemsById, itemsByRef, refId),
+        ]);
+
+      const posInvoicesDetected = config.posSalesPollingEnabled
+        ? await this.pollExternalPosSales(branches, products, events, courses)
+        : 0;
+
+      if (productsUpdated > 0) await invalidateAllShopCaches(this.kvCache);
+      if (eventsUpdated > 0) await invalidateAllEventCaches(this.kvCache);
+      if (coursesUpdated > 0) await invalidateAllCourseCaches(this.kvCache);
+
+      const summary = {
+        triggerSource,
+        warehousesSynced: warehouseSync.synced,
+        alegraItemsScanned: alegraItems.length,
+        productsUpdated,
+        eventsUpdated,
+        coursesUpdated,
+        posInvoicesDetected,
+        elapsedMs: Date.now() - startedAt,
+      };
+
+      await this.configModel.updateOne(
+        { _id: config._id },
+        {
+          $set: {
+            lastFullSyncAt: new Date(),
+            lastPosInvoicePollAt: new Date(),
+            lastFullSyncStatus: SyncRunStatus.OK,
+            lastFullSyncSummary: summary,
+          },
+        },
+      );
+
+      if (actorId) {
+        this.emitSyncAudit(
+          "INVENTORY_FULL_SYNC_TRIGGERED",
+          actorId,
+          "/api/admin/inventory/sync/full",
+          summary,
+        );
+      }
+
+      this.logger.log(
+        `Alegra inventory sync completed (${sanitizeForLog(triggerSource)}): products=${productsUpdated} events=${eventsUpdated} courses=${coursesUpdated} posMovements=${posInvoicesDetected} (${summary.elapsedMs}ms)`,
+      );
+      return summary;
+    } finally {
+      if (hasLockFn) {
+        await this.configModel
+          .updateOne({ _id: config._id }, { $set: { reconcileLockUntil: null } })
+          .catch(() => {});
+      }
+    }
   }
 
   private extractAffectedWebhookItemIds(
     payload: AlegraWebhookPayload,
   ): Set<string> {
     const affectedItemIds = new Set<string>();
-    if (payload.message?.item?.id) {
-      affectedItemIds.add(String(payload.message.item.id));
-    }
+    const addIfValid = (rawId: unknown) => {
+      if (affectedItemIds.size >= MAX_WEBHOOK_ITEM_IDS) return;
+      if (rawId === null || rawId === undefined) return;
+      const candidate = String(rawId).trim();
+      if (isValidAlegraId(candidate)) {
+        affectedItemIds.add(candidate);
+      }
+    };
+    addIfValid(payload.message?.item?.id);
     const lineGroups = [
       payload.message?.invoice?.items ?? [],
       payload.message?.inventoryAdjustment?.items ?? [],
       payload.message?.warehouseTransfer?.items ?? [],
     ];
     for (const lines of lineGroups) {
+      if (!Array.isArray(lines)) continue;
       for (const line of lines) {
-        if (line?.id) affectedItemIds.add(String(line.id));
+        addIfValid(line?.id);
+        if (affectedItemIds.size >= MAX_WEBHOOK_ITEM_IDS) {
+          return affectedItemIds;
+        }
       }
     }
     return affectedItemIds;
@@ -1195,13 +1429,14 @@ export class InventorySyncService implements OnModuleInit {
 
     const liveRes = await this.alegraService.getItemById(itemId);
     if (!liveRes.ok || !liveRes.item) return;
+    const liveItem = liveRes.item;
 
     const tasks: Array<Promise<unknown>> = [];
     if (product) {
       tasks.push(
         reconcileSingleProductFromAlegraItem({
           product,
-          alegraItem: liveRes.item,
+          alegraItem: liveItem,
           branches,
           pendingReservations:
             pendingAll.get(product.slug) ?? new Map<string, number>(),
@@ -1213,26 +1448,36 @@ export class InventorySyncService implements OnModuleInit {
     }
     if (event) {
       tasks.push(
-        reconcileEventOrCourseFromAlegraItem({
-          entityType: InventoryEntityType.EVENT,
-          doc: event,
-          alegraItem: liveRes.item,
-          recordMovement: (m) => this.operationsService.recordMovement(m),
-          referenceType: InventoryReferenceType.ALEGRA_INVOICE,
-          referenceId: refId,
-        }).then(() => invalidateAllEventCaches(this.kvCache, event.slug)),
+        this.countSyncedEventSeats(event.slug)
+          .then((syncedOnlineOccupied) =>
+            reconcileEventOrCourseFromAlegraItem({
+              entityType: InventoryEntityType.EVENT,
+              doc: event,
+              alegraItem: liveItem,
+              recordMovement: (m) => this.operationsService.recordMovement(m),
+              referenceType: InventoryReferenceType.ALEGRA_INVOICE,
+              referenceId: refId,
+              syncedOnlineOccupied,
+            }),
+          )
+          .then(() => invalidateAllEventCaches(this.kvCache, event.slug)),
       );
     }
     if (course) {
       tasks.push(
-        reconcileEventOrCourseFromAlegraItem({
-          entityType: InventoryEntityType.COURSE,
-          doc: course,
-          alegraItem: liveRes.item,
-          recordMovement: (m) => this.operationsService.recordMovement(m),
-          referenceType: InventoryReferenceType.ALEGRA_INVOICE,
-          referenceId: refId,
-        }).then(() => invalidateAllCourseCaches(this.kvCache, course.slug)),
+        this.countSyncedCourseSeats(course.slug)
+          .then((syncedOnlineOccupied) =>
+            reconcileEventOrCourseFromAlegraItem({
+              entityType: InventoryEntityType.COURSE,
+              doc: course,
+              alegraItem: liveItem,
+              recordMovement: (m) => this.operationsService.recordMovement(m),
+              referenceType: InventoryReferenceType.ALEGRA_INVOICE,
+              referenceId: refId,
+              syncedOnlineOccupied,
+            }),
+          )
+          .then(() => invalidateAllCourseCaches(this.kvCache, course.slug)),
       );
     }
     await Promise.all(tasks);
@@ -1245,11 +1490,16 @@ export class InventorySyncService implements OnModuleInit {
   async handleAlegraWebhookInventoryEvent(
     payload: AlegraWebhookPayload,
   ): Promise<void> {
+    const config = await this.getSyncConfig();
+    if (!config.syncEnabled || !this.alegraService.isAlegraEnabled()) {
+      return;
+    }
+
     const affectedItemIds = this.extractAffectedWebhookItemIds(payload);
 
     if (affectedItemIds.size === 0) {
       if (payload.subject?.toLowerCase().includes("invoice")) {
-        // Invoice payload without line items (e.g., POS webhook summary) -> trigger full fast reconcile
+        // Invoice payload without line items (e.g., POS webhook summary) -> trigger single-flight reconcile
         await this.reconcileAllFromAlegra("webhook-invoice");
       }
       return;
@@ -1261,10 +1511,9 @@ export class InventorySyncService implements OnModuleInit {
     ]);
     const refId = `WEBHOOK-${payload.subject ?? "event"}-${Date.now()}`;
 
-    await Promise.all(
-      Array.from(affectedItemIds).map((itemId) =>
-        this.reconcileWebhookItemId(itemId, branches, pendingAll, refId),
-      ),
-    );
+    // Process webhook items sequentially to protect Alegra's 150 req/min rate limit.
+    for (const itemId of affectedItemIds) {
+      await this.reconcileWebhookItemId(itemId, branches, pendingAll, refId);
+    }
   }
 }

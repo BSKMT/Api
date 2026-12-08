@@ -17,7 +17,11 @@ export async function executeCancelRegistration(
   userId: string,
   eventSlug: string,
   logger: Logger,
-): Promise<{ message: string }> {
+): Promise<{
+  message: string;
+  hadAlegraStockSynced: boolean;
+  seatCount: number;
+}> {
   // AUD-H03: Block cancellation once the event has started or completed.
   const event = await eventModel
     .findOne({ slug: eventSlug })
@@ -34,19 +38,26 @@ export async function executeCancelRegistration(
     }
   }
 
-  // AUD-H03: Atomically require attendanceConfirmed !== true so attended tickets cannot be cancelled.
-  const registration = await eventRegistrationModel.findOneAndUpdate(
+  // AUD-H03 / B-05: Atomically cancel and clear alegraStockSynced returning the pre-update
+  // snapshot so Alegra "in" adjustment runs at most once, strictly if stock was deducted.
+  const prior = await eventRegistrationModel.findOneAndUpdate(
     {
       userId,
       eventSlug,
       status: { $ne: "CANCELLED" },
       attendanceConfirmed: { $ne: true },
     },
-    { $set: { status: "CANCELLED", confirmedAt: null } },
-    { new: true },
+    {
+      $set: {
+        status: "CANCELLED",
+        confirmedAt: null,
+        alegraStockSynced: false,
+      },
+    },
+    { new: false },
   );
 
-  if (!registration) {
+  if (!prior) {
     const exists = await eventRegistrationModel
       .findOne({ userId, eventSlug })
       .select("status attendanceConfirmed")
@@ -62,7 +73,7 @@ export async function executeCancelRegistration(
     throw new BadRequestException("El registro ya está cancelado");
   }
 
-  const seatsToRelease = Math.max(1, registration.seatCount ?? 1);
+  const seatsToRelease = Math.max(1, prior.seatCount ?? 1);
   await eventModel.findOneAndUpdate(
     { slug: eventSlug, registeredCount: { $gte: seatsToRelease } },
     { $inc: { registeredCount: -seatsToRelease } },
@@ -70,9 +81,9 @@ export async function executeCancelRegistration(
 
   logger.log(`Registration cancelled: user=${userId} event=${eventSlug}`);
 
-  if (registration.paymentConfirmed && registration.transactionReference) {
+  if (prior.paymentConfirmed && prior.transactionReference) {
     logger.warn(
-      `REFUND DUE — paid event registration cancelled: user=${userId} event=${eventSlug} ref=${registration.transactionReference}`,
+      `REFUND DUE — paid event registration cancelled: user=${userId} event=${eventSlug} ref=${prior.transactionReference}`,
     );
     try {
       await notificationsService.create({
@@ -84,7 +95,7 @@ export async function executeCancelRegistration(
         priority: NotificationPriority.HIGH,
         metadata: {
           event: eventSlug,
-          transactionReference: registration.transactionReference,
+          transactionReference: prior.transactionReference,
           refundPending: true,
         },
       });
@@ -93,7 +104,11 @@ export async function executeCancelRegistration(
     }
   }
 
-  return { message: "Registro cancelado exitosamente" };
+  return {
+    message: "Registro cancelado exitosamente",
+    hadAlegraStockSynced: Boolean(prior.alegraStockSynced),
+    seatCount: seatsToRelease,
+  };
 }
 
 export async function executeSweepStaleRegistrations(

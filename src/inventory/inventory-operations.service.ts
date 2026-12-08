@@ -1,8 +1,11 @@
+import { randomUUID } from "node:crypto";
 import {
+  BadGatewayException,
   BadRequestException,
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
@@ -43,6 +46,10 @@ import {
 } from "./inventory-stock.helpers";
 import { parsePositiveInt } from "../common/utils/pagination.util";
 import { ensureString } from "../common/utils/sanitize-query.util";
+import {
+  AuditSeverity,
+  SecurityAuditService,
+} from "../common/audit/security-audit.service";
 
 export interface RecordMovementInput {
   entityType: InventoryEntityType;
@@ -85,12 +92,36 @@ export class InventoryOperationsService {
     private readonly courseModel: Model<CourseDocument>,
     private readonly alegraService: AlegraService,
     private readonly kvCache: KvCacheService,
+    @Optional() private readonly securityAudit?: SecurityAuditService,
   ) {}
+
+  private emitOperationAudit(
+    eventType: string,
+    actorId: string,
+    path: string,
+    details: Record<string, unknown>,
+  ): void {
+    void this.securityAudit?.recordEvent({
+      requestId: randomUUID(),
+      eventType,
+      severity: AuditSeverity.INFO,
+      clientIp: "inventory-ops",
+      method: "POST",
+      path,
+      statusCode: 200,
+      userId: actorId || null,
+      details,
+    });
+  }
 
   async recordMovement(
     input: RecordMovementInput,
   ): Promise<InventoryMovementDocument | null> {
     try {
+      const safeActorName =
+        input.actorName && input.actorName.includes("@")
+          ? `staff:${(input.actorId ?? "").slice(-6) || "system"}`
+          : (input.actorName ?? null);
       return await this.movementModel.create({
         entityType: input.entityType,
         entitySlug: input.entitySlug,
@@ -112,7 +143,7 @@ export class InventoryOperationsService {
         alegraDocumentId: input.alegraDocumentId ?? null,
         notes: input.notes ?? null,
         actorId: input.actorId ?? null,
-        actorName: input.actorName ?? null,
+        actorName: safeActorName,
       });
     } catch (err: unknown) {
       if (
@@ -123,7 +154,7 @@ export class InventoryOperationsService {
       ) {
         return null;
       }
-      this.logger.warn(
+      this.logger.error(
         `Failed to record inventory movement: ${err instanceof Error ? err.message : String(err)}`,
       );
       return null;
@@ -148,6 +179,11 @@ export class InventoryOperationsService {
       const found = await this.branchModel.findById(branchId).lean();
       if (!found) {
         throw new NotFoundException("Sucursal no encontrada");
+      }
+      if (found.status !== BranchStatus.ACTIVE) {
+        throw new BadRequestException(
+          "No se pueden registrar movimientos sobre una sucursal inactiva.",
+        );
       }
       return found;
     }
@@ -294,10 +330,9 @@ export class InventoryOperationsService {
     if (!branchStocks || branchStocks.length === 0) {
       return Math.max(0, fallbackStock);
     }
+    // Fail-closed: only branches explicitly enabled for online fulfillment contribute.
     const onlineBranchIds = await this.getOnlineBranchIds();
-    const allowedOnlineIds =
-      onlineBranchIds.size > 0 ? onlineBranchIds : undefined;
-    return computeOnlineSellableStock(branchStocks, allowedOnlineIds);
+    return computeOnlineSellableStock(branchStocks, onlineBranchIds);
   }
 
   private async adjustProductStock(
@@ -326,6 +361,17 @@ export class InventoryOperationsService {
         quantity: dto.quantity,
       });
 
+    if (
+      dto.syncToAlegra !== false &&
+      product.alegraItemId &&
+      this.alegraService.isAlegraEnabled() &&
+      !alegraSynced
+    ) {
+      throw new BadGatewayException(
+        `No se pudo sincronizar el ajuste con Alegra POS (${alegraError ?? "ALEGRA_ERROR"}). El stock local se mantuvo intacto para evitar desincronización.`,
+      );
+    }
+
     product.branchStocks = branchStocks;
     product.stock = await this.computeNextOnlineStock(
       branchStocks,
@@ -336,6 +382,21 @@ export class InventoryOperationsService {
       product.alegraLastSyncError = null;
     }
     await product.save();
+
+    this.emitOperationAudit(
+      "INVENTORY_STOCK_ADJUSTED",
+      actorId,
+      "/api/admin/inventory/adjustments",
+      {
+        entityType: InventoryEntityType.PRODUCT,
+        entitySlug: product.slug,
+        branchId: branch ? String(branch._id) : null,
+        delta,
+        previousStock: previousBranchStock,
+        newStock: nextBranchStock,
+        alegraSynced,
+      },
+    );
 
     await this.recordMovement({
       entityType: InventoryEntityType.PRODUCT,
@@ -429,12 +490,37 @@ export class InventoryOperationsService {
       }
     }
 
+    if (
+      dto.syncToAlegra !== false &&
+      event.alegraItemId &&
+      this.alegraService.isAlegraEnabled() &&
+      !alegraSynced
+    ) {
+      throw new BadGatewayException(
+        `No se pudo sincronizar el ajuste de aforo con Alegra POS (${alegraError ?? "ALEGRA_ERROR"}). El aforo local no fue alterado.`,
+      );
+    }
+
     event.maxCapacity = nextCap;
     if (alegraSynced) {
       event.alegraLastSyncedAt = new Date();
       event.alegraLastSyncError = null;
     }
     await event.save();
+
+    this.emitOperationAudit(
+      "INVENTORY_CAPACITY_ADJUSTED",
+      actorId,
+      "/api/admin/inventory/adjustments",
+      {
+        entityType: InventoryEntityType.EVENT,
+        entitySlug: event.slug,
+        delta,
+        previousCap,
+        nextCap,
+        alegraSynced,
+      },
+    );
 
     await this.recordMovement({
       entityType: InventoryEntityType.EVENT,
@@ -526,12 +612,37 @@ export class InventoryOperationsService {
       }
     }
 
+    if (
+      dto.syncToAlegra !== false &&
+      course.alegraItemId &&
+      this.alegraService.isAlegraEnabled() &&
+      !alegraSynced
+    ) {
+      throw new BadGatewayException(
+        `No se pudo sincronizar el ajuste de cupos con Alegra POS (${alegraError ?? "ALEGRA_ERROR"}). El cupo local no fue alterado.`,
+      );
+    }
+
     course.maxCapacity = nextCap;
     if (alegraSynced) {
       course.alegraLastSyncedAt = new Date();
       course.alegraLastSyncError = null;
     }
     await course.save();
+
+    this.emitOperationAudit(
+      "INVENTORY_CAPACITY_ADJUSTED",
+      actorId,
+      "/api/admin/inventory/adjustments",
+      {
+        entityType: InventoryEntityType.COURSE,
+        entitySlug: course.slug,
+        delta,
+        previousCap,
+        nextCap,
+        alegraSynced,
+      },
+    );
 
     await this.recordMovement({
       entityType: InventoryEntityType.COURSE,
@@ -710,6 +821,14 @@ export class InventoryOperationsService {
     if (!destBranch) {
       throw new NotFoundException("Sucursal de destino no encontrada");
     }
+    if (
+      originBranch.status !== BranchStatus.ACTIVE ||
+      destBranch.status !== BranchStatus.ACTIVE
+    ) {
+      throw new BadRequestException(
+        "Solo se permiten traslados entre sucursales activas.",
+      );
+    }
 
     const transferState = this.applyTransferBranchStocks(
       product,
@@ -721,6 +840,19 @@ export class InventoryOperationsService {
     const { alegraSynced, alegraTransferId, alegraError } =
       await this.syncTransferWithAlegra(dto, product, originBranch, destBranch);
 
+    if (
+      dto.syncToAlegra !== false &&
+      product.alegraItemId &&
+      originBranch.alegraWarehouseId &&
+      destBranch.alegraWarehouseId &&
+      this.alegraService.isAlegraEnabled() &&
+      !alegraSynced
+    ) {
+      throw new BadGatewayException(
+        `No se pudo registrar el traslado en Alegra POS (${alegraError ?? "ALEGRA_ERROR"}). El inventario local se mantuvo intacto.`,
+      );
+    }
+
     product.branchStocks = transferState.branchStocks;
     product.stock = await this.computeNextOnlineStock(
       transferState.branchStocks,
@@ -731,6 +863,19 @@ export class InventoryOperationsService {
       product.alegraLastSyncError = null;
     }
     await product.save();
+
+    this.emitOperationAudit(
+      "INVENTORY_STOCK_TRANSFERRED",
+      actorId,
+      "/api/admin/inventory/transfers",
+      {
+        productSlug: product.slug,
+        originBranchId: transferState.originIdStr,
+        destinationBranchId: transferState.destIdStr,
+        quantity: dto.quantity,
+        alegraSynced,
+      },
+    );
 
     const refId = alegraTransferId ?? `TRF-${Date.now()}`;
     const referenceType = alegraSynced
@@ -800,18 +945,25 @@ export class InventoryOperationsService {
 
   async getOverview(branchId?: string) {
     const [branches, products, events, courses] = await Promise.all([
-      this.branchModel.find().sort({ isDefault: -1, createdAt: 1 }).lean(),
+      this.branchModel
+        .find()
+        .sort({ isDefault: -1, createdAt: 1 })
+        .limit(100)
+        .lean(),
       this.productModel
         .find({ status: { $ne: ProductStatus.DISCONTINUED } })
         .sort({ stock: 1, name: 1 })
+        .limit(500)
         .lean(),
       this.eventModel
         .find({ status: { $in: [EventStatus.PUBLISHED, EventStatus.DRAFT] } })
         .sort({ date: 1 })
+        .limit(300)
         .lean(),
       this.courseModel
         .find({ status: { $in: [CourseStatus.PUBLISHED, CourseStatus.DRAFT] } })
         .sort({ createdAt: -1 })
+        .limit(300)
         .lean(),
     ]);
 
@@ -940,8 +1092,10 @@ export class InventoryOperationsService {
 
   async findByBarcodeOrSku(code: string) {
     const clean = code.trim();
-    if (!clean) {
-      throw new BadRequestException("Código de barras o SKU requerido");
+    if (!clean || clean.length > 64) {
+      throw new BadRequestException(
+        "Código de barras o SKU inválido (longitud permitida: 1 a 64 caracteres)",
+      );
     }
     const product = await this.productModel
       .findOne({
@@ -950,7 +1104,7 @@ export class InventoryOperationsService {
       .lean();
     if (!product) {
       throw new NotFoundException(
-        `No se encontró ningún producto con código "${clean}"`,
+        "No se encontró ningún producto con ese código de barras o SKU",
       );
     }
     return product;

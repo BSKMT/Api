@@ -81,7 +81,8 @@ export function checkAdminModulePermissions(
     (requiredPerm === "arpha" && permissions.includes("events")) ||
     (requiredPerm === "inventory" &&
       (permissions.includes("store") ||
-        (cleanPath.includes("/config") && permissions.includes("config"))));
+        (cleanPath === "/api/admin/inventory/config" &&
+          permissions.includes("config"))));
 
   if (!hasPerm) {
     throw new ForbiddenException(
@@ -155,7 +156,7 @@ export class RolesGuard implements CanActivate {
       );
     }
 
-    if (userRole === Role.ADMIN) {
+    if (userRole === Role.ADMIN || userRole === Role.EVENT_MANAGER) {
       this.validateAdminAccess(
         user.adminPermissions,
         request.originalUrl || request.url || "",

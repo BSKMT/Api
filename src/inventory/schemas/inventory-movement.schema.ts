@@ -124,3 +124,35 @@ InventoryMovementSchema.index(
   { idempotencyKey: 1 },
   { unique: true, sparse: true },
 );
+
+const IMMUTABLE_MOVEMENT_ERROR =
+  "Violación de integridad: el kardex de movimientos de inventario es inmutable (NIST CSF 2.0 RS.AN-06).";
+
+// RS.AN-06: Enforce append-only immutability on the inventory ledger.
+InventoryMovementSchema.pre("save", function () {
+  if (!this.isNew) {
+    throw new Error(IMMUTABLE_MOVEMENT_ERROR);
+  }
+});
+
+InventoryMovementSchema.pre(
+  ["updateOne", "deleteOne"],
+  { document: true, query: true },
+  function () {
+    throw new Error(IMMUTABLE_MOVEMENT_ERROR);
+  },
+);
+
+InventoryMovementSchema.pre(
+  [
+    "updateMany",
+    "findOneAndUpdate",
+    "deleteMany",
+    "findOneAndDelete",
+    "findOneAndReplace",
+    "replaceOne",
+  ],
+  function () {
+    throw new Error(IMMUTABLE_MOVEMENT_ERROR);
+  },
+);

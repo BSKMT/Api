@@ -29,14 +29,16 @@ export function buildAlegraReference(
     : `${prefix}${clean}`.slice(0, 45);
 }
 
+const MAX_ALEGRA_QUANTITY = 1_000_000;
+
 export function parseAlegraQuantity(raw: unknown): number {
   if (typeof raw === "number" && Number.isFinite(raw)) {
-    return Math.max(0, Math.floor(raw));
+    return Math.min(MAX_ALEGRA_QUANTITY, Math.max(0, Math.floor(raw)));
   }
   if (typeof raw === "string") {
     const parsed = Number.parseFloat(raw);
     if (Number.isFinite(parsed)) {
-      return Math.max(0, Math.floor(parsed));
+      return Math.min(MAX_ALEGRA_QUANTITY, Math.max(0, Math.floor(parsed)));
     }
   }
   return 0;
@@ -161,5 +163,5 @@ export async function invalidateBranchesCache(
   kvCache?: KvCacheService,
 ): Promise<void> {
   if (!kvCache) return;
-  await kvCache.delete("branches:public").catch(() => {});
+  await kvCache.delete("branches:public").catch(() => { });
 }

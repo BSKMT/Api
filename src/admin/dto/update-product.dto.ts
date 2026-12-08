@@ -16,6 +16,8 @@ import { ProductStatus } from "../../shop/schemas/product.schema";
 
 export class UpdateProductDto {
   @IsString()
+  @MinLength(2)
+  @MaxLength(120)
   @Matches(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
   @IsOptional()
   slug?: string;
@@ -27,18 +29,22 @@ export class UpdateProductDto {
   name?: string;
 
   @IsString()
+  @MaxLength(100)
   @IsOptional()
   collectionName?: string;
 
   @IsString()
+  @MaxLength(100)
   @IsOptional()
   collection?: string;
 
   @IsString()
+  @MaxLength(5000)
   @IsOptional()
   description?: string;
 
   @IsUrl({ protocols: ["https"], require_protocol: true })
+  @MaxLength(500)
   @IsOptional()
   image?: string;
 
@@ -106,6 +112,7 @@ export class UpdateProductDto {
 
   @IsString()
   @MaxLength(64)
+  @Matches(/^[A-Za-z0-9_-]{1,64}$/)
   @IsOptional()
   alegraItemId?: string;
 

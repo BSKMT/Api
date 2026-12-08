@@ -11,6 +11,7 @@ import {
 } from "@nestjs/common";
 import type { Request } from "express";
 import { ConfigService } from "@nestjs/config";
+import { Throttle } from "@nestjs/throttler";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { Public } from "../../common/decorators";
 import type { EnvironmentConfig } from "../../config/config.interface";
@@ -38,6 +39,12 @@ export class InventoryCronController {
   ) {}
 
   @Public()
+  @Throttle({
+    default: { ttl: 60000, limit: 10 },
+    short: { ttl: 1000, limit: 2 },
+    medium: { ttl: 10000, limit: 4 },
+    long: { ttl: 60000, limit: 10 },
+  })
   @All("alegra-inventory-sync")
   @HttpCode(HttpStatus.OK)
   async runAlegraInventorySync(

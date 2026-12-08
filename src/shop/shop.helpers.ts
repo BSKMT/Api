@@ -91,12 +91,21 @@ export async function rollbackStock(
     items.map(async (item) => {
       if (item.branchId) {
         const res = await productModel.updateOne(
-          { slug: item.productSlug, "branchStocks.branchId": item.branchId },
+          {
+            slug: item.productSlug,
+            branchStocks: {
+              $elemMatch: {
+                branchId: item.branchId,
+                reserved: { $gte: item.quantity },
+              },
+            },
+          },
           {
             $inc: {
               stock: item.quantity,
               "branchStocks.$.reserved": -item.quantity,
               "branchStocks.$.available": item.quantity,
+              __v: 1,
             },
           },
         );
@@ -104,7 +113,7 @@ export async function rollbackStock(
       }
       await productModel.updateOne(
         { slug: item.productSlug },
-        { $inc: { stock: item.quantity } },
+        { $inc: { stock: item.quantity, __v: 1 } },
       );
     }),
   );
@@ -139,6 +148,7 @@ export async function processOrderItems(
               stock: -item.quantity,
               "branchStocks.$.reserved": item.quantity,
               "branchStocks.$.available": -item.quantity,
+              __v: 1,
             },
           },
           { new: true },
@@ -157,7 +167,7 @@ export async function processOrderItems(
               { branchStocks: { $size: 0 } },
             ],
           },
-          { $inc: { stock: -item.quantity } },
+          { $inc: { stock: -item.quantity, __v: 1 } },
           { new: true },
         );
         return { item, product: legacyProduct, branchReserved: false };
@@ -169,7 +179,7 @@ export async function processOrderItems(
           status: ProductStatus.PUBLISHED,
           stock: { $gte: item.quantity },
         },
-        { $inc: { stock: -item.quantity } },
+        { $inc: { stock: -item.quantity, __v: 1 } },
         { new: true },
       );
       return { item, product, branchReserved: false };
@@ -210,6 +220,11 @@ export async function processOrderItems(
     alegraWarehouseId?: string | null;
   }> = [];
 
+  const stockSnapshots = new Map<
+    string,
+    { previousStock: number; newStock: number }
+  >();
+
   try {
     for (const { item, product } of reservations) {
       if (!product) continue;
@@ -223,6 +238,15 @@ export async function processOrderItems(
       total += pricing.subtotal;
       publicTotal += pricing.publicSubtotal;
       memberDiscount += pricing.itemDiscount;
+
+      const branchEntry = branch?.branchId
+        ? product.branchStocks?.find((bs) => bs.branchId === branch.branchId)
+        : undefined;
+      const newStock = branchEntry ? branchEntry.available : product.stock;
+      stockSnapshots.set(product.slug, {
+        previousStock: newStock + item.quantity,
+        newStock,
+      });
 
       orderItems.push({
         productSlug: product.slug,
@@ -252,7 +276,7 @@ export async function processOrderItems(
     throw err;
   }
 
-  return { total, publicTotal, memberDiscount, orderItems };
+  return { total, publicTotal, memberDiscount, orderItems, stockSnapshots };
 }
 
 export async function restoreOrderStock(
@@ -261,17 +285,36 @@ export async function restoreOrderStock(
   logger: Logger,
   orderNumber: string,
   wasPaid = false,
-): Promise<void> {
+): Promise<Map<string, { previousStock: number; newStock: number }>> {
+  const snapshots = new Map<
+    string,
+    { previousStock: number; newStock: number }
+  >();
   await Promise.all(
     order.items.map(async (item) => {
       const targetBranchId = item.branchId ?? order.branchId ?? null;
       if (targetBranchId) {
-        const branchUpdate = wasPaid
+        const branchFilter: Record<string, unknown> = wasPaid
+          ? {
+              slug: item.productSlug,
+              "branchStocks.branchId": targetBranchId,
+            }
+          : {
+              slug: item.productSlug,
+              branchStocks: {
+                $elemMatch: {
+                  branchId: targetBranchId,
+                  reserved: { $gte: item.quantity },
+                },
+              },
+            };
+        const branchUpdate: Record<string, unknown> = wasPaid
           ? {
               $inc: {
                 stock: item.quantity,
                 "branchStocks.$.stock": item.quantity,
                 "branchStocks.$.available": item.quantity,
+                __v: 1,
               },
             }
           : {
@@ -279,24 +322,54 @@ export async function restoreOrderStock(
                 stock: item.quantity,
                 "branchStocks.$.reserved": -item.quantity,
                 "branchStocks.$.available": item.quantity,
+                __v: 1,
               },
             };
-        const branchResult = await productModel.updateOne(
-          { slug: item.productSlug, "branchStocks.branchId": targetBranchId },
-          branchUpdate,
-        );
-        if (branchResult.modifiedCount > 0) return;
+        const updated = await productModel
+          .findOneAndUpdate(branchFilter, branchUpdate, { new: true })
+          .lean();
+        if (updated) {
+          const entry = updated.branchStocks?.find(
+            (b) => b.branchId === targetBranchId,
+          );
+          const newStock = entry ? entry.available : updated.stock;
+          snapshots.set(item.productSlug, {
+            previousStock: Math.max(0, newStock - item.quantity),
+            newStock,
+          });
+          return;
+        }
+        // If unpaid reservation was already reset by reconciliation, avoid double-restoring
+        // branch stock or driving `reserved` negative.
+        if (!wasPaid) {
+          const hasBranchEntry = await productModel.exists({
+            slug: item.productSlug,
+            "branchStocks.branchId": targetBranchId,
+          });
+          if (hasBranchEntry) {
+            return;
+          }
+        }
       }
 
-      const restoreResult = await productModel.updateOne(
-        { slug: item.productSlug },
-        { $inc: { stock: item.quantity } },
-      );
-      if (restoreResult.modifiedCount === 0) {
+      const restoreResult = await productModel
+        .findOneAndUpdate(
+          { slug: item.productSlug },
+          { $inc: { stock: item.quantity, __v: 1 } },
+          { new: true },
+        )
+        .lean();
+      if (!restoreResult) {
         logger.error(
           `Stock restore failed for ${item.productSlug} (qty ${item.quantity}) on cancelled order ${orderNumber} — manual reconciliation needed`,
         );
+      } else {
+        snapshots.set(item.productSlug, {
+          previousStock: Math.max(0, restoreResult.stock - item.quantity),
+          newStock: restoreResult.stock,
+        });
       }
     }),
   );
+  return snapshots;
 }

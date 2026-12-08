@@ -7,20 +7,89 @@ import {
   HttpStatus,
   Headers,
   Logger,
+  Optional,
   UnauthorizedException,
   UseGuards,
 } from "@nestjs/common";
 import type { Request } from "express";
 import { Throttle } from "@nestjs/throttler";
 import { ConfigService } from "@nestjs/config";
+import {
+  ArrayMaxSize,
+  IsArray,
+  IsNumber,
+  IsObject,
+  IsOptional,
+  IsString,
+  MaxLength,
+  ValidateNested,
+} from "class-validator";
+import { Type } from "class-transformer";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { AlegraService } from "./alegra.service";
 import { Public } from "../common/decorators";
 import { InternalEdgeSecretGuard } from "../common/guards/internal-edge-secret.guard";
+import { KvCacheService } from "../kv/kv-cache.service";
+import { sanitizeForLog } from "../common/utils/log-redact.util";
 import type { AlegraWebhookPayload } from "./alegra.interfaces";
 import type { EnvironmentConfig } from "../config/config.interface";
 
 type RequestWithRawBody = Request & { rawBody?: Buffer };
+
+const DANGEROUS_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+class AlegraBatchMessageBodyDto {
+  @IsString()
+  @IsOptional()
+  @MaxLength(32)
+  source?: string;
+
+  @IsString()
+  @MaxLength(65_536)
+  rawBody!: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(256)
+  edgeHmac?: string;
+
+  @IsNumber()
+  @IsOptional()
+  enqueuedAt?: number;
+}
+
+class AlegraBatchMessageItemDto {
+  @IsString()
+  @IsOptional()
+  @MaxLength(128)
+  id?: string;
+
+  @IsObject()
+  @ValidateNested()
+  @Type(() => AlegraBatchMessageBodyDto)
+  body!: AlegraBatchMessageBodyDto;
+
+  @IsOptional()
+  timestamp?: unknown;
+}
+
+class AlegraWebhookBatchPayloadDto {
+  @IsArray()
+  @ArrayMaxSize(50)
+  @ValidateNested({ each: true })
+  @Type(() => AlegraBatchMessageItemDto)
+  batch!: AlegraBatchMessageItemDto[];
+}
+
+function safeParseAlegraJson(rawBody: string): AlegraWebhookPayload | null {
+  const parsed: unknown = JSON.parse(rawBody, (key, value: unknown) =>
+    DANGEROUS_JSON_KEYS.has(key) ? undefined : value,
+  );
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  return parsed as AlegraWebhookPayload;
+}
 
 function verifyConstantTimeToken(provided: string, expected: string): boolean {
   if (!provided || !expected) return false;
@@ -30,7 +99,7 @@ function verifyConstantTimeToken(provided: string, expected: string): boolean {
 }
 
 function verifyAlegraHmacSignature(
-  rawBody: Buffer | undefined,
+  rawBody: Buffer | string | undefined,
   signatureHeader: string | undefined,
   secret: string,
 ): boolean {
@@ -67,10 +136,29 @@ export class AlegraController {
   constructor(
     private readonly alegraService: AlegraService,
     private readonly configService: ConfigService<EnvironmentConfig>,
+    @Optional() private readonly kvCache?: KvCacheService,
   ) {}
 
+  private async isDuplicateWebhookEvent(rawContent: string): Promise<boolean> {
+    if (!this.kvCache || !rawContent) return false;
+    const digest = createHash("sha256")
+      .update(rawContent)
+      .digest("hex")
+      .slice(0, 32);
+    const key = `alegra:wh:dedup:${digest}`;
+    const seen = await this.kvCache.get<boolean>(key, true).catch(() => null);
+    if (seen) return true;
+    await this.kvCache.set(key, true, 300, true).catch(() => {});
+    return false;
+  }
+
   @Public()
-  @Throttle({ default: { ttl: 60000, limit: 60 } })
+  @Throttle({
+    default: { ttl: 60000, limit: 120 },
+    short: { ttl: 1000, limit: 20 },
+    medium: { ttl: 10000, limit: 60 },
+    long: { ttl: 60000, limit: 120 },
+  })
   @Post("webhook")
   @HttpCode(HttpStatus.OK)
   async handleWebhook(
@@ -121,38 +209,59 @@ export class AlegraController {
       return { received: true };
     }
 
-    await this.alegraService.handleWebhook(body as AlegraWebhookPayload);
+    const rawText = req?.rawBody?.toString("utf8") ?? JSON.stringify(body);
+    if (await this.isDuplicateWebhookEvent(rawText)) {
+      return { received: true, deduplicated: true };
+    }
+
+    const safePayload = safeParseAlegraJson(rawText);
+    if (safePayload) {
+      await this.alegraService.handleWebhook(safePayload);
+    }
 
     return { received: true };
   }
 
-  private parseWebhookBatchPayload(body?: {
-    rawBody?: string;
-    payload?: AlegraWebhookPayload;
-  }): AlegraWebhookPayload | null {
-    if (body?.payload) {
-      return body.payload;
-    }
-    if (typeof body?.rawBody === "string") {
-      return JSON.parse(body.rawBody) as AlegraWebhookPayload;
-    }
-    return null;
-  }
-
-  private async processWebhookBatchMessage(msg?: {
-    id?: string;
-    body?: { rawBody?: string; payload?: AlegraWebhookPayload };
-  }): Promise<string | null> {
+  private async processWebhookBatchMessage(
+    msg: AlegraBatchMessageItemDto,
+    configuredSecret: string,
+  ): Promise<string | null> {
     const msgId = typeof msg?.id === "string" ? msg.id : "";
+    const rawBody = msg?.body?.rawBody ?? "";
+    if (!rawBody) return null;
+
+    // Defense-in-depth: re-verify HMAC bound to ALEGRA_WEBHOOK_SECRET so INTERNAL_EDGE_SECRET
+    // alone cannot forge Alegra billing/inventory webhooks.
+    if (
+      !verifyAlegraHmacSignature(rawBody, msg?.body?.edgeHmac, configuredSecret)
+    ) {
+      this.logger.warn(
+        `Edge Alegra webhook batch item failed HMAC re-verification id=${sanitizeForLog(msgId)}`,
+      );
+      return null;
+    }
+
+    let parsed: AlegraWebhookPayload | null;
     try {
-      const parsed = this.parseWebhookBatchPayload(msg?.body);
-      if (parsed && typeof parsed === "object" && parsed.subject) {
-        await this.alegraService.handleWebhook(parsed);
-      }
+      parsed = safeParseAlegraJson(rawBody);
+    } catch {
+      this.logger.warn(
+        `Edge Alegra webhook batch item malformed JSON id=${sanitizeForLog(msgId)} — acknowledging to avoid poison pill`,
+      );
+      return null;
+    }
+
+    if (!parsed?.subject) return null;
+    if (await this.isDuplicateWebhookEvent(rawBody)) {
+      return null;
+    }
+
+    try {
+      await this.alegraService.handleWebhook(parsed, { rethrowOnError: true });
       return null;
     } catch (err: unknown) {
       this.logger.warn(
-        `Edge Alegra webhook batch item failed id=${msgId}: ${err instanceof Error ? err.message : String(err)}`,
+        `Edge Alegra webhook batch item failed id=${sanitizeForLog(msgId)}: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
       );
       return msgId || null;
     }
@@ -160,26 +269,43 @@ export class AlegraController {
 
   /**
    * POST /api/alegra/webhook/batch — Entrega en lote desde Cloudflare Edge Queue
-   * (`bskmt-webhooks-queue` con `source: "alegra"`), protegido por `x-edge-secret`.
+   * (`bskmt-webhooks-queue` con `source: "alegra"`), protegido por `x-edge-secret`
+   * más re-verificación HMAC ligada a `ALEGRA_WEBHOOK_SECRET`.
    */
   @Public()
   @UseGuards(InternalEdgeSecretGuard)
+  @Throttle({
+    default: { ttl: 60000, limit: 120 },
+    short: { ttl: 1000, limit: 20 },
+    medium: { ttl: 10000, limit: 60 },
+    long: { ttl: 60000, limit: 120 },
+  })
   @Post("webhook/batch")
   @HttpCode(HttpStatus.OK)
-  async handleWebhookBatch(
-    @Body()
-    payload: {
-      batch?: Array<{
-        id?: string;
-        body?: { rawBody?: string; payload?: AlegraWebhookPayload };
-      }>;
-    },
-  ) {
+  async handleWebhookBatch(@Body() payload: AlegraWebhookBatchPayloadDto) {
+    const configuredSecret = this.configService
+      .get<string>("ALEGRA_WEBHOOK_SECRET", { infer: true })
+      ?.trim();
+    if (!configuredSecret) {
+      this.logger.error(
+        "ALEGRA_WEBHOOK_SECRET no está configurado — rechazando lote Edge de Alegra.",
+      );
+      throw new UnauthorizedException("Alegra webhook secret not configured");
+    }
+
     const messages = Array.isArray(payload?.batch) ? payload.batch : [];
-    const results = await Promise.all(
-      messages.map((msg) => this.processWebhookBatchMessage(msg)),
-    );
-    const failedIds = results.filter((id): id is string => id !== null);
+    const failedIds: string[] = [];
+
+    // Process sequentially to avoid concurrent full reconciliations and Alegra 429 bursts.
+    for (const msg of messages) {
+      const failedId = await this.processWebhookBatchMessage(
+        msg,
+        configuredSecret,
+      );
+      if (failedId) {
+        failedIds.push(failedId);
+      }
+    }
 
     return { received: true, processed: messages.length, failedIds };
   }

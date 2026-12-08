@@ -12,7 +12,15 @@ import {
 import { Product, ProductSchema } from "../shop/schemas/product.schema";
 import { Order, OrderSchema } from "../shop/schemas/order.schema";
 import { Event, EventSchema } from "../events/schemas/event.schema";
+import {
+  EventRegistration,
+  EventRegistrationSchema,
+} from "../events/schemas/event-registration.schema";
 import { Course, CourseSchema } from "../events/schemas/course.schema";
+import {
+  CourseEnrollment,
+  CourseEnrollmentSchema,
+} from "../events/schemas/course-enrollment.schema";
 import { KvModule } from "../kv/kv.module";
 import { InventoryBranchesService } from "./inventory-branches.service";
 import { InventoryOperationsService } from "./inventory-operations.service";
@@ -33,7 +41,9 @@ import { InventoryCronController } from "./controllers/inventory-cron.controller
       { name: Product.name, schema: ProductSchema },
       { name: Order.name, schema: OrderSchema },
       { name: Event.name, schema: EventSchema },
+      { name: EventRegistration.name, schema: EventRegistrationSchema },
       { name: Course.name, schema: CourseSchema },
+      { name: CourseEnrollment.name, schema: CourseEnrollmentSchema },
     ]),
     KvModule,
   ],

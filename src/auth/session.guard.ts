@@ -37,6 +37,7 @@ interface SessionUserCache {
   role: string;
   subrol?: string | null;
   adminPermissions?: string[];
+  assignedBranchId?: string | null;
   isActive: boolean;
   accountDeletionRequested: boolean;
 }
@@ -99,6 +100,7 @@ export class SessionGuard {
       role: mongooseUser.role,
       subrol: mongooseUser.subrol ?? null,
       adminPermissions: mongooseUser.adminPermissions ?? [],
+      assignedBranchId: mongooseUser.assignedBranchId ?? null,
       isActive: mongooseUser.isActive,
       accountDeletionRequested: mongooseUser.accountDeletionRequested ?? false,
     };
@@ -181,9 +183,11 @@ export class SessionGuard {
         user: {
           userId: string;
           email: string;
+          name?: string | null;
           role: string;
           subrol?: string | null;
           adminPermissions?: string[];
+          assignedBranchId?: string | null;
           betterAuthId: string;
           authPortal: AuthPortal;
           sessionToken?: string;
@@ -193,9 +197,14 @@ export class SessionGuard {
     ).user = {
       userId: String(mongooseUser._id),
       email: session.user.email,
+      name:
+        typeof session.user.name === "string" && session.user.name.trim()
+          ? session.user.name.trim()
+          : null,
       role: mongooseUser.role,
       subrol: mongooseUser.subrol ?? null,
       adminPermissions: mongooseUser.adminPermissions ?? [],
+      assignedBranchId: mongooseUser.assignedBranchId ?? null,
       betterAuthId: session.user.id,
       authPortal,
       sessionToken: session.session?.token,

@@ -147,6 +147,21 @@ export class AdminCoursesService {
     dto: UpdateCourseDto,
     actorId = "",
   ): Promise<CourseDocument> {
+    const existing = await this.courseModel.findOne({ slug }).lean();
+    if (!existing) {
+      throw new NotFoundException("Curso no encontrado");
+    }
+    const occupied = (existing.enrolledCount ?? 0) + (existing.posSoldCount ?? 0);
+    if (
+      dto.maxCapacity !== undefined &&
+      dto.maxCapacity > 0 &&
+      dto.maxCapacity < occupied
+    ) {
+      throw new BadRequestException(
+        `No puedes reducir el cupo máximo por debajo de los inscritos actuales (${occupied}).`,
+      );
+    }
+
     const updateFields: Record<string, unknown> = { ...dto };
     delete updateFields._id;
     delete updateFields.slug;
@@ -272,13 +287,13 @@ export class AdminCoursesService {
   }
 
   async adminCancelEnrollment(enrollmentId: string, actorId = "") {
-    // M-05: Atomic status transition prevents double-decrement of enrolledCount.
-    const enrollment = await this.enrollmentModel.findOneAndUpdate(
+    // M-05 / B-05: Atomic cancellation & alegraStockSynced reset prevents double-decrement & phantom Alegra restock.
+    const prior = await this.enrollmentModel.findOneAndUpdate(
       { _id: enrollmentId, status: { $ne: "CANCELLED" } },
-      { $set: { status: "CANCELLED" } },
-      { new: true },
+      { $set: { status: "CANCELLED", alegraStockSynced: false } },
+      { new: false },
     );
-    if (!enrollment) {
+    if (!prior) {
       const existing = await this.enrollmentModel.findById(enrollmentId).lean();
       if (!existing) {
         throw new NotFoundException("Inscripción no encontrada");
@@ -287,17 +302,14 @@ export class AdminCoursesService {
     }
 
     await this.courseModel.updateOne(
-      { slug: enrollment.courseSlug, enrolledCount: { $gt: 0 } },
+      { slug: prior.courseSlug, enrolledCount: { $gt: 0 } },
       { $inc: { enrolledCount: -1 } },
     );
-    await this.invalidateCourseCache(enrollment.courseSlug);
+    await this.invalidateCourseCache(prior.courseSlug);
 
-    if (
-      this.inventorySyncService &&
-      (enrollment.alegraStockSynced || enrollment.paymentConfirmed)
-    ) {
+    if (this.inventorySyncService && prior.alegraStockSynced) {
       const course = await this.courseModel
-        .findOne({ slug: enrollment.courseSlug })
+        .findOne({ slug: prior.courseSlug })
         .lean();
       if (course?.alegraItemId && course.alegraSyncEnabled !== false) {
         await this.inventorySyncService
@@ -320,6 +332,13 @@ export class AdminCoursesService {
     this.logger.log(
       `Enrollment admin-cancelled: id=${sanitizeForLog(enrollmentId)} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
-    return enrollment;
+    const priorPlain = (
+      typeof prior.toObject === "function" ? prior.toObject() : prior
+    ) as Record<string, unknown>;
+    return {
+      ...priorPlain,
+      status: "CANCELLED",
+      alegraStockSynced: false,
+    } as unknown as CourseEnrollmentDocument;
   }
 }

@@ -110,20 +110,21 @@ export async function executeCancelCourseEnrollment(
   userId: string,
   courseSlug: string,
   logger: Logger,
-): Promise<{ message: string }> {
-  // AUD-H03: Atomically block cancelling COMPLETED or already-attended enrollments.
-  const enrollment = await courseEnrollmentModel.findOneAndUpdate(
+): Promise<{ message: string; hadAlegraStockSynced: boolean }> {
+  // AUD-H03 / B-05: Atomically cancel and clear alegraStockSynced returning the pre-update
+  // snapshot so Alegra "in" adjustment runs at most once, strictly if stock was deducted.
+  const prior = await courseEnrollmentModel.findOneAndUpdate(
     {
       userId,
       courseSlug,
       status: { $nin: ["CANCELLED", "COMPLETED"] },
       attendanceConfirmed: { $ne: true },
     },
-    { $set: { status: "CANCELLED" } },
-    { new: true },
+    { $set: { status: "CANCELLED", alegraStockSynced: false } },
+    { new: false },
   );
 
-  if (!enrollment) {
+  if (!prior) {
     const exists = await courseEnrollmentModel
       .findOne({ userId, courseSlug })
       .select("status attendanceConfirmed")
@@ -153,9 +154,9 @@ export async function executeCancelCourseEnrollment(
     `Course enrollment cancelled: user=${userId} course=${courseSlug}`,
   );
 
-  if (enrollment.paymentConfirmed && enrollment.transactionReference) {
+  if (prior.paymentConfirmed && prior.transactionReference) {
     logger.warn(
-      `REFUND DUE — paid course enrollment cancelled: user=${userId} course=${courseSlug} ref=${enrollment.transactionReference}`,
+      `REFUND DUE — paid course enrollment cancelled: user=${userId} course=${courseSlug} ref=${prior.transactionReference}`,
     );
     try {
       await notificationsService.create({
@@ -167,7 +168,7 @@ export async function executeCancelCourseEnrollment(
         priority: NotificationPriority.HIGH,
         metadata: {
           course: courseSlug,
-          transactionReference: enrollment.transactionReference,
+          transactionReference: prior.transactionReference,
           refundPending: true,
         },
       });
@@ -176,5 +177,8 @@ export async function executeCancelCourseEnrollment(
     }
   }
 
-  return { message: "Inscripción cancelada exitosamente" };
+  return {
+    message: "Inscripción cancelada exitosamente",
+    hadAlegraStockSynced: Boolean(prior.alegraStockSynced),
+  };
 }

@@ -65,6 +65,13 @@ export class CoursesService {
     return queryCourseBySlug(this.courseModel, this.kvCache, slug);
   }
 
+  async getInternalCourseForInvoicing(slug: string) {
+    return this.courseModel
+      .findOne({ slug })
+      .select("slug title alegraItemId alegraWarehouseId")
+      .lean();
+  }
+
   async enrollInCourse(
     userId: string,
     courseSlug: string,
@@ -156,10 +163,6 @@ export class CoursesService {
   }
 
   async cancelCourseEnrollment(userId: string, courseSlug: string) {
-    const existing = await this.courseEnrollmentModel
-      .findOne({ userId, courseSlug })
-      .select("alegraStockSynced paymentConfirmed")
-      .lean();
     const res = await executeCancelCourseEnrollment(
       this.courseModel,
       this.courseEnrollmentModel,
@@ -170,10 +173,7 @@ export class CoursesService {
     );
     await invalidateAllCourseCaches(this.kvCache, courseSlug);
 
-    if (
-      this.inventorySyncService &&
-      (existing?.alegraStockSynced || existing?.paymentConfirmed)
-    ) {
+    if (this.inventorySyncService && res.hadAlegraStockSynced) {
       const course = await this.courseModel
         .findOne({ slug: courseSlug })
         .lean();
@@ -194,7 +194,7 @@ export class CoursesService {
           .catch(() => {});
       }
     }
-    return res;
+    return { message: res.message };
   }
 
   async updateCourseProgress(
@@ -252,7 +252,8 @@ export class CoursesService {
     }
     const enrollments = await this.courseEnrollmentModel
       .find(filter)
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .limit(200);
     const pendingSaves: Promise<unknown>[] = [];
     for (const enr of enrollments) {
       if (!enr.checkInCode || !isSignedQrPayload(enr.qrCodeData)) {

@@ -1,6 +1,8 @@
 import {
   IsString,
   IsDateString,
+  IsEmail,
+  IsMongoId,
   IsOptional,
   IsEnum,
   IsNumber,
@@ -17,6 +19,8 @@ import {
   Max,
 } from "class-validator";
 import { EventCategory, EventStatus } from "../../events/schemas/event.schema";
+
+const ALEGRA_ID_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
 
 export class CreateEventDto {
   @IsString()
@@ -43,17 +47,21 @@ export class CreateEventDto {
   endDate?: string;
 
   @IsString()
+  @MaxLength(300)
   location!: string;
 
   @IsString()
+  @MaxLength(300)
   @IsOptional()
   meetingPoint?: string;
 
   @IsString()
+  @MaxLength(50)
   @IsOptional()
   meetingTime?: string;
 
   @IsString()
+  @MaxLength(50)
   @IsOptional()
   departureTime?: string;
 
@@ -62,34 +70,42 @@ export class CreateEventDto {
   category?: EventCategory;
 
   @IsString()
+  @MaxLength(100)
   @IsOptional()
   subcategory?: string;
 
   @IsString()
+  @MaxLength(60)
   @IsOptional()
   tag?: string;
 
   @IsString()
+  @MaxLength(60)
   @IsOptional()
   icon?: string;
 
   @IsString()
+  @MaxLength(60)
   @IsOptional()
   difficulty?: string;
 
   @IsString()
+  @MaxLength(80)
   @IsOptional()
   duration?: string;
 
   @IsString()
+  @MaxLength(10000)
   @IsOptional()
   description?: string;
 
   @IsUrl({ protocols: ["https"], require_protocol: true })
+  @MaxLength(500)
   @IsOptional()
   heroImage?: string;
 
   @IsUrl({ protocols: ["https"], require_protocol: true })
+  @MaxLength(500)
   @IsOptional()
   heroImageAvif?: string;
 
@@ -144,6 +160,7 @@ export class CreateEventDto {
   featuresIncluded?: string[];
 
   @IsString()
+  @MaxLength(3000)
   @IsOptional()
   memberDetails?: string;
 
@@ -155,6 +172,7 @@ export class CreateEventDto {
   memberFeatures?: string[];
 
   @IsString()
+  @MaxLength(3000)
   @IsOptional()
   paidUserDetails?: string;
 
@@ -166,6 +184,7 @@ export class CreateEventDto {
   paidUserFeatures?: string[];
 
   @IsString()
+  @MaxLength(3000)
   @IsOptional()
   autogestionadoDetails?: string;
 
@@ -190,20 +209,21 @@ export class CreateEventDto {
   @IsOptional()
   itinerary?: Array<Record<string, unknown>>;
 
-  @IsString()
+  @IsMongoId()
   @IsOptional()
   coordinatorId?: string;
 
   @IsString()
+  @MaxLength(150)
   @IsOptional()
   coordinatorName?: string;
 
-  @IsString()
+  @IsEmail()
+  @MaxLength(160)
   @IsOptional()
   coordinatorEmail?: string;
 
-  @IsString()
-  @MaxLength(64)
+  @IsMongoId()
   @IsOptional()
   branchId?: string;
 
@@ -214,11 +234,13 @@ export class CreateEventDto {
 
   @IsString()
   @MaxLength(64)
+  @Matches(ALEGRA_ID_REGEX)
   @IsOptional()
   alegraItemId?: string;
 
   @IsString()
   @MaxLength(64)
+  @Matches(ALEGRA_ID_REGEX)
   @IsOptional()
   alegraWarehouseId?: string;
 

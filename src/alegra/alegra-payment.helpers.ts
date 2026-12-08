@@ -277,7 +277,7 @@ export async function executeApprovedPaymentFlow(
   invoiceModel: Model<AlegraInvoiceDocument>,
   notificationsService: NotificationsService,
   logger: Logger,
-): Promise<void> {
+): Promise<boolean> {
   const {
     ensureContactFn,
     createInvoiceFn,
@@ -295,7 +295,7 @@ export async function executeApprovedPaymentFlow(
         "Failed to create/find contact",
         logger,
       );
-      return;
+      return false;
     }
 
     let invoiceData: CreatedInvoiceData | null = null;
@@ -319,7 +319,7 @@ export async function executeApprovedPaymentFlow(
         createErrorCode ?? "Failed to create invoice",
         logger,
       );
-      return;
+      return false;
     }
 
     // Persist the real DIAN alegraInvoiceId immediately before secondary calls
@@ -373,6 +373,7 @@ export async function executeApprovedPaymentFlow(
       paymentId,
       emailed,
     });
+    return true;
   } catch (err: unknown) {
     const errMsg = err instanceof Error ? err.message : String(err);
     logger.error(
@@ -385,12 +386,13 @@ export async function executeApprovedPaymentFlow(
       errMsg,
       logger,
     );
+    return false;
   }
 }
 
 export async function executeRetryFailedInvoiceDetailed(
   invoiceModel: Model<AlegraInvoiceDocument>,
-  processPaymentFn: (context: AlegraBillingContext) => Promise<void>,
+  processPaymentFn: (context: AlegraBillingContext) => Promise<unknown>,
   transactionReference: string,
   purpose: string,
   logger: Logger,
@@ -439,7 +441,7 @@ export async function executeRetryFailedInvoiceDetailed(
 
 export async function executeRetryFailedInvoice(
   invoiceModel: Model<AlegraInvoiceDocument>,
-  processPaymentFn: (context: AlegraBillingContext) => Promise<void>,
+  processPaymentFn: (context: AlegraBillingContext) => Promise<unknown>,
   transactionReference: string,
   purpose: string,
   logger: Logger,

@@ -17,6 +17,7 @@ import {
 } from "./alegra.constants";
 import type { KvCacheService } from "../kv/kv-cache.service";
 import type { EnvironmentConfig } from "../config/config.interface";
+import { sanitizeForLog } from "../common/utils/log-redact.util";
 
 export type AlegraHttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
@@ -79,7 +80,7 @@ function pickBestActiveItem(
   const preferredAny = activeItems.find(isPreferred);
   if (preferredAny && isInvalidUnspscProductKey(preferredAny.productKey)) {
     logger?.warn(
-      `Alegra preferred catalog item id=${String(preferredAny.id)} has invalid UNSPSC productKey="${String(preferredAny.productKey)}" — skipping in favor of valid active item`,
+      `Alegra preferred catalog item id=${sanitizeForLog(String(preferredAny.id))} has invalid UNSPSC productKey="${sanitizeForLog(String(preferredAny.productKey))}" — skipping in favor of valid active item`,
     );
   }
 
@@ -114,19 +115,19 @@ export async function discoverDefaultItemId(
     if (chosen?.id) {
       if (isInvalidUnspscProductKey(chosen.productKey)) {
         logger.warn(
-          `Alegra auto-discovered item id=${String(chosen.id)} has invalid UNSPSC productKey="${String(chosen.productKey)}" — DIAN 2.1 stamping may fail until updated in Alegra`,
+          `Alegra auto-discovered item id=${sanitizeForLog(String(chosen.id))} has invalid UNSPSC productKey="${sanitizeForLog(String(chosen.productKey))}" — DIAN 2.1 stamping may fail until updated in Alegra`,
         );
       }
       const idStr = String(chosen.id);
       await kvCache.set(cacheKey, idStr, 86400, true);
       logger.log(
-        `Alegra default item auto-discovered: id=${idStr} name="${chosen.name ?? ""}"`,
+        `Alegra default item auto-discovered: id=${sanitizeForLog(idStr)} name="${sanitizeForLog(chosen.name ?? "")}"`,
       );
       return idStr;
     }
   } catch (err) {
     logger.error(
-      `Error discovering default item from Alegra API: ${err instanceof Error ? err.message : String(err)}`,
+      `Error discovering default item from Alegra API: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
     );
   }
 
@@ -178,13 +179,13 @@ export async function discoverElectronicNumberTemplateId(
       const idStr = String(chosen.id);
       await kvCache.set(cacheKey, idStr, ALEGRA_TEMPLATE_CACHE_TTL, true);
       logger.log(
-        `Alegra electronic number template discovered: id=${idStr} prefix=${chosen.prefix ?? ""}`,
+        `Alegra electronic number template discovered: id=${sanitizeForLog(idStr)} prefix=${sanitizeForLog(chosen.prefix ?? "")}`,
       );
       return idStr;
     }
   } catch (err) {
     logger.error(
-      `Error discovering electronic number template from Alegra API: ${err instanceof Error ? err.message : String(err)}`,
+      `Error discovering electronic number template from Alegra API: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
     );
   }
 
@@ -217,13 +218,13 @@ export async function discoverDefaultBankAccountId(
       const idStr = String(chosen.id);
       await kvCache.set(cacheKey, idStr, 86400, true);
       logger.log(
-        `Alegra default bank account auto-discovered: id=${idStr} name="${chosen.name ?? ""}"`,
+        `Alegra default bank account auto-discovered: id=${sanitizeForLog(idStr)} name="${sanitizeForLog(chosen.name ?? "")}"`,
       );
       return idStr;
     }
   } catch (err) {
     logger.error(
-      `Error discovering default bank account from Alegra API: ${err instanceof Error ? err.message : String(err)}`,
+      `Error discovering default bank account from Alegra API: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
     );
   }
 
@@ -260,13 +261,13 @@ export async function discoverDefaultSellerId(
       const idStr = String(chosen.id);
       await kvCache.set(cacheKey, idStr, 86400, true);
       logger.log(
-        `Alegra default seller auto-discovered: id=${idStr} name="${chosen.name ?? ""}"`,
+        `Alegra default seller auto-discovered: id=${sanitizeForLog(idStr)} name="${sanitizeForLog(chosen.name ?? "")}"`,
       );
       return idStr;
     }
   } catch (err) {
     logger.error(
-      `Error discovering default seller from Alegra API: ${err instanceof Error ? err.message : String(err)}`,
+      `Error discovering default seller from Alegra API: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
     );
   }
 

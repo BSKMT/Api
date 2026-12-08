@@ -50,6 +50,7 @@ export class GestionGuard implements CanActivate {
   private authorizeAdmin(
     adminPermissions: string[] | undefined,
     requiredSubroles: (UserSubrole | string)[] | undefined,
+    rawUrl = "",
   ): boolean {
     const adminPerms = Array.isArray(adminPermissions) ? adminPermissions : [];
     if (adminPerms.includes("*")) {
@@ -60,9 +61,19 @@ export class GestionGuard implements CanActivate {
         "Acceso denegado: ruta de gestión sin subroles operativos definidos (Fail-Closed)",
       );
     }
+    const cleanPath = rawUrl.split("?")[0].toLowerCase();
+    const isGestionInventoryRoute =
+      cleanPath === "/api/gestion/inventario" ||
+      cleanPath.startsWith("/api/gestion/inventario/");
     const hasPerm = requiredSubroles.some((reqSub) => {
       const mod = SUBROLE_TO_ADMIN_MODULE[reqSub];
-      return mod ? adminPerms.includes(mod) : false;
+      if (!mod) return false;
+      if (adminPerms.includes(mod)) return true;
+      return (
+        isGestionInventoryRoute &&
+        mod === "store" &&
+        adminPerms.includes("inventory")
+      );
     });
     if (hasPerm) {
       return true;
@@ -108,6 +119,7 @@ export class GestionGuard implements CanActivate {
       return this.authorizeAdmin(
         request.user.adminPermissions,
         requiredSubroles,
+        request.originalUrl || request.url || "",
       );
     }
 

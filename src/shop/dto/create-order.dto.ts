@@ -4,6 +4,9 @@ import {
   IsString,
   IsArray,
   IsEnum,
+  IsMongoId,
+  Matches,
+  MinLength,
   ValidateNested,
   IsOptional,
   IsInt,
@@ -16,7 +19,9 @@ import { OrderFulfillmentType } from "../schemas/order.schema";
 
 export class OrderItemDto {
   @IsString()
+  @MinLength(1)
   @MaxLength(120)
+  @Matches(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
   productSlug!: string;
 
   @IsInt()
@@ -39,9 +44,8 @@ export class CreateOrderDto {
   @MaxLength(500)
   shippingAddress?: string;
 
-  @IsString()
+  @IsMongoId()
   @IsOptional()
-  @MaxLength(64)
   branchId?: string;
 
   @IsEnum(OrderFulfillmentType)

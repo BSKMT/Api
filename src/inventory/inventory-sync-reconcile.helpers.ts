@@ -27,12 +27,12 @@ import {
 function addOrderPendingReservations(
   reserved: Map<string, Map<string, number>>,
   order: { branchId?: string | null; items?: OrderDocument["items"] },
-  productSlug?: string,
+  slugFilter?: Set<string>,
 ): void {
   const orderBranch = order.branchId ? String(order.branchId) : "__default__";
   const items = order.items ?? [];
   for (const item of items) {
-    if (productSlug && item.productSlug !== productSlug) continue;
+    if (slugFilter && !slugFilter.has(item.productSlug)) continue;
     const itemBranch = item.branchId ? String(item.branchId) : orderBranch;
     const slugMap = reserved.get(item.productSlug) ?? new Map<string, number>();
     slugMap.set(itemBranch, (slugMap.get(itemBranch) ?? 0) + item.quantity);
@@ -42,25 +42,37 @@ function addOrderPendingReservations(
 
 export async function aggregatePendingOnlineReservations(
   orderModel: Model<OrderDocument>,
-  productSlug?: string,
+  productSlugs?: string | string[],
 ): Promise<Map<string, Map<string, number>>> {
+  // Include PAID orders whose Alegra stock has not yet been deducted so reconciliation
+  // never puts already-paid (but uninvoiced) units back on sale.
   const match: Record<string, unknown> = {
-    status: OrderStatus.PENDING,
+    status: { $in: [OrderStatus.PENDING, OrderStatus.PAID] },
     alegraStockDeducted: { $ne: true },
   };
-  if (productSlug) {
-    match["items.productSlug"] = productSlug;
+  let slugFilter: Set<string> | undefined;
+  if (typeof productSlugs === "string" && productSlugs.trim()) {
+    match["items.productSlug"] = productSlugs;
+    slugFilter = new Set([productSlugs]);
+  } else if (Array.isArray(productSlugs) && productSlugs.length > 0) {
+    const unique = Array.from(new Set(productSlugs.filter(Boolean)));
+    if (unique.length > 0) {
+      match["items.productSlug"] = { $in: unique };
+      slugFilter = new Set(unique);
+    }
   }
 
-  const pendingOrders = await orderModel
-    .find(match)
-    .select("branchId items")
-    .lean();
+  const query = orderModel.find(match).select("branchId items");
+  const pendingOrders = await (
+    typeof query.limit === "function"
+      ? query.limit(5000).lean()
+      : query.lean()
+  );
 
   // Map<productSlug, Map<branchIdOrDefault, reservedQty>>
   const reserved = new Map<string, Map<string, number>>();
   for (const order of pendingOrders) {
-    addOrderPendingReservations(reserved, order, productSlug);
+    addOrderPendingReservations(reserved, order, slugFilter);
   }
   return reserved;
 }
@@ -74,6 +86,11 @@ function resolveBranchPhysicalStock(
 ): number {
   if (whId && byWarehouse.has(whId)) {
     return byWarehouse.get(whId) ?? 0;
+  }
+  // If Alegra reports per-warehouse stock (byWarehouse.size > 0) and a linked
+  // warehouse is omitted, that warehouse has 0 stock (sold out), not stale local stock.
+  if (whId && byWarehouse.size > 0) {
+    return 0;
   }
   if (byWarehouse.size === 0 && isDefaultBranch) {
     return totalAvailable;
@@ -144,11 +161,11 @@ export async function reconcileSingleProductFromAlegraItem(params: {
     );
   });
 
-  const allowedOnlineIds =
-    onlineBranchIds.size > 0 ? onlineBranchIds : undefined;
+  // Fail-closed: when active branches exist, only branches with isOnlineFulfillmentEnabled
+  // contribute to online sellable stock (if all are disabled, online stock is 0).
   const nextOnlineStock =
     nextBranchStocks.length > 0
-      ? computeOnlineSellableStock(nextBranchStocks, allowedOnlineIds)
+      ? computeOnlineSellableStock(nextBranchStocks, onlineBranchIds)
       : Math.max(
           0,
           totalAvailable - (pendingReservations.get("__default__") ?? 0),
@@ -173,7 +190,20 @@ export async function reconcileSingleProductFromAlegraItem(params: {
   product.alegraLastSyncError = null;
   product.branchStocks = nextBranchStocks;
   product.stock = nextOnlineStock;
-  await product.save();
+  try {
+    await product.save();
+  } catch (err: unknown) {
+    if (
+      err &&
+      typeof err === "object" &&
+      "name" in err &&
+      err.name === "VersionError"
+    ) {
+      // A concurrent atomic stock reservation updated this product; abort stale overwrite.
+      return { changed: false, previousStock, newStock: previousStock };
+    }
+    throw err;
+  }
 
   if (previousStock !== nextOnlineStock) {
     await recordMovement({
@@ -203,6 +233,7 @@ export async function reconcileEventOrCourseFromAlegraItem(params: {
   recordMovement: (input: RecordMovementInput) => Promise<unknown>;
   referenceType: InventoryReferenceType;
   referenceId: string;
+  syncedOnlineOccupied?: number;
 }): Promise<{ changed: boolean; posSoldCount: number }> {
   const {
     entityType,
@@ -211,24 +242,36 @@ export async function reconcileEventOrCourseFromAlegraItem(params: {
     recordMovement,
     referenceType,
     referenceId,
+    syncedOnlineOccupied,
   } = params;
   const { totalAvailable, byWarehouse } =
     extractAlegraWarehouseStocks(alegraItem);
-  const alegraAvailable =
-    doc.alegraWarehouseId && byWarehouse.has(doc.alegraWarehouseId)
-      ? (byWarehouse.get(doc.alegraWarehouseId) ?? 0)
-      : totalAvailable;
+  let alegraAvailable = totalAvailable;
+  if (doc.alegraWarehouseId) {
+    if (byWarehouse.has(doc.alegraWarehouseId)) {
+      alegraAvailable = byWarehouse.get(doc.alegraWarehouseId) ?? 0;
+    } else if (byWarehouse.size > 0) {
+      // Warehouse linked to event/course is omitted in multi-warehouse response -> 0 available.
+      alegraAvailable = 0;
+    }
+  }
 
   const onlineOccupied =
     entityType === InventoryEntityType.EVENT
       ? ((doc as EventDocument).registeredCount ?? 0)
       : ((doc as CourseDocument).enrolledCount ?? 0);
+  // Only seats already deducted in Alegra (alegraStockSynced === true) reduce Alegra's balance;
+  // unpaid PENDING online registrations must NOT reduce expectedAvailableWithoutPos or they erase posSoldCount.
+  const deductedOnlineSeats = syncedOnlineOccupied ?? onlineOccupied;
   const maxCap = doc.maxCapacity ?? null;
   const prevPosSold = doc.posSoldCount ?? 0;
 
   let nextPosSold = prevPosSold;
   if (maxCap !== null && maxCap > 0) {
-    const expectedAvailableWithoutPos = Math.max(0, maxCap - onlineOccupied);
+    const expectedAvailableWithoutPos = Math.max(
+      0,
+      maxCap - deductedOnlineSeats,
+    );
     // If Alegra reports fewer available spots than expected, those spots were sold on POS.
     nextPosSold = Math.max(0, expectedAvailableWithoutPos - alegraAvailable);
   }
@@ -347,11 +390,15 @@ interface PosInvoiceContext {
 
 function buildPosMovementForLine(
   line: NonNullable<AlegraInvoiceResponse["items"]>[number],
+  lineIndex: number,
   ctx: PosInvoiceContext,
   maps: PosCatalogMaps,
 ): { input: RecordMovementInput; logMessage: string } | null {
   const itemId = String(line.id);
-  const qty = Math.max(0, Number(line.quantity) || 0);
+  const rawQty = Number(line.quantity);
+  const qty = Number.isFinite(rawQty)
+    ? Math.min(1_000_000, Math.max(0, Math.floor(rawQty)))
+    : 0;
   if (qty <= 0) return null;
 
   const entity = resolvePosEntityByAlegraId(itemId, line.reference, maps);
@@ -379,7 +426,7 @@ function buildPosMovementForLine(
       newStock: entity.currentStock,
       referenceType: InventoryReferenceType.ALEGRA_INVOICE,
       referenceId: ctx.invNum,
-      idempotencyKey: `alegra-pos-${ctx.actionLabel}-${ctx.invId}-${itemId}`,
+      idempotencyKey: `alegra-pos-${ctx.actionLabel}-${ctx.invId}-${itemId}-${lineIndex}`,
       alegraSynced: true,
       alegraDocumentId: ctx.invId,
       notes: `${ctx.actionNote} registrada en Alegra POS (${ctx.invNum})`,
@@ -416,7 +463,7 @@ function buildPosMovementsForInvoice(
   };
 
   return (inv.items ?? [])
-    .map((line) => buildPosMovementForLine(line, ctx, maps))
+    .map((line, idx) => buildPosMovementForLine(line, idx, ctx, maps))
     .filter(
       (entry): entry is { input: RecordMovementInput; logMessage: string } =>
         entry !== null,

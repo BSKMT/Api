@@ -164,11 +164,15 @@ export async function executeUpdateOrderStatus(
     logger,
   );
 
-  // M-05: Atomically transition order status BEFORE restoring stock to prevent double-restock races.
+  // M-05: Atomically transition order status BEFORE mutating stock to prevent double-restock races.
   const updateFields: Record<string, unknown> = { status: dto.status };
   if (dto.trackingNumber) updateFields.trackingNumber = dto.trackingNumber;
+  if (dto.status === OrderStatus.PAID) {
+    updateFields.reservationExpiresAt = null;
+  }
   if (dto.status === OrderStatus.CANCELLED) {
     updateFields.alegraSyncStatus = OrderAlegraSyncStatus.RESTORED;
+    updateFields.alegraStockDeducted = false;
   }
 
   const saved = await orderModel.findOneAndUpdate(
@@ -183,12 +187,55 @@ export async function executeUpdateOrderStatus(
   }
 
   if (
+    previousStatus === OrderStatus.PENDING &&
+    dto.status === OrderStatus.PAID
+  ) {
+    // Convert branch reservations to physical sold stock on admin manual PAID transition.
+    await Promise.all(
+      saved.items.map(async (item) => {
+        const targetBranchId = item.branchId ?? saved.branchId ?? null;
+        if (!targetBranchId) return;
+        await deps.productModel.updateOne(
+          {
+            slug: item.productSlug,
+            branchStocks: {
+              $elemMatch: {
+                branchId: targetBranchId,
+                stock: { $gte: item.quantity },
+                reserved: { $gte: item.quantity },
+              },
+            },
+          },
+          {
+            $inc: {
+              "branchStocks.$.stock": -item.quantity,
+              "branchStocks.$.reserved": -item.quantity,
+              __v: 1,
+            },
+          },
+        );
+      }),
+    );
+    if (deps.kvCache) {
+      await invalidateProductCacheHelper(deps.kvCache);
+    }
+  }
+
+  if (
     dto.status === OrderStatus.CANCELLED &&
     previousStatus !== OrderStatus.CANCELLED
   ) {
+    // Preserve prior alegraStockDeducted snapshot before restore so Alegra "in" runs at most once.
+    const savedPlain = (
+      typeof saved.toObject === "function" ? saved.toObject() : saved
+    ) as Record<string, unknown>;
+    const cancelledWithPriorSync = {
+      ...savedPlain,
+      alegraStockDeducted: Boolean(order.alegraStockDeducted),
+    } as unknown as OrderDocument;
     await restoreCancelledOrderInventory(
       deps,
-      saved,
+      cancelledWithPriorSync,
       orderNumber,
       previousStatus === OrderStatus.PAID,
     );
