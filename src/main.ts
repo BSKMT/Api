@@ -51,7 +51,7 @@ import { NestExpressApplication } from "@nestjs/platform-express";
 import express, { urlencoded } from "express";
 import type { Request, Response } from "express";
 import { AppModule } from "./app.module";
-import { ObserveInstrument } from "./observe";
+import { ObserveInstrument, isObserveEnabled } from "./observe";
 import { GlobalExceptionFilter } from "./common/filters/global-exception.filter";
 import type { EnvironmentConfig } from "./config/config.interface";
 import { getAuth, setAuthDependencies } from "./auth/better-auth";
@@ -72,7 +72,7 @@ export async function bootstrap(): Promise<express.Express> {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     cors: false,
     bodyParser: false,
-    instrument: ObserveInstrument,
+    instrument: isObserveEnabled() ? ObserveInstrument : undefined,
   });
 
   const correlationMiddleware = new CorrelationIdMiddleware();

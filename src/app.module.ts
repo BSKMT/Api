@@ -31,7 +31,7 @@ import { GarageModule } from "./garage/garage.module";
 import { GestionModule } from "./gestion/gestion.module";
 import { AppController } from "./app.controller";
 import { CloudinaryModule } from "./cloudinary/cloudinary.module";
-import { ObserveModule } from "./observe";
+import { ObserveModule, isObserveEnabled } from "./observe";
 import { SecurityAuditModule } from "./common/audit/security-audit.module";
 import { TicketsModule } from "./tickets/tickets.module";
 import { MapboxModule } from "./mapbox/mapbox.module";
@@ -40,10 +40,7 @@ import { MapboxModule } from "./mapbox/mapbox.module";
   controllers: [AppController],
   imports: [
     ObserveModule.forRoot({
-      enabled: Boolean(
-        process.env.OBSERVE_APP_KEY?.trim() &&
-        process.env.OBSERVE_APP_SECRET?.trim(),
-      ),
+      enabled: isObserveEnabled(),
       appKey: process.env.OBSERVE_APP_KEY ?? "",
       appSecret: process.env.OBSERVE_APP_SECRET ?? "",
       serviceId: "bskmt-api",

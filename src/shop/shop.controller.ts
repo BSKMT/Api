@@ -1,4 +1,5 @@
 import {
+  All,
   Controller,
   Get,
   Post,
@@ -10,6 +11,7 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  MethodNotAllowedException,
   NotFoundException,
   Headers,
   UnauthorizedException,
@@ -151,14 +153,17 @@ export class ShopController {
   }
 
   @Public()
-  @Get("internal/cron/expire-pending")
-  @Post("internal/cron/expire-pending")
+  @All("internal/cron/expire-pending")
   @HttpCode(HttpStatus.OK)
   async expireStalePendingOrders(
+    @Req() req: Request,
     @Headers("x-cron-secret") headerSecret: string | undefined,
     @Headers("x-edge-secret") edgeSecret: string | undefined,
     @Headers("authorization") authorization: string | undefined,
   ) {
+    if (req.method !== "GET" && req.method !== "POST") {
+      throw new MethodNotAllowedException("Only GET and POST are supported");
+    }
     this.assertCronSecret(headerSecret, authorization, edgeSecret);
     const startedAt = Date.now();
     const expiredCount = await this.shopService.expireStalePendingOrders();

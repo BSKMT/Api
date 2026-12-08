@@ -1,13 +1,15 @@
 import {
+  All,
   Controller,
-  Get,
   Headers,
   HttpCode,
   HttpStatus,
   Logger,
-  Post,
+  MethodNotAllowedException,
+  Req,
   UnauthorizedException,
 } from "@nestjs/common";
+import type { Request } from "express";
 import { ConfigService } from "@nestjs/config";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { Public } from "../../common/decorators";
@@ -36,14 +38,17 @@ export class InventoryCronController {
   ) {}
 
   @Public()
-  @Get("alegra-inventory-sync")
-  @Post("alegra-inventory-sync")
+  @All("alegra-inventory-sync")
   @HttpCode(HttpStatus.OK)
   async runAlegraInventorySync(
+    @Req() req: Request,
     @Headers("x-cron-secret") cronHeader?: string,
     @Headers("x-edge-secret") edgeHeader?: string,
     @Headers("authorization") authorization?: string,
   ) {
+    if (req.method !== "GET" && req.method !== "POST") {
+      throw new MethodNotAllowedException("Only GET and POST are supported");
+    }
     this.assertAuthorized(cronHeader, edgeHeader, authorization);
     const result = await this.syncService.reconcileAllFromAlegra("cron");
     return { ok: true, ...result };
