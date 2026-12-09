@@ -297,10 +297,10 @@ export async function callVerifikService(
   verifikType: VerifikDocumentType,
   documentNumber: string,
   expeditionDate: string | null,
-): Promise<Awaited<ReturnType<VerifikService["verifyCedulaPremium"]>>> {
+): Promise<Awaited<ReturnType<VerifikService["verifyCedula"]>>> {
   switch (verifikType) {
     case "CC":
-      return verifikService.verifyCedulaPremium(documentNumber);
+      return verifikService.verifyCedula(documentNumber);
     case "CE":
       return verifikService.verifyCe(documentNumber, expeditionDate ?? "");
     case "PPT":

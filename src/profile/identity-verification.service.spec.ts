@@ -190,7 +190,7 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
 
       const verifikService = {
         isConfigured: () => true,
-        verifyCedulaPremium: async () => {
+        verifyCedula: async () => {
           verifikCalls++;
           await verifikGate;
           return {
@@ -257,7 +257,7 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
 
       const verifikService = {
         isConfigured: () => true,
-        verifyCedulaPremium: () =>
+        verifyCedula: () =>
           Promise.resolve({
             ok: true as const,
             record: {
@@ -333,7 +333,7 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
 
       const verifikService = {
         isConfigured: () => true,
-        verifyCedulaPremium: () =>
+        verifyCedula: () =>
           Promise.resolve({
             ok: true as const,
             record: {
@@ -683,7 +683,7 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
       } as unknown as Model<UserDocument>;
       const verifikService = {
         isConfigured: () => true,
-        verifyCedulaPremium: () => {
+        verifyCedula: () => {
           verifikCalls++;
           return Promise.resolve({
             ok: true as const,
@@ -759,7 +759,7 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
       let mode: "503" | "ok" = "503";
       const verifikService = {
         isConfigured: () => true,
-        verifyCedulaPremium: () => {
+        verifyCedula: () => {
           if (mode === "503") {
             return Promise.resolve({
               ok: false as const,
@@ -886,7 +886,7 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
 
       const stdVerifik = {
         isConfigured: () => true,
-        verifyCedulaPremium: () =>
+        verifyCedula: () =>
           Promise.resolve({
             ok: true as const,
             record: {

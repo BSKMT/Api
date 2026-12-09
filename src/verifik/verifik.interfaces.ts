@@ -9,8 +9,6 @@ export interface VerifikFailureDetails {
   upstreamStatus?: number;
   /** Sanitized upstream error code/summary (for server logging/audit only, never sent to clients). */
   upstreamCode?: string;
-  /** Whether a safe fallback endpoint (e.g. standard /v2/co/cedula) may be attempted. */
-  canFallback?: boolean;
 }
 
 export interface VerifikIdentityRecord {

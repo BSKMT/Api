@@ -126,8 +126,8 @@ describe("Verifik API v2/v3 Contract & Security Suite", () => {
       const redirectRes = await executeVerifikFetch(
         makeConfigService(),
         logger,
-        "/v2/co/cedula/premium",
-        { documentNumber: "1020304050" },
+        "/v2/co/cedula",
+        { documentType: "CC", documentNumber: "1020304050" },
       );
       expect(redirectRes.ok).toBe(false);
       if (!redirectRes.ok) {
@@ -139,8 +139,8 @@ describe("Verifik API v2/v3 Contract & Security Suite", () => {
       const unauthRes = await executeVerifikFetch(
         makeConfigService(),
         logger,
-        "/v2/co/cedula/premium",
-        { documentNumber: "1020304050" },
+        "/v2/co/cedula",
+        { documentType: "CC", documentNumber: "1020304050" },
       );
       expect(unauthRes.ok).toBe(false);
       if (!unauthRes.ok) {
@@ -743,7 +743,7 @@ describe("Verifik API v2/v3 Contract & Security Suite", () => {
         }),
       );
 
-      const outRes = await svc.verifyCedulaPremium("1020304050");
+      const outRes = await svc.verifyCedula("1020304050");
       expect(outRes.ok).toBe(false);
       if (!outRes.ok) {
         expect(outRes.reason).toBe("unavailable");
@@ -757,7 +757,7 @@ describe("Verifik API v2/v3 Contract & Security Suite", () => {
         }),
       );
 
-      const paramRes = await svc.verifyCedulaPremium("1020304050");
+      const paramRes = await svc.verifyCedula("1020304050");
       expect(paramRes.ok).toBe(false);
       if (!paramRes.ok) {
         expect(paramRes.reason).toBe("invalid_input");
@@ -930,17 +930,11 @@ describe("Verifik API v2/v3 Contract & Security Suite", () => {
       expect(decVal.details?.fasecolda?.weightKg).toBe(142);
     });
 
-    it("sends documentType=CC on verifyCedulaPremium and falls back to /v2/co/cedula on plan-excluded 403, but NEVER on credit-exhausted 403, 401, 404, or 429", async () => {
+    it("calls standard /v2/co/cedula directly with documentType=CC (never /premium) and classifies 403, 429, and 401 in a single request", async () => {
       const svc = new VerifikService(makeConfigService());
       fetchCalls = [];
-      installFetchMock((url) => {
-        if (url.includes("/v2/co/cedula/premium")) {
-          return makeJsonResponse(403, {
-            code: "PlanRestricted",
-            message: "plan does not include endpoint",
-          });
-        }
-        return makeJsonResponse(200, {
+      installFetchMock(() =>
+        makeJsonResponse(200, {
           id: "vfk-std-cc",
           data: {
             documentType: "CC",
@@ -950,18 +944,17 @@ describe("Verifik API v2/v3 Contract & Security Suite", () => {
             fullName: "JUAN CARLOS PEREZ GOMEZ",
             arrayName: ["JUAN", "CARLOS", "PEREZ", "GOMEZ"],
           },
-        });
-      });
+        }),
+      );
 
-      const okRes = await svc.verifyCedulaPremium("1020304050");
+      const okRes = await svc.verifyCedula("1020304050");
       expect(okRes.ok).toBe(true);
-      expect(fetchCalls).toHaveLength(2);
-      expect(fetchCalls[0]?.url).toContain("/v2/co/cedula/premium?");
+      expect(fetchCalls).toHaveLength(1);
+      expect(fetchCalls[0]?.url).toContain("/v2/co/cedula?");
+      expect(fetchCalls[0]?.url).not.toContain("/premium");
       expect(fetchCalls[0]?.url).toContain("documentType=CC");
-      expect(fetchCalls[1]?.url).toContain("/v2/co/cedula?");
-      expect(fetchCalls[1]?.url).toContain("documentType=CC");
+      expect(fetchCalls[0]?.url).toContain("documentNumber=1020304050");
 
-      // Credit exhaustion 403 must NOT trigger a second call
       fetchCalls = [];
       installFetchMock(() =>
         makeJsonResponse(403, {
@@ -969,7 +962,7 @@ describe("Verifik API v2/v3 Contract & Security Suite", () => {
           message: "Insufficient balance in wallet",
         }),
       );
-      const creditRes = await svc.verifyCedulaPremium("1020304050");
+      const creditRes = await svc.verifyCedula("1020304050");
       expect(creditRes.ok).toBe(false);
       expect(fetchCalls).toHaveLength(1);
       if (!creditRes.ok) {
@@ -977,19 +970,17 @@ describe("Verifik API v2/v3 Contract & Security Suite", () => {
         expect(creditRes.upstreamStatus).toBe(403);
       }
 
-      // 429 rate-limit must NOT trigger a second call
       fetchCalls = [];
       installFetchMock(() =>
         makeJsonResponse(429, { message: "Too Many Requests" }),
       );
-      const rateRes = await svc.verifyCedulaPremium("1020304050");
+      const rateRes = await svc.verifyCedula("1020304050");
       expect(rateRes.ok).toBe(false);
       expect(fetchCalls).toHaveLength(1);
 
-      // 401 unauthorized must NOT trigger a second call
       fetchCalls = [];
       installFetchMock(() => makeJsonResponse(401, { message: "jwt expired" }));
-      const unauthRes = await svc.verifyCedulaPremium("1020304050");
+      const unauthRes = await svc.verifyCedula("1020304050");
       expect(unauthRes.ok).toBe(false);
       expect(fetchCalls).toHaveLength(1);
     });

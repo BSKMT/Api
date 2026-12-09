@@ -179,7 +179,6 @@ const SERVICE_UNAVAILABLE_FAILURE: VerifikFetchFailure = {
   ok: false,
   reason: "unavailable",
   message: "El servicio de verificación no está disponible.",
-  canFallback: true,
 };
 
 function isVerifikCreditError(body: VerifikRawResponse | null): boolean {
@@ -206,7 +205,6 @@ function resolveVerifikRequestContext(
       reason: "unavailable",
       message: "El servicio de verificación de identidad no está configurado.",
       upstreamCode: "not_configured",
-      canFallback: false,
     };
   }
 
@@ -218,7 +216,6 @@ function resolveVerifikRequestContext(
     return {
       ...SERVICE_UNAVAILABLE_FAILURE,
       upstreamCode: "invalid_base_url",
-      canFallback: false,
     };
   }
 
@@ -280,7 +277,6 @@ async function classifyVerifikAuthFailure(
     message: "El servicio de verificación no está disponible.",
     upstreamStatus: response.status,
     upstreamCode,
-    canFallback: !isUnauthorized && !creditExhausted,
   };
 }
 
@@ -297,7 +293,6 @@ async function classifyVerifikHttpFailure(
       ...SERVICE_UNAVAILABLE_FAILURE,
       upstreamStatus: response.status,
       upstreamCode: "redirect",
-      canFallback: true,
     };
   }
 
@@ -366,7 +361,6 @@ export async function executeVerifikFetch(
         ...SERVICE_UNAVAILABLE_FAILURE,
         upstreamStatus: response.status,
         upstreamCode: "invalid_json_body",
-        canFallback: true,
       };
     }
 
@@ -379,7 +373,6 @@ export async function executeVerifikFetch(
         err instanceof Error && err.name === "AbortError"
           ? "timeout"
           : "network_error",
-      canFallback: true,
     };
   } finally {
     clearTimeout(timeout);
