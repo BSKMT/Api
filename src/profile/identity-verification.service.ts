@@ -57,7 +57,10 @@ import {
   mergeDeclaredPersonalForKyc,
 } from "./identity-verification.helpers";
 import { KvCacheService } from "../kv/kv-cache.service";
-import { isSectionValid } from "../users/users-profile.helper";
+import {
+  getCertifiedOptionalPersonalFields,
+  isSectionValid,
+} from "../users/users-profile.helper";
 import { VerifyIdentityDto } from "./dto/verify-identity.dto";
 
 export type {
@@ -285,6 +288,18 @@ async function queryAndApplyDriverLicense(
   }
 }
 
+function buildIdentitySuccessMessage(
+  personalSection: Record<string, unknown>,
+  certifiedOptionalFields: readonly string[],
+): string {
+  const dob = personalSection.fechaNacimiento;
+  const hasDob = typeof dob === "string" && dob.trim().length > 0;
+  if (!hasDob && !certifiedOptionalFields.includes("fechaNacimiento")) {
+    return "Tu identidad fue verificada correctamente. Completa tu fecha de nacimiento y pulsa Guardar Datos Personales para finalizar esta sección.";
+  }
+  return "Tu identidad fue verificada correctamente.";
+}
+
 function updateProfileCompletion(user: UserDocument): void {
   const profile = user.profile ?? {};
   let completedSections = [...(user.completedSections ?? [])];
@@ -394,6 +409,10 @@ export class IdentityVerificationService {
 
     return {
       identityVerified: user.identityVerified ?? false,
+      identityCertifiedFields: getCertifiedOptionalPersonalFields(
+        record,
+        personal,
+      ),
       verifiedAt: user.identityVerifiedAt
         ? user.identityVerifiedAt.toISOString()
         : null,
@@ -431,6 +450,10 @@ export class IdentityVerificationService {
         message: "Tu identidad ya se encuentra verificada.",
         checks: null,
         autoFilledFields: [],
+        identityCertifiedFields: getCertifiedOptionalPersonalFields(
+          user.identityVerification,
+          user.profile?.["datos-personales"],
+        ),
         officialData: {
           fullName: user.identityVerification.fullName,
           dateOfBirth: user.identityVerification.dateOfBirth,
@@ -689,11 +712,20 @@ export class IdentityVerificationService {
       `Identity verified for user ${userId} doc ${maskDocument(documentNumber)} (${verifikType})`,
     );
 
+    const identityCertifiedFields = getCertifiedOptionalPersonalFields(
+      user.identityVerification,
+      updatedPersonal,
+    );
+
     return {
       verified: true,
-      message: "Tu identidad fue verificada correctamente.",
+      message: buildIdentitySuccessMessage(
+        updatedPersonal,
+        identityCertifiedFields,
+      ),
       checks,
       autoFilledFields,
+      identityCertifiedFields,
       officialData: {
         fullName: user.identityVerification.fullName,
         firstName: user.identityVerification.firstName,

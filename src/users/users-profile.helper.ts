@@ -122,6 +122,44 @@ const KYC_LOCKED_PERSONAL_FIELDS = [
 
 const KYC_LOCKED_IF_POPULATED_FIELDS = ["fechaNacimiento", "genero"] as const;
 
+export interface CertifiedIdentitySnapshot {
+  dateOfBirth?: string | null;
+  gender?: string | null;
+}
+
+function hasNonEmptyString(val: unknown): boolean {
+  return typeof val === "string" && val.trim().length > 0;
+}
+
+/**
+ * Returns optional `datos-personales` fields that were actually returned and
+ * certified by the official identity provider (Verifik). Fields not returned
+ * by the provider (e.g. standard `/v2/co/cedula` which omits DOB and gender)
+ * remain user-editable so members can complete and correct them.
+ */
+export function getCertifiedOptionalPersonalFields(
+  identityVerification?: CertifiedIdentitySnapshot | null,
+  personalSection?: Record<string, unknown> | null,
+): string[] {
+  if (!identityVerification) return [];
+  const certified: string[] = [];
+  const hasDob = hasNonEmptyString(identityVerification.dateOfBirth);
+  const hasGender = hasNonEmptyString(identityVerification.gender);
+  if (
+    hasDob &&
+    (!personalSection || hasNonEmptyString(personalSection.fechaNacimiento))
+  ) {
+    certified.push("fechaNacimiento");
+  }
+  if (
+    hasGender &&
+    (!personalSection || hasNonEmptyString(personalSection.genero))
+  ) {
+    certified.push("genero");
+  }
+  return certified;
+}
+
 function normalizePlateValue(val: unknown): string {
   if (typeof val !== "string") return "";
   return val
@@ -165,6 +203,7 @@ function mergePreservedFields(
 function mergeVerifiedPersonalSection(
   existing: Record<string, unknown>,
   sanitizedData: Record<string, unknown>,
+  certifiedOptionalFields: readonly string[],
 ): Record<string, unknown> {
   const merged = mergePreservedFields(
     existing,
@@ -172,8 +211,9 @@ function mergeVerifiedPersonalSection(
     KYC_LOCKED_PERSONAL_FIELDS,
   );
   for (const field of KYC_LOCKED_IF_POPULATED_FIELDS) {
+    if (!certifiedOptionalFields.includes(field)) continue;
     const prevVal = existing[field];
-    if (typeof prevVal === "string" && prevVal.trim().length > 0) {
+    if (hasNonEmptyString(prevVal)) {
       merged[field] = prevVal;
     }
   }
@@ -208,6 +248,7 @@ function applySectionToProfile(
   sectionId: string,
   sanitizedData: Record<string, unknown>,
   isIdentityVerified = false,
+  certifiedOptionalFields: readonly string[] = [],
 ): void {
   const existing =
     (profile[sectionId] as Record<string, unknown> | undefined) ?? {};
@@ -217,7 +258,11 @@ function applySectionToProfile(
       break;
     case "datos-personales":
       profile[sectionId] = isIdentityVerified
-        ? mergeVerifiedPersonalSection(existing, sanitizedData)
+        ? mergeVerifiedPersonalSection(
+            existing,
+            sanitizedData,
+            certifiedOptionalFields,
+          )
         : sanitizedData;
       break;
     case "contacto":
@@ -343,11 +388,19 @@ export async function executeUpdateProfileSection(
 
   handleSectionPreUpdates(user, sectionId, sanitizedData);
 
+  const certifiedOptionalFields = user.identityVerified
+    ? getCertifiedOptionalPersonalFields(
+        user.identityVerification,
+        profile["datos-personales"],
+      )
+    : [];
+
   applySectionToProfile(
     profile,
     sectionId,
     sanitizedData,
     Boolean(user.identityVerified),
+    certifiedOptionalFields,
   );
 
   const mergedSection = profile[sectionId] ?? sanitizedData;

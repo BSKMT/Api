@@ -28,6 +28,7 @@ import { GarageService } from "../garage/garage.service";
 import { IdentityVerificationService } from "./identity-verification.service";
 import { VerifyProfileMotorcycleDto } from "./dto/verify-profile-motorcycle.dto";
 import { REQUIRED_PROFILE_SECTIONS } from "../users/schemas/user.schema";
+import { getCertifiedOptionalPersonalFields } from "../users/users-profile.helper";
 import { ParseObjectIdPipe } from "../common/pipes/parse-object-id.pipe";
 
 export class RespondFriendRequestDto {
@@ -79,6 +80,8 @@ export class ProfileController {
         completedSections: [],
         profileCompleted: false,
         totalSections: REQUIRED_PROFILE_SECTIONS.length,
+        identityVerified: false,
+        identityCertifiedFields: [],
       };
 
     return {
@@ -91,6 +94,10 @@ export class ProfileController {
       email: fullUser.email,
       emailVerified: fullUser.emailVerified ?? false,
       identityVerified: fullUser.identityVerified ?? false,
+      identityCertifiedFields: getCertifiedOptionalPersonalFields(
+        fullUser.identityVerification,
+        fullUser.profile?.["datos-personales"],
+      ),
       phone: fullUser.phone ?? null,
       phoneVerified: fullUser.phoneVerified ?? false,
       pendingPhone: fullUser.pendingPhone ?? null,
@@ -123,6 +130,10 @@ export class ProfileController {
       completedSections: updated.completedSections,
       profileCompleted: updated.profileCompleted,
       identityVerified: updated.identityVerified ?? false,
+      identityCertifiedFields: getCertifiedOptionalPersonalFields(
+        updated.identityVerification,
+        updated.profile?.["datos-personales"],
+      ),
     };
   }
 

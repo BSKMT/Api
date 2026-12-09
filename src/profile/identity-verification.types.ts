@@ -17,6 +17,7 @@ export interface IdentityCheckResult {
 
 export interface IdentityVerificationStatus {
   identityVerified: boolean;
+  identityCertifiedFields?: string[];
   verifiedAt: string | null;
   document: {
     type: string;
@@ -51,6 +52,7 @@ export interface IdentityVerifyResult {
   message: string;
   checks?: IdentityCheckResult | null;
   autoFilledFields: string[];
+  identityCertifiedFields?: string[];
   officialData: {
     fullName: string;
     firstName?: string | null;

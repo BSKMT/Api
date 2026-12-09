@@ -16,6 +16,7 @@ import { resetIdentityIfDocumentChanged } from "../users/users-official-number.h
 import {
   executeUpdateProfileSection,
   executeDeleteProfileSection,
+  getCertifiedOptionalPersonalFields,
 } from "../users/users-profile.helper";
 import { buildDocumentAlerts } from "../garage/garage-telemetry.helpers";
 
@@ -860,6 +861,159 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
       expect(userWithTypo.profile["datos-personales"]?.fechaNacimiento).toBe(
         "1990-01-01",
       );
+      expect(okRes.identityCertifiedFields).toEqual([
+        "fechaNacimiento",
+        "genero",
+      ]);
+    });
+
+    it("keeps fechaNacimiento and genero editable when Verifik standard /v2/co/cedula omits them, while locking them when certified", async () => {
+      // Standard /v2/co/cedula omits dateOfBirth and gender
+      const stdUser = makeMockUser({
+        profile: {
+          "datos-personales": {
+            tipoDocumento: "Cédula de Ciudadanía",
+            numeroDocumento: "1020304050",
+            primerNombre: "JUAN",
+            primerApellido: "PEREZ",
+          },
+        },
+      });
+      const stdModel = {
+        findById: () => Promise.resolve(stdUser),
+        findOne: () => ({ lean: () => Promise.resolve(null) }),
+      } as unknown as Model<UserDocument>;
+
+      const stdVerifik = {
+        isConfigured: () => true,
+        verifyCedulaPremium: () =>
+          Promise.resolve({
+            ok: true as const,
+            record: {
+              documentType: "CC",
+              documentNumber: "1020304050",
+              fullName: "JUAN PEREZ",
+              firstName: "JUAN",
+              lastName: "PEREZ",
+              arrayName: ["JUAN", "PEREZ"],
+              dateOfBirth: null,
+              gender: null,
+              status: null,
+              expirationDate: null,
+              verifikId: "vfk-std-1",
+            },
+          }),
+        getDriverLicense: () =>
+          Promise.resolve({
+            documentNumber: "1020304050",
+            documentType: "CC",
+            status: "NO_REGISTRA" as const,
+            categories: [],
+            expeditionDate: null,
+            expiryDate: null,
+          }),
+      } as unknown as VerifikService;
+
+      const svc = new IdentityVerificationService(
+        stdModel,
+        stdVerifik,
+        makeKvCacheMock([]),
+      );
+      const verifyRes = await svc.verifyIdentity(stdUser._id);
+      expect(verifyRes.verified).toBe(true);
+      expect(verifyRes.identityCertifiedFields).toEqual([]);
+      expect(stdUser.completedSections).not.toContain("datos-personales");
+
+      // User completes fechaNacimiento and genero manually
+      await executeUpdateProfileSection(
+        stdModel,
+        stdUser._id,
+        "datos-personales",
+        {
+          primerNombre: "FORGED",
+          primerApellido: "HACKED",
+          numeroDocumento: "9999999999",
+          fechaNacimiento: "1992-08-14",
+          genero: "Masculino",
+          lugarNacimiento: "Bogotá",
+        },
+      );
+      expect(stdUser.profile["datos-personales"]?.primerNombre).toBe("JUAN");
+      expect(stdUser.profile["datos-personales"]?.primerApellido).toBe("PEREZ");
+      expect(stdUser.profile["datos-personales"]?.numeroDocumento).toBe(
+        "1020304050",
+      );
+      expect(stdUser.profile["datos-personales"]?.fechaNacimiento).toBe(
+        "1992-08-14",
+      );
+      expect(stdUser.profile["datos-personales"]?.genero).toBe("Masculino");
+      expect(stdUser.completedSections).toContain("datos-personales");
+
+      // User can STILL correct fechaNacimiento and genero later because Verifik did not certify them
+      await executeUpdateProfileSection(
+        stdModel,
+        stdUser._id,
+        "datos-personales",
+        {
+          fechaNacimiento: "1992-08-15",
+          genero: "Prefiero no decir",
+        },
+      );
+      expect(stdUser.profile["datos-personales"]?.fechaNacimiento).toBe(
+        "1992-08-15",
+      );
+      expect(stdUser.profile["datos-personales"]?.genero).toBe(
+        "Prefiero no decir",
+      );
+
+      // When Verifik DID certify dateOfBirth & gender, backend locks both against tampering
+      const premUser = makeMockUser({
+        identityVerified: true,
+        identityVerification: {
+          documentType: "CC",
+          documentNumber: "1020304050",
+          fullName: "JUAN PEREZ",
+          dateOfBirth: "1990-05-15",
+          gender: "M",
+        },
+        profile: {
+          "datos-personales": {
+            tipoDocumento: "Cédula de Ciudadanía",
+            numeroDocumento: "1020304050",
+            primerNombre: "JUAN",
+            primerApellido: "PEREZ",
+            nacionalidad: "Colombiana",
+            fechaNacimiento: "1990-05-15",
+            genero: "Masculino",
+          },
+        },
+      });
+      expect(
+        getCertifiedOptionalPersonalFields(
+          premUser.identityVerification as {
+            dateOfBirth?: string | null;
+            gender?: string | null;
+          },
+          premUser.profile["datos-personales"],
+        ),
+      ).toEqual(["fechaNacimiento", "genero"]);
+
+      const premModel = {
+        findById: () => Promise.resolve(premUser),
+      } as unknown as Model<UserDocument>;
+      await executeUpdateProfileSection(
+        premModel,
+        premUser._id,
+        "datos-personales",
+        {
+          fechaNacimiento: "2001-01-01",
+          genero: "Femenino",
+        },
+      );
+      expect(premUser.profile["datos-personales"]?.fechaNacimiento).toBe(
+        "1990-05-15",
+      );
+      expect(premUser.profile["datos-personales"]?.genero).toBe("Masculino");
     });
   });
 });
