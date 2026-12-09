@@ -47,11 +47,13 @@ export class ChannelVerificationService {
       5 * 60 * 1000,
       3,
       this.kvCache,
+      "phone",
     );
     this.emailThrottle = new ChannelThrottleStore(
       5 * 60 * 1000,
       3,
       this.kvCache,
+      "email",
     );
   }
 
@@ -241,6 +243,7 @@ export class ChannelVerificationService {
       );
     }
 
+    const previousEmail = user.email;
     await updateBetterAuthEmail(
       user.betterAuthId,
       normalizedEmail,
@@ -251,7 +254,18 @@ export class ChannelVerificationService {
     user.emailVerified = true;
     user.pendingEmail = null;
     user.pendingEmailVerificationId = null;
-    await user.save();
+    try {
+      await user.save();
+    } catch (saveErr: unknown) {
+      if (previousEmail && user.betterAuthId) {
+        await updateBetterAuthEmail(
+          user.betterAuthId,
+          previousEmail,
+          this.logger,
+        ).catch(() => {});
+      }
+      throw saveErr;
+    }
 
     // F-10: Invalidate auth KV cache and revoke other sessions on email change.
     await this.invalidateSessionsAfterEmailChange(

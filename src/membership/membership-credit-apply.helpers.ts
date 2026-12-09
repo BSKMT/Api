@@ -140,7 +140,7 @@ export async function revertCreditIfUsed(
       creditUsedAmount: { $gt: 0 },
     },
     { $set: { creditReverted: true } },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!claimed) {
     return;

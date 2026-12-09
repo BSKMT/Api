@@ -107,7 +107,7 @@ export async function dispatchConfirmedCourseTicketNotification(
         confirmationEmailSentAt: new Date(),
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!claimed) {
     return;

@@ -167,7 +167,7 @@ export async function applyBoldVoucherBody(
   const prior = await deps.transactionModel.findOneAndUpdate(
     filter,
     { $set: setFields },
-    { new: false },
+    { returnDocument: "before" },
   );
   if (!prior) {
     deps.logger.warn(
@@ -237,7 +237,7 @@ export async function syncWithBold(
       ],
     },
     { $set: { lastBoldSyncAt: now } },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!claimedSync) {
     return;

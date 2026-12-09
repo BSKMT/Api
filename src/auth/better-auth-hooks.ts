@@ -1,4 +1,5 @@
 import { Logger } from "@nestjs/common";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Db, ObjectId } from "mongodb";
 import type {
   BetterAuthApiErrorCtor,
@@ -35,6 +36,19 @@ async function isStaffOrSubroleUser(
     STAFF_PORTAL_ROLES.has(role) ||
     (typeof subrol === "string" && subrol.trim().length > 0)
   );
+}
+
+const staffProvisioningStorage = new AsyncLocalStorage<boolean>();
+
+/**
+ * Executes a server-side staff provisioning callback (Admin/SuperAdmin/Gestor creation)
+ * allowing institutional `@bskmt.com` addresses strictly inside trusted internal flows,
+ * while keeping public self-registration blocked from `@bskmt.com`.
+ */
+export function runWithStaffEmailProvisioning<T>(
+  fn: () => Promise<T>,
+): Promise<T> {
+  return staffProvisioningStorage.run(true, fn);
 }
 
 export const ALLOWED_USER_EMAIL_DOMAINS = new Set([
@@ -129,7 +143,10 @@ export function createBetterAuthHooks(
         before: (user: BetterAuthUser): { data: BetterAuthUser } => {
           const email = (user.email ?? "").toLowerCase();
           const domain = email.split("@")[1] ?? "";
-          if (!ALLOWED_DOMAINS.has(domain)) {
+          const isInternalStaffProvisioning =
+            staffProvisioningStorage.getStore() === true &&
+            domain === "bskmt.com";
+          if (!ALLOWED_DOMAINS.has(domain) && !isInternalStaffProvisioning) {
             const message =
               "El dominio del correo no esta permitido. Usa Microsoft (outlook, hotmail, live), Google (gmail), Apple (icloud, me, mac) o Yahoo.";
             if (APIErrorCtor) {

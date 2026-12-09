@@ -93,7 +93,7 @@ export async function executeIncrementPartialPaymentCreditUsedAmount(
   return userModel.findOneAndUpdate(
     filter,
     { $inc: { "partialPaymentCredit.usedAmount": increment } },
-    { new: true },
+    { returnDocument: "after" },
   );
 }
 
@@ -138,7 +138,7 @@ export async function executeRevertPartialPaymentCredit(
       "partialPaymentCredit.usedAmount": { $gte: amount },
     },
     { $inc: { "partialPaymentCredit.usedAmount": -amount } },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (result) return true;
 
@@ -164,7 +164,7 @@ export async function executeIncrementInstallmentsPaid(
   const updated = await userModel.findOneAndUpdate(
     { _id: userId },
     { $inc: { installmentsPaid: 1 } },
-    { new: true },
+    { returnDocument: "after" },
   );
   return updated?.installmentsPaid ?? 0;
 }
@@ -187,7 +187,7 @@ export async function executeIncrementRenewalInstallmentsPaid(
   const updated = await userModel.findOneAndUpdate(
     { _id: userId },
     { $inc: { renewalInstallmentsPaid: 1 } },
-    { new: true },
+    { returnDocument: "after" },
   );
   return updated?.renewalInstallmentsPaid ?? 0;
 }

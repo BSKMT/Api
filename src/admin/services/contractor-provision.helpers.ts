@@ -6,6 +6,7 @@ import {
   UserSubrole,
 } from "../../users/schemas/user.schema";
 import { getAuth, getMongoDb } from "../../auth/better-auth";
+import { runWithStaffEmailProvisioning } from "../../auth/better-auth-hooks";
 import { cleanupOrphanBetterAuthUser } from "../../auth/better-auth-user-sync.helper";
 import { generateBskmtUsername } from "../../common/utils/username-generator.util";
 import { maskEmail } from "../../common/utils/log-redact.util";
@@ -87,17 +88,19 @@ export async function createBetterAuthAccount(
   let betterAuthId = "";
 
   try {
-    const authRes = await auth.api.signUpEmail({
-      body: {
-        email: email.toLowerCase(),
-        password,
-        name: fullName,
-        primerNombre,
-        segundoNombre: segundoNombre || "",
-        primerApellido,
-        segundoApellido: segundoApellido || "",
-      },
-    });
+    const authRes = await runWithStaffEmailProvisioning(() =>
+      auth.api.signUpEmail({
+        body: {
+          email: email.toLowerCase(),
+          password,
+          name: fullName,
+          primerNombre,
+          segundoNombre: segundoNombre || "",
+          primerApellido,
+          segundoApellido: segundoApellido || "",
+        },
+      }),
+    );
 
     betterAuthId = authRes?.user?.id || "";
   } catch (err: unknown) {
@@ -213,7 +216,7 @@ export async function provisionStaffUser(options: ProvisionStaffOptions) {
     updatedUser = await userModel.findOneAndUpdate(
       { $or: [{ email: norm.email }, { betterAuthId }] },
       { $set: updateFields },
-      { new: true, upsert: true, runValidators: true },
+      { returnDocument: "after", upsert: true, runValidators: true },
     );
 
     await getMongoDb()

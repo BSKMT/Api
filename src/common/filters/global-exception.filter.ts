@@ -147,6 +147,10 @@ export class GlobalExceptionFilter implements ExceptionFilter {
           method: request?.method || "UNKNOWN",
           path: safePath,
           statusCode: status,
+          userId:
+            (request as Request & { user?: { userId?: string } })?.user
+              ?.userId ?? null,
+          userAgent: request?.headers?.["user-agent"] ?? null,
           details: { message },
         });
       }
@@ -185,8 +189,14 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       }
     }
 
+    const isCuratedServiceUnavailable =
+      status === Number(HttpStatus.SERVICE_UNAVAILABLE) &&
+      message.length > 0 &&
+      message.every((m) => typeof m === "string" && m.trim().length > 0);
     const clientMessage =
-      status >= 500 ? ["Error interno del servidor"] : message;
+      status >= 500 && !isCuratedServiceUnavailable
+        ? ["Error interno del servidor"]
+        : message;
 
     const payload: Record<string, unknown> = {
       statusCode: status,
@@ -246,6 +256,10 @@ export class GlobalExceptionFilter implements ExceptionFilter {
         method: request?.method || "UNKNOWN",
         path: extractSanitizedPath(request),
         statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
+        userId:
+          (request as Request & { user?: { userId?: string } })?.user?.userId ??
+          null,
+        userAgent: request?.headers?.["user-agent"] ?? null,
         details: {
           error:
             exception instanceof Error ? exception.message : String(exception),

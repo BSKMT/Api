@@ -157,6 +157,7 @@ export async function queryPendingRefunds(
           transactionType: CreditTransactionType.CREDIT_REFUNDED,
         })
         .sort({ createdAt: -1 })
+        .limit(1000)
         .lean()
     : [];
 

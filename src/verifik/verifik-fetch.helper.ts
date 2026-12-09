@@ -3,6 +3,7 @@ import { ConfigService } from "@nestjs/config";
 import type { EnvironmentConfig } from "../config/config.interface";
 import { sanitizeForLog } from "../common/utils/log-redact.util";
 import type {
+  VerifikFailureDetails,
   VerifikFailureReason,
   VerifikRawResponse,
 } from "./verifik.interfaces";
@@ -168,11 +169,7 @@ async function readBoundedJsonBody(
   }
 }
 
-type VerifikFetchFailure = {
-  ok: false;
-  reason: VerifikFailureReason;
-  message: string;
-};
+type VerifikFetchFailure = VerifikFailureDetails;
 
 type VerifikFetchResult =
   | { ok: true; response: Response; body: VerifikRawResponse }
@@ -182,7 +179,19 @@ const SERVICE_UNAVAILABLE_FAILURE: VerifikFetchFailure = {
   ok: false,
   reason: "unavailable",
   message: "El servicio de verificación no está disponible.",
+  canFallback: true,
 };
+
+function isVerifikCreditError(body: VerifikRawResponse | null): boolean {
+  if (!body) return false;
+  const combined = [body.code, body.message, body.error]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .join(" ")
+    .toLowerCase();
+  return /credit|balance|saldo|wallet|insufficient|quota|billing|payment/i.test(
+    combined,
+  );
+}
 
 function resolveVerifikRequestContext(
   configService: ConfigService<EnvironmentConfig>,
@@ -195,7 +204,9 @@ function resolveVerifikRequestContext(
     return {
       ok: false,
       reason: "unavailable",
-      message: "El servicio de verificación Verifik no está configurado.",
+      message: "El servicio de verificación de identidad no está configurado.",
+      upstreamCode: "not_configured",
+      canFallback: false,
     };
   }
 
@@ -204,35 +215,94 @@ function resolveVerifikRequestContext(
   const baseUrl = validateVerifikBaseUrl(configuredUrl);
   if (!baseUrl) {
     logger.error("Verifik request blocked: VERIFIK_API_URL failed allowlist");
-    return SERVICE_UNAVAILABLE_FAILURE;
+    return {
+      ...SERVICE_UNAVAILABLE_FAILURE,
+      upstreamCode: "invalid_base_url",
+      canFallback: false,
+    };
   }
 
   return { ok: true, token, baseUrl };
 }
 
-function classifyVerifikHttpFailure(
+function resolveVerifikAuthHint(
+  isUnauthorized: boolean,
+  creditExhausted: boolean,
+): string {
+  if (isUnauthorized) {
+    return "check VERIFIK_API_TOKEN (Verifik JWT expires every 30 days)";
+  }
+  if (creditExhausted) {
+    return "Verifik account credits exhausted";
+  }
+  return "check Verifik plan permissions or account credits";
+}
+
+function resolveVerifikUpstreamCode(
+  errorBody: { code?: unknown } | null,
+  creditExhausted: boolean,
+  rawDetail: string,
+): string {
+  if (typeof errorBody?.code === "string" && errorBody.code.trim()) {
+    return sanitizeForLog(errorBody.code.trim()).slice(0, 80);
+  }
+  if (creditExhausted) {
+    return "insufficient_credits";
+  }
+  return rawDetail.slice(0, 80);
+}
+
+async function classifyVerifikAuthFailure(
   response: Response,
   logger: Logger,
   path: string,
-): VerifikFetchFailure | null {
+): Promise<VerifikFetchFailure> {
+  const isUnauthorized = response.status === 401;
+  const errorBody = await readBoundedJsonBody(response, logger, path).catch(
+    () => null,
+  );
+  const rawDetail = errorBody
+    ? sanitizeForLog(extractVerifikRawError(errorBody)).slice(0, 180)
+    : "non-json-or-empty";
+  const creditExhausted = !isUnauthorized && isVerifikCreditError(errorBody);
+  const hint = resolveVerifikAuthHint(isUnauthorized, creditExhausted);
+  logger.error(
+    `Verifik responded ${response.status} for ${path} (${rawDetail}) — ${hint}`,
+  );
+  const upstreamCode = resolveVerifikUpstreamCode(
+    errorBody,
+    creditExhausted,
+    rawDetail,
+  );
+  return {
+    ok: false,
+    reason: isUnauthorized ? "unauthorized" : "forbidden",
+    message: "El servicio de verificación no está disponible.",
+    upstreamStatus: response.status,
+    upstreamCode,
+    canFallback: !isUnauthorized && !creditExhausted,
+  };
+}
+
+async function classifyVerifikHttpFailure(
+  response: Response,
+  logger: Logger,
+  path: string,
+): Promise<VerifikFetchFailure | null> {
   if (response.status >= 300 && response.status < 400) {
     logger.error(
       `Verifik responded with redirect (${response.status}) for ${path} — blocked to protect Bearer token`,
     );
-    return SERVICE_UNAVAILABLE_FAILURE;
+    return {
+      ...SERVICE_UNAVAILABLE_FAILURE,
+      upstreamStatus: response.status,
+      upstreamCode: "redirect",
+      canFallback: true,
+    };
   }
 
   if (response.status === 401 || response.status === 403) {
-    const isUnauthorized = response.status === 401;
-    const hint = isUnauthorized
-      ? "check VERIFIK_API_TOKEN (Verifik JWT expires every 30 days)"
-      : "check Verifik plan permissions or account credits";
-    logger.error(`Verifik responded ${response.status} for ${path} — ${hint}`);
-    return {
-      ok: false,
-      reason: isUnauthorized ? "unauthorized" : "forbidden",
-      message: "El servicio de verificación no está disponible.",
-    };
+    return classifyVerifikAuthFailure(response, logger, path);
   }
 
   return null;
@@ -281,20 +351,36 @@ export async function executeVerifikFetch(
       signal: controller.signal,
     });
 
-    const httpFailure = classifyVerifikHttpFailure(response, logger, path);
+    const httpFailure = await classifyVerifikHttpFailure(
+      response,
+      logger,
+      path,
+    );
     if (httpFailure) {
       return httpFailure;
     }
 
     const body = await readBoundedJsonBody(response, logger, path);
     if (!body) {
-      return SERVICE_UNAVAILABLE_FAILURE;
+      return {
+        ...SERVICE_UNAVAILABLE_FAILURE,
+        upstreamStatus: response.status,
+        upstreamCode: "invalid_json_body",
+        canFallback: true,
+      };
     }
 
     return { ok: true, response, body };
   } catch (err: unknown) {
     logVerifikFetchError(err, logger, path);
-    return SERVICE_UNAVAILABLE_FAILURE;
+    return {
+      ...SERVICE_UNAVAILABLE_FAILURE,
+      upstreamCode:
+        err instanceof Error && err.name === "AbortError"
+          ? "timeout"
+          : "network_error",
+      canFallback: true,
+    };
   } finally {
     clearTimeout(timeout);
   }

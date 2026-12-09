@@ -141,6 +141,26 @@ export class InventorySyncService implements OnModuleInit {
     eventSlug: string,
   ): Promise<number | undefined> {
     if (!this.eventRegistrationModel) return undefined;
+    if (typeof this.eventRegistrationModel.aggregate === "function") {
+      const agg = await this.eventRegistrationModel.aggregate<{
+        total: number;
+      }>([
+        {
+          $match: {
+            eventSlug,
+            status: { $ne: "CANCELLED" },
+            alegraStockSynced: true,
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            total: { $sum: { $max: [1, { $ifNull: ["$seatCount", 1] }] } },
+          },
+        },
+      ]);
+      return agg[0]?.total ?? 0;
+    }
     const rows = await this.eventRegistrationModel
       .find({
         eventSlug,
@@ -148,6 +168,7 @@ export class InventorySyncService implements OnModuleInit {
         alegraStockSynced: true,
       })
       .select("seatCount")
+      .limit(5000)
       .lean();
     return rows.reduce((sum, r) => sum + Math.max(1, r.seatCount ?? 1), 0);
   }
@@ -170,6 +191,14 @@ export class InventorySyncService implements OnModuleInit {
   }
 
   async getSyncConfig(): Promise<InventorySyncConfigDocument> {
+    if (typeof this.configModel.findOneAndUpdate === "function") {
+      const cfg = await this.configModel.findOneAndUpdate(
+        { key: "global" },
+        { $setOnInsert: { key: "global" } },
+        { upsert: true, returnDocument: "after" },
+      );
+      if (cfg) return cfg;
+    }
     let cfg = await this.configModel.findOne({ key: "global" });
     cfg ??= await this.configModel.create({ key: "global" });
     return cfg;
@@ -204,7 +233,7 @@ export class InventorySyncService implements OnModuleInit {
     const updated = await this.configModel.findOneAndUpdate(
       { _id: cfg._id },
       { $set: patch },
-      { new: true },
+      { returnDocument: "after" },
     );
     this.logger.log(
       `InventorySyncConfig updated by actor=${sanitizeForLog(actorId || "system")} syncEnabled=${String(updated?.syncEnabled ?? cfg.syncEnabled)} strictLiveCheck=${String(updated?.strictLiveCheckOnCheckout ?? cfg.strictLiveCheckOnCheckout)}`,
@@ -599,7 +628,9 @@ export class InventorySyncService implements OnModuleInit {
   async linkAlegraItem(dto: LinkAlegraItemDto, actorId = "") {
     const live = await this.alegraService.getItemById(dto.alegraItemId);
     if (!live.ok || !live.item) {
-      throw new NotFoundException("No se encontró el ítem solicitado en Alegra");
+      throw new NotFoundException(
+        "No se encontró el ítem solicitado en Alegra",
+      );
     }
     const branches = await this.branchesService.listBranches(true);
 
@@ -852,12 +883,13 @@ export class InventorySyncService implements OnModuleInit {
     for (const reqItem of items) {
       const p = bySlug.get(reqItem.productSlug);
       if (!p) continue;
-      const entry = (p.branchStocks ?? []).find(
-        (bs) => bs.branchId === branchIdStr,
-      );
-      if (entry && entry.available < reqItem.quantity) {
+      const stocks = Array.isArray(p.branchStocks) ? p.branchStocks : [];
+      if (stocks.length === 0) continue;
+      const entry = stocks.find((bs) => bs.branchId === branchIdStr);
+      const availableInBranch = entry ? entry.available : 0;
+      if (availableInBranch < reqItem.quantity) {
         throw new ConflictException(
-          `Stock insuficiente en ${selectedBranch.name} para "${p.name}" (disponible en tiempo real: ${entry.available}).`,
+          `Stock insuficiente en ${selectedBranch.name} para "${p.name}" (disponible en tiempo real: ${availableInBranch}).`,
         );
       }
     }
@@ -1281,7 +1313,7 @@ export class InventorySyncService implements OnModuleInit {
           ],
         },
         { $set: { reconcileLockUntil: leaseUntil } },
-        { new: true },
+        { returnDocument: "after" },
       );
       if (!acquired) {
         return {
@@ -1375,10 +1407,26 @@ export class InventorySyncService implements OnModuleInit {
         `Alegra inventory sync completed (${sanitizeForLog(triggerSource)}): products=${productsUpdated} events=${eventsUpdated} courses=${coursesUpdated} posMovements=${posInvoicesDetected} (${summary.elapsedMs}ms)`,
       );
       return summary;
+    } catch (err: unknown) {
+      await this.configModel
+        .updateOne(
+          { _id: config._id },
+          {
+            $set: {
+              lastFullSyncAt: new Date(),
+              lastFullSyncStatus: SyncRunStatus.ERROR,
+            },
+          },
+        )
+        .catch(() => {});
+      throw err;
     } finally {
       if (hasLockFn) {
         await this.configModel
-          .updateOne({ _id: config._id }, { $set: { reconcileLockUntil: null } })
+          .updateOne(
+            { _id: config._id, reconcileLockUntil: leaseUntil },
+            { $set: { reconcileLockUntil: null } },
+          )
           .catch(() => {});
       }
     }
@@ -1390,7 +1438,7 @@ export class InventorySyncService implements OnModuleInit {
     const affectedItemIds = new Set<string>();
     const addIfValid = (rawId: unknown) => {
       if (affectedItemIds.size >= MAX_WEBHOOK_ITEM_IDS) return;
-      if (rawId === null || rawId === undefined) return;
+      if (typeof rawId !== "string" && typeof rawId !== "number") return;
       const candidate = String(rawId).trim();
       if (isValidAlegraId(candidate)) {
         affectedItemIds.add(candidate);
@@ -1512,8 +1560,12 @@ export class InventorySyncService implements OnModuleInit {
     const refId = `WEBHOOK-${payload.subject ?? "event"}-${Date.now()}`;
 
     // Process webhook items sequentially to protect Alegra's 150 req/min rate limit.
-    for (const itemId of affectedItemIds) {
-      await this.reconcileWebhookItemId(itemId, branches, pendingAll, refId);
-    }
+    await Array.from(affectedItemIds).reduce<Promise<void>>(
+      (chain, itemId) =>
+        chain.then(() =>
+          this.reconcileWebhookItemId(itemId, branches, pendingAll, refId),
+        ),
+      Promise.resolve(),
+    );
   }
 }

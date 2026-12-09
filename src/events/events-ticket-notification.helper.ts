@@ -59,7 +59,7 @@ export async function dispatchConfirmedEventTicketNotification(
         confirmationEmailSentAt: new Date(),
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!claimed) {
     return;

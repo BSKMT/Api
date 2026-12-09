@@ -121,7 +121,7 @@ export async function executeCancelCourseEnrollment(
       attendanceConfirmed: { $ne: true },
     },
     { $set: { status: "CANCELLED", alegraStockSynced: false } },
-    { new: false },
+    { returnDocument: "before" },
   );
 
   if (!prior) {

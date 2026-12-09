@@ -108,7 +108,6 @@ export class ProfileController {
   }
 
   @Put()
-  @Patch()
   async updateSection(
     @Req() req: AuthenticatedRequest,
     @Body() dto: UpdateProfileSectionDto,
@@ -123,7 +122,16 @@ export class ProfileController {
       sectionId: dto.sectionId,
       completedSections: updated.completedSections,
       profileCompleted: updated.profileCompleted,
+      identityVerified: updated.identityVerified ?? false,
     };
+  }
+
+  @Patch()
+  async patchSection(
+    @Req() req: AuthenticatedRequest,
+    @Body() dto: UpdateProfileSectionDto,
+  ) {
+    return this.updateSection(req, dto);
   }
 
   @Delete()

@@ -63,16 +63,27 @@ async function voidPendingShopTransactions(
   }
 }
 
+export interface CancelPendingOrdersOptions {
+  userId?: string;
+  logger?: Logger;
+  transactionModel?: Model<TransactionDocument>;
+  kvCache?: KvCacheService;
+  inventoryOperationsService?: InventoryOperationsService;
+}
+
 export async function cancelPendingOrdersOlderThan(
   orderModel: Model<OrderDocument>,
   productModel: Model<ProductDocument>,
   cutoff: Date,
-  userId?: string,
-  logger?: Logger,
-  transactionModel?: Model<TransactionDocument>,
-  kvCache?: KvCacheService,
-  inventoryOperationsService?: InventoryOperationsService,
+  options: CancelPendingOrdersOptions = {},
 ): Promise<number> {
+  const {
+    userId,
+    logger,
+    transactionModel,
+    kvCache,
+    inventoryOperationsService,
+  } = options;
   const log = logger ?? new Logger("ShopOrderHelpers");
   const filter: Record<string, unknown> = {
     status: OrderStatus.PENDING,
@@ -95,7 +106,7 @@ export async function cancelPendingOrdersOlderThan(
             alegraSyncStatus: OrderAlegraSyncStatus.RESTORED,
           },
         },
-        { new: true },
+        { returnDocument: "after" },
       );
       if (updated) {
         const snapshots = await restoreOrderStock(
@@ -283,7 +294,7 @@ async function deductFreeOrderFromAlegra(
         .catch(() => null),
     ),
   );
-  const allSucceeded = results.every((adjId) => Boolean(adjId));
+  const allSucceeded = results.every(Boolean);
   await deps.orderModel.updateOne(
     { _id: saved._id },
     {
@@ -327,16 +338,13 @@ export async function executeCreateOrder(
     const holdMinutes =
       syncConfig?.pendingOrderHoldMinutes ?? DEFAULT_HOLD_MINUTES;
     const cutoff = new Date(Date.now() - holdMinutes * 60 * 1000);
-    await cancelPendingOrdersOlderThan(
-      orderModel,
-      productModel,
-      cutoff,
+    await cancelPendingOrdersOlderThan(orderModel, productModel, cutoff, {
       userId,
       logger,
       transactionModel,
       kvCache,
       inventoryOperationsService,
-    );
+    });
 
     const pendingOrdersCount = await orderModel.countDocuments({
       userId,
@@ -499,7 +507,7 @@ export async function executeCancelOrder(
         alegraSyncStatus: OrderAlegraSyncStatus.RESTORED,
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   if (!order) {

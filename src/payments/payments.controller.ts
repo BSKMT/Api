@@ -72,8 +72,7 @@ class WebhookBatchItemDto {
   body!: WebhookBatchBodyDto;
 
   @IsOptional()
-  @IsNumber()
-  timestamp?: number;
+  timestamp?: number | string;
 }
 
 class WebhookBatchPayloadDto {

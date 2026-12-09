@@ -112,7 +112,7 @@ export async function processInvoiceWebhookEvent(
     await invoiceModel.findOneAndUpdate(
       { alegraInvoiceId: rawId },
       { $set: { status: "CANCELLED" } },
-      { new: true },
+      { returnDocument: "after" },
     );
     logger.log(
       `Alegra invoice cancelled: invoiceId=${logId} ref=${maskReference(record.transactionReference)}`,
@@ -150,7 +150,7 @@ export async function processInvoiceWebhookEvent(
     await invoiceModel.findOneAndUpdate(
       { alegraInvoiceId: rawId, status: { $ne: "CANCELLED" } },
       { $set: patch },
-      { new: true },
+      { returnDocument: "after" },
     );
   }
 }

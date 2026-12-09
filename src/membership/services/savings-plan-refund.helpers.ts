@@ -74,7 +74,7 @@ export async function executeRequestRefund(
       installmentsPaid: { $lt: 12 },
     },
     { $set: { status: SavingsPlanStatus.REFUND_REQUESTED } },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!claimedPlan) {
     throw new BadRequestException(
@@ -247,7 +247,7 @@ export async function executeAppealRefund(
         },
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!updated) {
     throw new BadRequestException(
@@ -335,7 +335,7 @@ export async function executeEscalateToLegal(
         },
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!updated) {
     throw new BadRequestException(

@@ -235,7 +235,7 @@ async function appendMembershipAuditWebhookEvent(
   await transactionModel.findOneAndUpdate(
     { _id: transaction._id, ...dedupFilter },
     update,
-    { new: true },
+    { returnDocument: "after" },
   );
 }
 
@@ -350,7 +350,7 @@ export async function processVerifiedMembershipWebhookHelper(
       $set: setFields,
       $push: { webhookEvents: webhookEvent },
     },
-    { new: false },
+    { returnDocument: "before" },
   );
 
   if (!prior) {

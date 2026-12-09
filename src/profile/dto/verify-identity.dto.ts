@@ -28,4 +28,37 @@ export class VerifyIdentityDto {
     message: "expeditionDate debe ser una fecha valida YYYY-MM-DD",
   })
   expeditionDate?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  primerNombre?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  segundoNombre?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  primerApellido?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  segundoApellido?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(10)
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, {
+    message: "fechaNacimiento debe ser una fecha valida YYYY-MM-DD",
+  })
+  fechaNacimiento?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  genero?: string;
 }

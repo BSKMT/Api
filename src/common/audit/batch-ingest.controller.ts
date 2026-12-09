@@ -105,6 +105,11 @@ class IngestEventDto {
   userId?: string | null;
 
   @IsOptional()
+  @IsInt()
+  @Min(0)
+  enqueuedAt?: number;
+
+  @IsOptional()
   @IsObject()
   metadata?: Record<string, unknown>;
 }
@@ -141,7 +146,12 @@ export class BatchIngestController {
 
   @Public()
   @UseGuards(InternalEdgeSecretGuard)
-  @Throttle({ default: { ttl: 60000, limit: 60 } })
+  @Throttle({
+    default: { ttl: 60000, limit: 120 },
+    short: { ttl: 1000, limit: 20 },
+    medium: { ttl: 10000, limit: 60 },
+    long: { ttl: 60000, limit: 120 },
+  })
   @Post("batch-ingest")
   @HttpCode(HttpStatus.OK)
   async handleBatchIngest(

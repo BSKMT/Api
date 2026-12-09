@@ -1,6 +1,6 @@
 import { UnauthorizedException, Logger } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { EnvironmentConfig } from "../config/config.interface";
 
 export function clampPaginationLimit(
@@ -18,23 +18,23 @@ export function assertCronSecret(
   headerSecret: string | undefined,
   authorization: string | undefined,
 ): void {
-  const expected =
-    configService.get<string>("CRON_SECRET", { infer: true }) ?? "";
+  const expected = (
+    configService.get<string>("CRON_SECRET", { infer: true }) ?? ""
+  ).trim();
   if (!expected) {
     throw new UnauthorizedException("CRON_SECRET not configured");
   }
-  const provided =
-    headerSecret ??
-    (authorization?.startsWith("Bearer ")
-      ? authorization.slice("Bearer ".length)
-      : undefined) ??
-    "";
-  const expectedBuf = Buffer.from(expected);
-  const providedBuf = Buffer.from(provided);
-  if (
-    providedBuf.length !== expectedBuf.length ||
-    !timingSafeEqual(providedBuf, expectedBuf)
-  ) {
+  const bearer = authorization?.startsWith("Bearer ")
+    ? authorization.slice("Bearer ".length).trim()
+    : "";
+  const provided = (headerSecret?.trim() || bearer).trim();
+  if (!provided) {
+    logger.warn("Unauthorized cron invocation — secret mismatch (or missing).");
+    throw new UnauthorizedException("Invalid or missing cron secret");
+  }
+  const expectedHash = createHash("sha256").update(expected, "utf8").digest();
+  const providedHash = createHash("sha256").update(provided, "utf8").digest();
+  if (!timingSafeEqual(providedHash, expectedHash)) {
     logger.warn("Unauthorized cron invocation — secret mismatch (or missing).");
     throw new UnauthorizedException("Invalid or missing cron secret");
   }

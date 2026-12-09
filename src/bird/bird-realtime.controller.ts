@@ -205,7 +205,9 @@ export class BirdRealtimeController {
   @Public()
   @Throttle({
     default: { ttl: 60000, limit: 60 },
-    medium: { ttl: 10000, limit: 20 },
+    short: { ttl: 1000, limit: 15 },
+    medium: { ttl: 10000, limit: 30 },
+    long: { ttl: 60000, limit: 120 },
   })
   @Get("bird/config")
   @HttpCode(HttpStatus.OK)
@@ -351,8 +353,10 @@ export class BirdRealtimeController {
 
   @Public()
   @Throttle({
-    default: { ttl: 60000, limit: 120 },
-    medium: { ttl: 10000, limit: 40 },
+    default: { ttl: 60000, limit: 180 },
+    short: { ttl: 1000, limit: 30 },
+    medium: { ttl: 10000, limit: 80 },
+    long: { ttl: 60000, limit: 180 },
   })
   @Post("internal/webhooks/bird/realtime")
   @HttpCode(HttpStatus.OK)

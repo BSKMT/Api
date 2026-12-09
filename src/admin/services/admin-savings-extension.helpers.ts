@@ -73,7 +73,7 @@ export async function executeReviewExtension(
       "extensionRequest.status": "pending",
     },
     { $set: setUpdate },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   if (!plan) {
@@ -205,7 +205,7 @@ export async function executeReviewRefundConsole(
         },
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   if (!req) {

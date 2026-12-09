@@ -24,6 +24,7 @@ import { InventorySyncService } from "../inventory-sync.service";
 import { InventoryEntityType } from "../schemas/inventory-movement.schema";
 import { BranchStatus, type BranchDocument } from "../schemas/branch.schema";
 import { AdjustStockDto, TransferStockDto } from "../dto/inventory.dto";
+import { ensureString } from "../../common/utils/sanitize-query.util";
 
 interface AuthenticatedGestionUser {
   userId: string;
@@ -110,18 +111,28 @@ function canGestionSyncEntity(
 
 function resolveGestionBranchScope(
   user: AuthenticatedGestionUser,
-  requestedBranchId?: string,
+  requestedBranchId?: unknown,
 ): string | undefined {
-  if (isUnrestrictedCaller(user)) return requestedBranchId;
+  const cleanRequested = ensureString(requestedBranchId)?.trim();
+  if (isUnrestrictedCaller(user)) return cleanRequested;
   const assigned = user.assignedBranchId?.trim();
-  if (!assigned) return requestedBranchId;
-  const requested = requestedBranchId?.trim();
-  if (requested && requested !== assigned) {
+  if (!assigned) return cleanRequested;
+  if (cleanRequested && cleanRequested !== assigned) {
     throw new ForbiddenException(
       "Tu cuenta solo está autorizada para operar sobre tu sucursal asignada.",
     );
   }
   return assigned;
+}
+
+function resolveAllowedGestionEntityTypes(
+  user: AuthenticatedGestionUser,
+): InventoryEntityType[] {
+  return [
+    InventoryEntityType.PRODUCT,
+    InventoryEntityType.EVENT,
+    InventoryEntityType.COURSE,
+  ].filter((et) => canGestionAccessEntity(user, et));
 }
 
 function resolveSafeGestionActorLabel(user: AuthenticatedGestionUser): string {
@@ -256,27 +267,37 @@ export class GestionInventoryController {
   @Get("movements")
   async listMovements(
     @Req() req: AuthenticatedGestionRequest,
-    @Query("branchId") branchId?: string,
-    @Query("entityType") entityType?: string,
-    @Query("limit") limit?: string,
+    @Query("branchId") branchId?: unknown,
+    @Query("entityType") entityType?: unknown,
+    @Query("limit") limit?: unknown,
   ) {
     const scopedBranchId = resolveGestionBranchScope(req.user, branchId);
+    const allowedEntityTypes = resolveAllowedGestionEntityTypes(req.user);
+    const requestedType = ensureString(entityType)?.toUpperCase();
+    if (
+      requestedType &&
+      !allowedEntityTypes.includes(requestedType as InventoryEntityType)
+    ) {
+      throw new ForbiddenException(
+        "No tienes permisos para consultar movimientos de esta entidad.",
+      );
+    }
+    const safeLimit = ensureString(limit);
     const result = await this.operationsService.listMovements({
       branchId: scopedBranchId,
-      entityType,
-      limit: limit ? Number.parseInt(limit, 10) : 40,
+      entityType: requestedType,
+      allowedEntityTypes,
+      limit: safeLimit ? Number.parseInt(safeLimit, 10) : 40,
       page: 1,
     });
     return {
       ...result,
-      items: result.items
-        .filter((item) => canGestionAccessEntity(req.user, item.entityType))
-        .map((item) => ({
-          ...item,
-          actorName: item.actorName?.includes("@")
-            ? `staff:${(item.actorId ?? "").slice(-6) || "system"}`
-            : item.actorName,
-        })),
+      items: result.items.map((item) => ({
+        ...item,
+        actorName: item.actorName?.includes("@")
+          ? `staff:${(item.actorId ?? "").slice(-6) || "system"}`
+          : item.actorName,
+      })),
     };
   }
 

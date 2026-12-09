@@ -123,7 +123,7 @@ export class MembershipExpirationService {
         membershipExpiryDate: { $lt: now },
       },
       { membershipGracePeriodEnd: gracePeriodEnd },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (!updateResult) {
       this.logger.log(

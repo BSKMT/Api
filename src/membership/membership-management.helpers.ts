@@ -155,7 +155,7 @@ export async function cancelPendingMembershipTransactionHelper(
       status: "PENDING",
     },
     { $set: { status: "VOIDED" } },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   if (!transaction) {
@@ -176,7 +176,7 @@ export async function cancelPendingMembershipTransactionHelper(
         creditUsedAmount: { $gt: 0 },
       },
       { $set: { creditReverted: true } },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (claimed) {
       const reverted = await deps.usersService.revertPartialPaymentCredit(

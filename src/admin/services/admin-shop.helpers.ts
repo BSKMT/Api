@@ -178,7 +178,7 @@ export async function executeUpdateOrderStatus(
   const saved = await orderModel.findOneAndUpdate(
     { orderNumber, status: previousStatus },
     { $set: updateFields },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!saved) {
     throw new BadRequestException(
@@ -226,9 +226,9 @@ export async function executeUpdateOrderStatus(
     previousStatus !== OrderStatus.CANCELLED
   ) {
     // Preserve prior alegraStockDeducted snapshot before restore so Alegra "in" runs at most once.
-    const savedPlain = (
-      typeof saved.toObject === "function" ? saved.toObject() : saved
-    ) as Record<string, unknown>;
+    const savedPlain = (typeof saved.toObject === "function"
+      ? saved.toObject()
+      : saved) as unknown as Record<string, unknown>;
     const cancelledWithPriorSync = {
       ...savedPlain,
       alegraStockDeducted: Boolean(order.alegraStockDeducted),

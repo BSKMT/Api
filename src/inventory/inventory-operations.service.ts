@@ -118,10 +118,9 @@ export class InventoryOperationsService {
     input: RecordMovementInput,
   ): Promise<InventoryMovementDocument | null> {
     try {
-      const safeActorName =
-        input.actorName && input.actorName.includes("@")
-          ? `staff:${(input.actorId ?? "").slice(-6) || "system"}`
-          : (input.actorName ?? null);
+      const safeActorName = input.actorName?.includes("@")
+        ? `staff:${(input.actorId ?? "").slice(-6) || "system"}`
+        : (input.actorName ?? null);
       return await this.movementModel.create({
         entityType: input.entityType,
         entitySlug: input.entitySlug,
@@ -439,6 +438,57 @@ export class InventoryOperationsService {
     };
   }
 
+  private async syncCapacityAdjustmentWithAlegra(params: {
+    dto: AdjustStockDto;
+    alegraItemId?: string | null;
+    alegraWarehouseId?: string | null;
+    observations: string;
+    failureContext: { subject: string; localField: string };
+  }): Promise<{
+    alegraSynced: boolean;
+    alegraAdjustmentId: string | null;
+    alegraError: string | null;
+  }> {
+    const shouldSync =
+      params.dto.syncToAlegra !== false &&
+      Boolean(params.alegraItemId) &&
+      this.alegraService.isAlegraEnabled();
+    if (!shouldSync || !params.alegraItemId) {
+      return {
+        alegraSynced: false,
+        alegraAdjustmentId: null,
+        alegraError: null,
+      };
+    }
+
+    const adjResult = await this.alegraService.createInventoryAdjustment({
+      date: getBogotaIsoDate(),
+      warehouse: params.alegraWarehouseId
+        ? { id: params.alegraWarehouseId }
+        : undefined,
+      observations: params.observations,
+      items: [
+        {
+          id: params.alegraItemId,
+          type: params.dto.type,
+          unitCost: 0,
+          quantity: params.dto.quantity,
+        },
+      ],
+    });
+    if (!adjResult.adjustment?.id) {
+      throw new BadGatewayException(
+        `No se pudo sincronizar el ajuste de ${params.failureContext.subject} con Alegra POS (${adjResult.error ?? "ALEGRA_ERROR"}). El ${params.failureContext.localField} local no fue alterado.`,
+      );
+    }
+
+    return {
+      alegraSynced: true,
+      alegraAdjustmentId: String(adjResult.adjustment.id),
+      alegraError: null,
+    };
+  }
+
   private async adjustEventCapacity(
     dto: AdjustStockDto,
     actorId: string,
@@ -448,7 +498,12 @@ export class InventoryOperationsService {
     if (!event) {
       throw new NotFoundException("Evento no encontrado");
     }
-    const previousCap = event.maxCapacity ?? 0;
+    if (event.maxCapacity === null || event.maxCapacity === undefined) {
+      throw new BadRequestException(
+        "Este evento tiene aforo ilimitado. Define primero un aforo máximo antes de ajustar cupos.",
+      );
+    }
+    const previousCap = event.maxCapacity;
     const delta = dto.type === "in" ? dto.quantity : -dto.quantity;
     const occupied = (event.registeredCount ?? 0) + (event.posSoldCount ?? 0);
     const nextCap = previousCap + delta;
@@ -458,48 +513,14 @@ export class InventoryOperationsService {
       );
     }
 
-    let alegraSynced = false;
-    let alegraAdjustmentId: string | null = null;
-    let alegraError: string | null = null;
-
-    if (
-      dto.syncToAlegra !== false &&
-      event.alegraItemId &&
-      this.alegraService.isAlegraEnabled()
-    ) {
-      const adjResult = await this.alegraService.createInventoryAdjustment({
-        date: getBogotaIsoDate(),
-        warehouse: event.alegraWarehouseId
-          ? { id: event.alegraWarehouseId }
-          : undefined,
+    const { alegraSynced, alegraAdjustmentId, alegraError } =
+      await this.syncCapacityAdjustmentWithAlegra({
+        dto,
+        alegraItemId: event.alegraItemId,
+        alegraWarehouseId: event.alegraWarehouseId,
         observations: `BSKMT Evento ${event.slug}: ${dto.reason}`,
-        items: [
-          {
-            id: event.alegraItemId,
-            type: dto.type,
-            unitCost: 0,
-            quantity: dto.quantity,
-          },
-        ],
+        failureContext: { subject: "aforo", localField: "aforo" },
       });
-      if (adjResult.adjustment?.id) {
-        alegraSynced = true;
-        alegraAdjustmentId = String(adjResult.adjustment.id);
-      } else {
-        alegraError = adjResult.error;
-      }
-    }
-
-    if (
-      dto.syncToAlegra !== false &&
-      event.alegraItemId &&
-      this.alegraService.isAlegraEnabled() &&
-      !alegraSynced
-    ) {
-      throw new BadGatewayException(
-        `No se pudo sincronizar el ajuste de aforo con Alegra POS (${alegraError ?? "ALEGRA_ERROR"}). El aforo local no fue alterado.`,
-      );
-    }
 
     event.maxCapacity = nextCap;
     if (alegraSynced) {
@@ -570,7 +591,12 @@ export class InventoryOperationsService {
     if (!course) {
       throw new NotFoundException("Curso no encontrado");
     }
-    const previousCap = course.maxCapacity ?? 0;
+    if (course.maxCapacity === null || course.maxCapacity === undefined) {
+      throw new BadRequestException(
+        "Este curso tiene cupo ilimitado. Define primero un cupo máximo antes de ajustar cupos.",
+      );
+    }
+    const previousCap = course.maxCapacity;
     const delta = dto.type === "in" ? dto.quantity : -dto.quantity;
     const occupied = (course.enrolledCount ?? 0) + (course.posSoldCount ?? 0);
     const nextCap = previousCap + delta;
@@ -580,48 +606,14 @@ export class InventoryOperationsService {
       );
     }
 
-    let alegraSynced = false;
-    let alegraAdjustmentId: string | null = null;
-    let alegraError: string | null = null;
-
-    if (
-      dto.syncToAlegra !== false &&
-      course.alegraItemId &&
-      this.alegraService.isAlegraEnabled()
-    ) {
-      const adjResult = await this.alegraService.createInventoryAdjustment({
-        date: getBogotaIsoDate(),
-        warehouse: course.alegraWarehouseId
-          ? { id: course.alegraWarehouseId }
-          : undefined,
+    const { alegraSynced, alegraAdjustmentId, alegraError } =
+      await this.syncCapacityAdjustmentWithAlegra({
+        dto,
+        alegraItemId: course.alegraItemId,
+        alegraWarehouseId: course.alegraWarehouseId,
         observations: `BSKMT Curso ${course.slug}: ${dto.reason}`,
-        items: [
-          {
-            id: course.alegraItemId,
-            type: dto.type,
-            unitCost: 0,
-            quantity: dto.quantity,
-          },
-        ],
+        failureContext: { subject: "cupos", localField: "cupo" },
       });
-      if (adjResult.adjustment?.id) {
-        alegraSynced = true;
-        alegraAdjustmentId = String(adjResult.adjustment.id);
-      } else {
-        alegraError = adjResult.error;
-      }
-    }
-
-    if (
-      dto.syncToAlegra !== false &&
-      course.alegraItemId &&
-      this.alegraService.isAlegraEnabled() &&
-      !alegraSynced
-    ) {
-      throw new BadGatewayException(
-        `No se pudo sincronizar el ajuste de cupos con Alegra POS (${alegraError ?? "ALEGRA_ERROR"}). El cupo local no fue alterado.`,
-      );
-    }
 
     course.maxCapacity = nextCap;
     if (alegraSynced) {
@@ -974,7 +966,12 @@ export class InventoryOperationsService {
       const scopedEntry = cleanBranchId
         ? stocks.find((s) => s.branchId === cleanBranchId)
         : null;
-      const effectiveAvailable = scopedEntry ? scopedEntry.available : p.stock;
+      const effectiveAvailable = cleanBranchId
+        ? (scopedEntry?.available ?? 0)
+        : p.stock;
+      const visibleBranchStocks = cleanBranchId
+        ? stocks.filter((s) => s.branchId === cleanBranchId)
+        : stocks;
       const threshold = p.lowStockThreshold ?? 3;
       return {
         slug: p.slug,
@@ -985,7 +982,7 @@ export class InventoryOperationsService {
         status: p.status,
         publicPrice: p.publicPrice,
         unitCost: p.unitCost ?? 0,
-        stock: p.stock,
+        stock: cleanBranchId ? effectiveAvailable : p.stock,
         scopedAvailable: effectiveAvailable,
         lowStockThreshold: threshold,
         isLowStock: effectiveAvailable <= threshold,
@@ -994,7 +991,7 @@ export class InventoryOperationsService {
         alegraSyncStatus: p.alegraSyncStatus ?? "UNLINKED",
         alegraLastSyncedAt: p.alegraLastSyncedAt ?? null,
         alegraLastSyncError: p.alegraLastSyncError ?? null,
-        branchStocks: stocks,
+        branchStocks: visibleBranchStocks,
       };
     });
 
@@ -1112,6 +1109,7 @@ export class InventoryOperationsService {
 
   async listMovements(filters: {
     entityType?: string;
+    allowedEntityTypes?: InventoryEntityType[];
     entitySlug?: string;
     branchId?: string;
     movementType?: string;
@@ -1124,7 +1122,25 @@ export class InventoryOperationsService {
     const branchId = ensureString(filters.branchId);
     const movementType = ensureString(filters.movementType);
 
-    if (entityType) query.entityType = entityType.toUpperCase();
+    if (entityType) {
+      query.entityType = entityType.toUpperCase();
+    } else if (
+      Array.isArray(filters.allowedEntityTypes) &&
+      filters.allowedEntityTypes.length > 0
+    ) {
+      query.entityType = { $in: filters.allowedEntityTypes };
+    } else if (
+      Array.isArray(filters.allowedEntityTypes) &&
+      filters.allowedEntityTypes.length === 0
+    ) {
+      return {
+        items: [],
+        total: 0,
+        page: 1,
+        limit: parsePositiveInt(filters.limit, 50, 100),
+        totalPages: 1,
+      };
+    }
     if (entitySlug) query.entitySlug = entitySlug;
     if (branchId) query.branchId = branchId;
     if (movementType) query.movementType = movementType.toUpperCase();

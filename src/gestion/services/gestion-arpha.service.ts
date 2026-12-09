@@ -198,7 +198,7 @@ export class GestionArphaService {
         },
       },
       { $set: updateSet },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (!saved) {
       throw new ConflictException(
@@ -421,7 +421,7 @@ export class GestionArphaService {
     const updated = await this.arphaRequestModel.findOneAndUpdate(
       filter,
       updateDoc,
-      { new: true },
+      { returnDocument: "after" },
     );
     if (!updated) {
       throw new ConflictException(

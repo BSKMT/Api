@@ -79,6 +79,8 @@ export class AuthController {
       subrol: fullUser?.subrol ?? null,
       authPortal: user.authPortal ?? "standard",
       adminPermissions: fullUser?.adminPermissions ?? [],
+      assignedBranchId: fullUser?.assignedBranchId ?? null,
+      assignedBranchName: fullUser?.assignedBranchName ?? null,
       contractorInfo: fullUser?.contractorInfo ?? null,
       completedSections: fullUser?.completedSections ?? [],
       profile: fullUser?.profile ?? {},

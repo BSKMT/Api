@@ -93,7 +93,7 @@ export async function executeReviewRefundFinance(
         },
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   if (!req) {
@@ -220,7 +220,7 @@ export async function executeReviewLegalEscalation(
         },
       },
     },
-    { new: true, strict: false },
+    { returnDocument: "after", strict: false },
   );
 
   if (!req) {

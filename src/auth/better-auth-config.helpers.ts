@@ -8,7 +8,7 @@ export const USER_ADDITIONAL_FIELDS = {
   username: {
     type: "string",
     defaultValue: "",
-    input: true,
+    input: false,
     required: false,
   },
   primerNombre: {

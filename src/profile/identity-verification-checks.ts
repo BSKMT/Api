@@ -142,10 +142,11 @@ export function evaluateChecks(
     .filter((part): part is string => Boolean(part))
     .join(" ");
 
+  const joinedParts = [record.firstName, record.lastName]
+    .filter(Boolean)
+    .join(" ");
   const officialName =
-    record.fullName ??
-    [record.firstName, record.lastName].filter(Boolean).join(" ") ??
-    record.arrayName.join(" ");
+    record.fullName || joinedParts || record.arrayName.join(" ");
 
   const names = evaluateNameCheck(declaredFirst, officialName);
   const birthDate =

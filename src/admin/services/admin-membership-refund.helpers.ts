@@ -32,7 +32,7 @@ export async function executeApproveRefund(
         "partialPaymentCredit.notes": "Reembolso aprobado por admin",
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!updated) {
     const user = await userModel.findById(userId);
@@ -117,7 +117,7 @@ export async function executeRejectRefund(
         "partialPaymentCredit.notes": rejectionNotes,
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!updated) {
     const existing = await userModel.findById(userId).select("_id").lean();

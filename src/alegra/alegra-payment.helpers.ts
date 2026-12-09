@@ -85,7 +85,7 @@ export async function claimInvoiceProcessingLock(
       ],
     },
     { $set: claimSet },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (reclaimed) return true;
 
@@ -157,7 +157,7 @@ export async function saveApprovedInvoice(
         errorMessage: null,
       },
     },
-    { upsert: true, new: true },
+    { upsert: true, returnDocument: "after" },
   );
 
   try {
@@ -217,7 +217,7 @@ export async function recordFailedInvoice(
           errorMessage: sanitizeForLog(errorMessage).slice(0, 500),
         },
       },
-      { upsert: true, new: true },
+      { upsert: true, returnDocument: "after" },
     );
 
     if (!updated) {
@@ -351,7 +351,7 @@ export async function executeApprovedPaymentFlow(
           errorMessage: null,
         },
       },
-      { upsert: true, new: true },
+      { upsert: true, returnDocument: "after" },
     );
 
     let paymentId: string | null = null;

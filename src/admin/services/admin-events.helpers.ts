@@ -79,7 +79,7 @@ export async function incrementSeatOnReconfirm(
         },
       },
       { $inc: { registeredCount: safeSeats } },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (!updateResult) {
       throw new BadRequestException(
@@ -146,7 +146,7 @@ export async function executeAdminConfirmRegistration(
   const updated = await registrationModel.findOneAndUpdate(
     { _id: registrationId, status: prevStatus },
     { $set: { status: "CONFIRMED", confirmedAt: new Date() } },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!updated) {
     if (prevStatus === "CANCELLED") {
@@ -188,7 +188,7 @@ export async function executeAdminCancelRegistration(
         alegraStockSynced: false,
       },
     },
-    { new: false },
+    { returnDocument: "before" },
   );
   if (!prior) {
     const existing = await registrationModel.findById(registrationId).lean();
@@ -207,9 +207,9 @@ export async function executeAdminCancelRegistration(
   logger.log(
     `Registration admin-cancelled: id=${sanitizeForLog(registrationId)} actor=${sanitizeForLog(actorId || "unknown")}`,
   );
-  const priorPlain = (
-    typeof prior.toObject === "function" ? prior.toObject() : prior
-  ) as Record<string, unknown>;
+  const priorPlain = (typeof prior.toObject === "function"
+    ? prior.toObject()
+    : prior) as unknown as Record<string, unknown>;
   const cancelled = {
     ...priorPlain,
     status: "CANCELLED",

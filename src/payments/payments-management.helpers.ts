@@ -44,7 +44,7 @@ export async function submitCompanionDataHelper(
         },
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   if (!updated) {
@@ -142,7 +142,7 @@ export async function cancelPendingTransactionHelper(
       status: "PENDING",
     },
     { $set: { status: "VOIDED" } },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   if (!updated) {

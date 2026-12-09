@@ -163,5 +163,5 @@ export async function invalidateBranchesCache(
   kvCache?: KvCacheService,
 ): Promise<void> {
   if (!kvCache) return;
-  await kvCache.delete("branches:public").catch(() => { });
+  await kvCache.delete("branches:public").catch(() => {});
 }

@@ -145,7 +145,7 @@ export class NotificationsService {
     const updated = await this.notificationModel.findOneAndUpdate(
       { _id: notificationId, userId },
       { read: true },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (!updated) {
       throw new NotFoundException("Notificación no encontrada");

@@ -65,7 +65,7 @@ export async function executeRequestExtension(
         extensionRequest,
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!updated) {
     throw new BadRequestException(
@@ -138,7 +138,7 @@ export async function executeReinstateMembership(
         excessInstallments: excess,
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!claimed) {
     throw new BadRequestException(

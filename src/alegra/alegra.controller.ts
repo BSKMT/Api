@@ -139,17 +139,28 @@ export class AlegraController {
     @Optional() private readonly kvCache?: KvCacheService,
   ) {}
 
-  private async isDuplicateWebhookEvent(rawContent: string): Promise<boolean> {
-    if (!this.kvCache || !rawContent) return false;
+  private getWebhookDedupKey(rawContent: string): string {
     const digest = createHash("sha256")
       .update(rawContent)
       .digest("hex")
       .slice(0, 32);
-    const key = `alegra:wh:dedup:${digest}`;
+    return `alegra:wh:dedup:${digest}`;
+  }
+
+  private async isDuplicateWebhookEvent(rawContent: string): Promise<boolean> {
+    if (!this.kvCache || !rawContent) return false;
+    const key = this.getWebhookDedupKey(rawContent);
     const seen = await this.kvCache.get<boolean>(key, true).catch(() => null);
     if (seen) return true;
     await this.kvCache.set(key, true, 300, true).catch(() => {});
     return false;
+  }
+
+  private async releaseWebhookDedup(rawContent: string): Promise<void> {
+    if (!this.kvCache || !rawContent) return;
+    await this.kvCache
+      .delete(this.getWebhookDedupKey(rawContent), true)
+      .catch(() => {});
   }
 
   @Public()
@@ -216,7 +227,12 @@ export class AlegraController {
 
     const safePayload = safeParseAlegraJson(rawText);
     if (safePayload) {
-      await this.alegraService.handleWebhook(safePayload);
+      try {
+        await this.alegraService.handleWebhook(safePayload);
+      } catch (err) {
+        await this.releaseWebhookDedup(rawText);
+        throw err;
+      }
     }
 
     return { received: true };
@@ -260,6 +276,7 @@ export class AlegraController {
       await this.alegraService.handleWebhook(parsed, { rethrowOnError: true });
       return null;
     } catch (err: unknown) {
+      await this.releaseWebhookDedup(rawBody);
       this.logger.warn(
         `Edge Alegra webhook batch item failed id=${sanitizeForLog(msgId)}: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
       );
@@ -294,18 +311,22 @@ export class AlegraController {
     }
 
     const messages = Array.isArray(payload?.batch) ? payload.batch : [];
-    const failedIds: string[] = [];
 
     // Process sequentially to avoid concurrent full reconciliations and Alegra 429 bursts.
-    for (const msg of messages) {
-      const failedId = await this.processWebhookBatchMessage(
-        msg,
-        configuredSecret,
-      );
-      if (failedId) {
-        failedIds.push(failedId);
-      }
-    }
+    const failedIds = await messages.reduce<Promise<string[]>>(
+      (chain, msg) =>
+        chain.then(async (acc) => {
+          const failedId = await this.processWebhookBatchMessage(
+            msg,
+            configuredSecret,
+          );
+          if (failedId) {
+            acc.push(failedId);
+          }
+          return acc;
+        }),
+      Promise.resolve([]),
+    );
 
     return { received: true, processed: messages.length, failedIds };
   }

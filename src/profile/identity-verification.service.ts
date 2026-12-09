@@ -53,6 +53,8 @@ import {
   extractAndValidateDocument,
   handleLookupFailure,
   callVerifikService,
+  isAutoVerifiableDocumentType,
+  mergeDeclaredPersonalForKyc,
 } from "./identity-verification.helpers";
 import { KvCacheService } from "../kv/kv-cache.service";
 import { isSectionValid } from "../users/users-profile.helper";
@@ -328,6 +330,22 @@ export class IdentityVerificationService {
     this.licenseThrottle = new IdentityAttemptThrottle(this.kvCache);
   }
 
+  private resolveKycAuditStatus(
+    severity: AuditSeverity,
+    statusCode?: number,
+  ): number {
+    if (statusCode !== undefined) {
+      return statusCode;
+    }
+    if (severity === AuditSeverity.INFO) {
+      return 200;
+    }
+    if (severity === AuditSeverity.ERROR) {
+      return 503;
+    }
+    return 400;
+  }
+
   private recordKycAudit(
     eventType: string,
     severity: AuditSeverity,
@@ -335,7 +353,9 @@ export class IdentityVerificationService {
     documentNumber: string,
     details?: Record<string, unknown>,
     path = "/api/profile/identity/verify",
+    statusCode?: number,
   ): void {
+    const resolvedStatus = this.resolveKycAuditStatus(severity, statusCode);
     this.securityAudit
       ?.recordEvent({
         requestId: `kyc-${Date.now()}`,
@@ -344,7 +364,7 @@ export class IdentityVerificationService {
         clientIp: "server",
         method: "POST",
         path,
-        statusCode: severity === AuditSeverity.INFO ? 200 : 400,
+        statusCode: resolvedStatus,
         userId,
         details: {
           maskedDocument: maskDocument(documentNumber),
@@ -399,6 +419,95 @@ export class IdentityVerificationService {
     };
   }
 
+  private handleAlreadyVerifiedUser(
+    user: UserDocument,
+    userId: string,
+    documentNumber: string,
+    verifikType: string,
+  ): IdentityVerifyResult {
+    if (user.identityVerification?.documentNumber === documentNumber) {
+      return {
+        verified: true,
+        message: "Tu identidad ya se encuentra verificada.",
+        checks: null,
+        autoFilledFields: [],
+        officialData: {
+          fullName: user.identityVerification.fullName,
+          dateOfBirth: user.identityVerification.dateOfBirth,
+          gender: user.identityVerification.gender,
+          documentStatus: user.identityVerification.documentStatus,
+          documentType: user.identityVerification.documentType,
+          documentNumber: user.identityVerification.documentNumber,
+        },
+        profile: user.profile,
+        completedSections: user.completedSections,
+        profileCompleted: user.profileCompleted,
+      };
+    }
+    this.recordKycAudit(
+      "IDENTITY_VERIFICATION_REVERIFY_BLOCKED",
+      AuditSeverity.WARN,
+      userId,
+      documentNumber,
+      { verifikType },
+    );
+    throw new ConflictException(
+      "Tu cuenta ya cuenta con una identidad verificada para otro documento. Contacta a soporte para cualquier corrección.",
+    );
+  }
+
+  private async executeThrottledIdentityLookup(
+    userId: string,
+    verifikType: Parameters<typeof callVerifikService>[1],
+    documentNumber: string,
+    verifikExpeditionDate: string | null,
+  ) {
+    await this.throttle.enforce(userId);
+    await this.throttle.acquireInFlight(userId);
+
+    let lookup: Awaited<ReturnType<typeof callVerifikService>>;
+    let shouldCountAttempt = false;
+    try {
+      lookup = await callVerifikService(
+        this.verifikService,
+        verifikType,
+        documentNumber,
+        verifikExpeditionDate,
+      );
+      shouldCountAttempt =
+        lookup.ok ||
+        lookup.reason === "not_found" ||
+        lookup.reason === "invalid_input";
+    } finally {
+      if (shouldCountAttempt) {
+        await this.throttle.record(userId);
+      }
+      await this.throttle.releaseInFlight(userId);
+    }
+
+    if (!lookup.ok) {
+      if (lookup.reason !== "not_found" && lookup.reason !== "invalid_input") {
+        this.recordKycAudit(
+          "IDENTITY_VERIFICATION_UPSTREAM_ERROR",
+          AuditSeverity.ERROR,
+          userId,
+          documentNumber,
+          {
+            verifikType,
+            reason: lookup.reason,
+            upstreamStatus: lookup.upstreamStatus ?? null,
+            upstreamCode: lookup.upstreamCode ?? null,
+          },
+          "/api/profile/identity/verify",
+          503,
+        );
+      }
+      handleLookupFailure(lookup, userId, documentNumber, this.logger);
+    }
+
+    return lookup.record;
+  }
+
   /** Runs the KYC verification for the document provided or stored in user's profile. */
   async verifyIdentity(
     userId: string,
@@ -416,38 +525,22 @@ export class IdentityVerificationService {
     }
 
     const personal = user.profile?.["datos-personales"] ?? {};
+    const declaredPersonal = mergeDeclaredPersonalForKyc(personal, dto);
     const { verifikType, documentNumber, verifikExpeditionDate } =
-      extractAndValidateDocument(personal, dto);
+      extractAndValidateDocument(declaredPersonal, dto);
+
+    if (!isAutoVerifiableDocumentType(verifikType)) {
+      throw new BadRequestException(
+        `El tipo de documento '${verifikType}' no es admitido para verificación automática de identidad.`,
+      );
+    }
 
     if (user.identityVerified) {
-      if (user.identityVerification?.documentNumber === documentNumber) {
-        return {
-          verified: true,
-          message: "Tu identidad ya se encuentra verificada.",
-          checks: null,
-          autoFilledFields: [],
-          officialData: {
-            fullName: user.identityVerification.fullName,
-            dateOfBirth: user.identityVerification.dateOfBirth,
-            gender: user.identityVerification.gender,
-            documentStatus: user.identityVerification.documentStatus,
-            documentType: user.identityVerification.documentType,
-            documentNumber: user.identityVerification.documentNumber,
-          },
-          profile: user.profile,
-          completedSections: user.completedSections,
-          profileCompleted: user.profileCompleted,
-        };
-      }
-      this.recordKycAudit(
-        "IDENTITY_VERIFICATION_REVERIFY_BLOCKED",
-        AuditSeverity.WARN,
+      return this.handleAlreadyVerifiedUser(
+        user,
         userId,
         documentNumber,
-        { verifikType },
-      );
-      throw new ConflictException(
-        "Tu cuenta ya cuenta con una identidad verificada para otro documento. Contacta a soporte para cualquier corrección.",
+        verifikType,
       );
     }
 
@@ -475,28 +568,13 @@ export class IdentityVerificationService {
       );
     }
 
-    await this.throttle.enforce(userId);
-    await this.throttle.acquireInFlight(userId);
-
-    let lookup: Awaited<ReturnType<typeof callVerifikService>>;
-    try {
-      lookup = await callVerifikService(
-        this.verifikService,
-        verifikType,
-        documentNumber,
-        verifikExpeditionDate,
-      );
-    } finally {
-      await this.throttle.record(userId);
-      await this.throttle.releaseInFlight(userId);
-    }
-
-    if (!lookup.ok) {
-      handleLookupFailure(lookup, userId, documentNumber, this.logger);
-    }
-
-    const record = lookup.record;
-    const checks = evaluateChecks(personal, verifikType, record);
+    const record = await this.executeThrottledIdentityLookup(
+      userId,
+      verifikType,
+      documentNumber,
+      verifikExpeditionDate,
+    );
+    const checks = evaluateChecks(declaredPersonal, verifikType, record);
 
     const failed = collectFailures(checks, record, verifikType);
     if (failed.length > 0) {
@@ -525,7 +603,7 @@ export class IdentityVerificationService {
       filled: autoFilledFields,
       parsedNames,
     } = applyOfficialPersonalData(
-      personal,
+      declaredPersonal,
       record,
       verifikType,
       documentNumber,
@@ -682,14 +760,18 @@ export class IdentityVerificationService {
     await this.licenseThrottle.acquireInFlight(throttleKey);
 
     let lic: VerifikDriverLicenseRecord;
+    let shouldCountLicenseAttempt = false;
     try {
       lic = await this.verifikService.getDriverLicense(
         docType,
         docNumber,
         primerApellido,
       );
+      shouldCountLicenseAttempt = lic.status !== "DESCONOCIDO";
     } finally {
-      await this.licenseThrottle.record(throttleKey);
+      if (shouldCountLicenseAttempt) {
+        await this.licenseThrottle.record(throttleKey);
+      }
       await this.licenseThrottle.releaseInFlight(throttleKey);
     }
 

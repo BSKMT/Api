@@ -230,7 +230,7 @@ export async function executeVerifyOtp(params: {
       expiresAt: { $gt: new Date() },
     },
     { $inc: { attempts: 1 } },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!otpRecord) {
     const existing = await otpModel.findOne({ requestId });

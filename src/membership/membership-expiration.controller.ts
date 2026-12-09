@@ -1,17 +1,21 @@
 import {
+  All,
   Controller,
-  Get,
   Post,
   Param,
   Body,
   Headers,
   HttpCode,
   HttpStatus,
+  MethodNotAllowedException,
+  Req,
   UnauthorizedException,
   BadRequestException,
   UseGuards,
   Logger,
 } from "@nestjs/common";
+import { Throttle } from "@nestjs/throttler";
+import type { Request } from "express";
 import { ConfigService } from "@nestjs/config";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { IsInt, IsMongoId, IsOptional, Min } from "class-validator";
@@ -42,13 +46,22 @@ export class MembershipExpirationController {
   ) {}
 
   @Public()
-  @Get("cron/membership-expiration")
-  @Post("cron/membership-expiration")
+  @Throttle({
+    default: { ttl: 60000, limit: 10 },
+    short: { ttl: 1000, limit: 2 },
+    medium: { ttl: 10000, limit: 4 },
+    long: { ttl: 60000, limit: 10 },
+  })
+  @All("cron/membership-expiration")
   @HttpCode(HttpStatus.OK)
   async runMembershipExpiration(
+    @Req() req: Request,
     @Headers("x-cron-secret") headerSecret: string | undefined,
     @Headers("authorization") authorization: string | undefined,
   ) {
+    if (req.method !== "GET" && req.method !== "POST") {
+      throw new MethodNotAllowedException("Only GET and POST are supported");
+    }
     this.assertSecret(headerSecret, authorization);
     const startedAt = Date.now();
     await this.expirationService.handleMembershipExpiration();
@@ -59,6 +72,12 @@ export class MembershipExpirationController {
 
   @Public()
   @UseGuards(InternalEdgeSecretGuard)
+  @Throttle({
+    default: { ttl: 60000, limit: 120 },
+    short: { ttl: 1000, limit: 20 },
+    medium: { ttl: 10000, limit: 60 },
+    long: { ttl: 60000, limit: 120 },
+  })
   @Post("membership/:id/activate")
   @HttpCode(HttpStatus.OK)
   async confirmWorkflowActivation(
@@ -76,6 +95,12 @@ export class MembershipExpirationController {
 
   @Public()
   @UseGuards(InternalEdgeSecretGuard)
+  @Throttle({
+    default: { ttl: 60000, limit: 120 },
+    short: { ttl: 1000, limit: 20 },
+    medium: { ttl: 10000, limit: 60 },
+    long: { ttl: 60000, limit: 120 },
+  })
   @Post("membership/:id/sweep-expiration")
   @HttpCode(HttpStatus.OK)
   async sweepWorkflowExpiration(

@@ -227,7 +227,7 @@ export class ShopService implements OnModuleInit {
         status: OrderStatus.PAID,
         reservationExpiresAt: null,
       },
-      { new: true },
+      { returnDocument: "after" },
     );
 
     if (!order) {
@@ -262,7 +262,7 @@ export class ShopService implements OnModuleInit {
                   __v: 1,
                 },
               },
-              { new: true },
+              { returnDocument: "after" },
             )
             .lean();
           const entry = updatedProduct?.branchStocks?.find(
@@ -385,11 +385,12 @@ export class ShopService implements OnModuleInit {
       this.orderModel,
       this.productModel,
       cutoff,
-      undefined,
-      this.logger,
-      this.transactionModel,
-      this.kvCache,
-      this.inventoryOperationsService,
+      {
+        logger: this.logger,
+        transactionModel: this.transactionModel,
+        kvCache: this.kvCache,
+        inventoryOperationsService: this.inventoryOperationsService,
+      },
     );
   }
 

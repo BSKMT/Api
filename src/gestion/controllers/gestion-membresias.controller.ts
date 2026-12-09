@@ -28,7 +28,9 @@ import {
   UserDocument,
   UserRole,
   UserSubrole,
+  REQUIRED_PROFILE_SECTIONS,
 } from "../../users/schemas/user.schema";
+import { isSectionValid } from "../../users/users-profile.helper";
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe";
 import { ensureString } from "../../common/utils/sanitize-query.util";
 import { parsePositiveInt } from "../../common/utils/pagination.util";
@@ -149,9 +151,11 @@ export class GestionMembresiasController {
       .find({
         ...scopeFilter,
         identityVerified: false,
-        profileCompleted: true,
+        emailVerified: true,
         isActive: { $ne: false },
         accountDeletionRequested: { $ne: true },
+        "profile.datos-personales.primerNombre": { $exists: true, $ne: "" },
+        "profile.datos-personales.primerApellido": { $exists: true, $ne: "" },
       })
       .sort({ updatedAt: -1 })
       .limit(50)
@@ -161,6 +165,88 @@ export class GestionMembresiasController {
       .lean();
 
     return { pending };
+  }
+
+  private assertEligibleForManualKyc(user: UserDocument): void {
+    const targetRole = (user.role ?? "").toLowerCase();
+    const isStaffAccount =
+      targetRole === (UserRole.ADMIN as string) ||
+      targetRole === (UserRole.SUPERADMIN as string) ||
+      targetRole === (UserRole.GESTOR as string) ||
+      Boolean(user.subrol);
+    if (isStaffAccount) {
+      throw new ForbiddenException(
+        "No está permitido verificar manualmente cuentas administrativas o de colaboradores.",
+      );
+    }
+
+    // AUD-H08: Reject already-verified, inactive, deletion-requested, or incomplete accounts.
+    if (user.identityVerified) {
+      throw new BadRequestException(
+        "La identidad de este usuario ya se encuentra verificada.",
+      );
+    }
+    if (user.isActive === false || user.accountDeletionRequested === true) {
+      throw new BadRequestException(
+        "No se puede verificar una cuenta inactiva o con eliminación solicitada.",
+      );
+    }
+    if (!user.emailVerified) {
+      throw new BadRequestException(
+        "El usuario debe verificar primero su correo electrónico antes de la verificación manual.",
+      );
+    }
+  }
+
+  private extractManualKycDetails(user: UserDocument): {
+    primerNombre: string;
+    primerApellido: string;
+    fullName: string;
+    docNumber: string;
+    docType: string;
+  } {
+    const existingKyc = user.identityVerification;
+    const personal = user.profile?.["datos-personales"] as
+      Record<string, unknown> | undefined;
+    const primerNombre = (personal?.primerNombre as string) || "";
+    const primerApellido = (personal?.primerApellido as string) || "";
+    const fullName =
+      existingKyc?.fullName ||
+      `${primerNombre} ${primerApellido}`.trim() ||
+      "Verificado Manual";
+    const rawDocNumber =
+      existingKyc?.documentNumber ||
+      (personal?.numeroDocumento as string) ||
+      "";
+    const docNumber = rawDocNumber.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+    if (docNumber.length < 5) {
+      throw new BadRequestException(
+        "El usuario debe registrar primero un número de documento válido (mín. 5 caracteres) en Datos Personales antes de la verificación manual.",
+      );
+    }
+    const rawDocType =
+      existingKyc?.documentType || (personal?.tipoDocumento as string) || "CC";
+    const docType = rawDocType.trim().toUpperCase() || "CC";
+    return { primerNombre, primerApellido, fullName, docNumber, docType };
+  }
+
+  private recomputeProfileSectionsForManualKyc(user: UserDocument): void {
+    const profile = user.profile ?? {};
+    let completedSections = [...(user.completedSections ?? [])];
+    for (const section of REQUIRED_PROFILE_SECTIONS) {
+      const secData = profile[section] ?? {};
+      if (isSectionValid(section, secData, true)) {
+        if (!completedSections.includes(section)) {
+          completedSections.push(section);
+        }
+      } else {
+        completedSections = completedSections.filter((s) => s !== section);
+      }
+    }
+    user.completedSections = completedSections;
+    user.profileCompleted = REQUIRED_PROFILE_SECTIONS.every((s) =>
+      completedSections.includes(s),
+    );
   }
 
   @RequireSubroles(UserSubrole.LIDER_MEMBRESIAS)
@@ -185,54 +271,9 @@ export class GestionMembresiasController {
       throw new NotFoundException("Usuario no encontrado");
     }
 
-    const targetRole = (user.role ?? "").toLowerCase();
-    if (
-      targetRole === (UserRole.ADMIN as string) ||
-      targetRole === (UserRole.SUPERADMIN as string) ||
-      targetRole === (UserRole.GESTOR as string) ||
-      Boolean(user.subrol)
-    ) {
-      throw new ForbiddenException(
-        "No está permitido verificar manualmente cuentas administrativas o de colaboradores.",
-      );
-    }
-
-    // AUD-H08: Reject already-verified, inactive, deletion-requested, or incomplete accounts.
-    if (user.identityVerified) {
-      throw new BadRequestException(
-        "La identidad de este usuario ya se encuentra verificada.",
-      );
-    }
-    if (user.isActive === false || user.accountDeletionRequested === true) {
-      throw new BadRequestException(
-        "No se puede verificar una cuenta inactiva o con eliminación solicitada.",
-      );
-    }
-    if (!user.profileCompleted) {
-      throw new BadRequestException(
-        "El usuario debe completar su perfil antes de la verificación manual.",
-      );
-    }
-
-    const existingKyc = user.identityVerification;
-    const personal = user.profile?.["datos-personales"] as
-      Record<string, unknown> | undefined;
-    const primerNombre = (personal?.primerNombre as string) || "";
-    const primerApellido = (personal?.primerApellido as string) || "";
-    const fullName =
-      existingKyc?.fullName ||
-      `${primerNombre} ${primerApellido}`.trim() ||
-      "Verificado Manual";
-    const rawDocNumber =
-      existingKyc?.documentNumber ||
-      (personal?.numeroDocumento as string) ||
-      "";
-    const docNumber = rawDocNumber.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
-    if (docNumber.length < 5) {
-      throw new BadRequestException(
-        "El usuario debe registrar primero un número de documento válido (mín. 5 caracteres) en Datos Personales antes de la verificación manual.",
-      );
-    }
+    this.assertEligibleForManualKyc(user);
+    const { primerNombre, primerApellido, fullName, docNumber, docType } =
+      this.extractManualKycDetails(user);
 
     const duplicateVerified = await this.userModel
       .findOne({
@@ -247,10 +288,7 @@ export class GestionMembresiasController {
       );
     }
 
-    const rawDocType =
-      existingKyc?.documentType || (personal?.tipoDocumento as string) || "CC";
-    const docType = rawDocType.trim().toUpperCase() || "CC";
-
+    const existingKyc = user.identityVerification;
     user.identityVerified = true;
     user.identityVerifiedAt = new Date();
     user.identityVerification = {
@@ -268,6 +306,8 @@ export class GestionMembresiasController {
       verifiedBy: req.user.userId,
       verificationMethod: "manual_gestion",
     };
+
+    this.recomputeProfileSectionsForManualKyc(user);
     try {
       await user.save();
     } catch (err: unknown) {

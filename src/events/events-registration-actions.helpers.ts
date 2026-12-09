@@ -125,7 +125,7 @@ export async function executeConfirmRegistration(
   const saved = await eventRegistrationModel.findOneAndUpdate(
     { _id: registration._id, status: "PENDING" },
     { $set: { status: "CONFIRMED", confirmedAt: new Date() } },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!saved) {
     const latest = await eventRegistrationModel.findById(registration._id);
@@ -161,7 +161,7 @@ export async function executeAcceptWaiver(
         waiverAcceptedIp: clientIp ?? null,
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   if (!registration) {
@@ -228,7 +228,7 @@ export async function executeSubmitCompanionData(
       attendanceMode: "with-companion",
     },
     { $set: { companionData: sanitizedCompanion } },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   if (!registration) {
@@ -252,7 +252,7 @@ export async function executeLinkPayment(
   const registration = await eventRegistrationModel.findOneAndUpdate(
     { userId, eventSlug, status: { $ne: "CANCELLED" } },
     { $set: { transactionReference, paymentConfirmed: true } },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   if (!registration) {

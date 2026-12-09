@@ -117,10 +117,10 @@ const KYC_LOCKED_PERSONAL_FIELDS = [
   "segundoNombre",
   "primerApellido",
   "segundoApellido",
-  "fechaNacimiento",
   "nacionalidad",
-  "genero",
 ] as const;
+
+const KYC_LOCKED_IF_POPULATED_FIELDS = ["fechaNacimiento", "genero"] as const;
 
 function normalizePlateValue(val: unknown): string {
   if (typeof val !== "string") return "";
@@ -157,6 +157,24 @@ function mergePreservedFields(
   for (const field of fields) {
     if (existing[field] !== undefined) {
       merged[field] = existing[field];
+    }
+  }
+  return merged;
+}
+
+function mergeVerifiedPersonalSection(
+  existing: Record<string, unknown>,
+  sanitizedData: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged = mergePreservedFields(
+    existing,
+    sanitizedData,
+    KYC_LOCKED_PERSONAL_FIELDS,
+  );
+  for (const field of KYC_LOCKED_IF_POPULATED_FIELDS) {
+    const prevVal = existing[field];
+    if (typeof prevVal === "string" && prevVal.trim().length > 0) {
+      merged[field] = prevVal;
     }
   }
   return merged;
@@ -199,11 +217,7 @@ function applySectionToProfile(
       break;
     case "datos-personales":
       profile[sectionId] = isIdentityVerified
-        ? mergePreservedFields(
-            existing,
-            sanitizedData,
-            KYC_LOCKED_PERSONAL_FIELDS,
-          )
+        ? mergeVerifiedPersonalSection(existing, sanitizedData)
         : sanitizedData;
       break;
     case "contacto":

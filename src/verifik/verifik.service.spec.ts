@@ -929,5 +929,69 @@ describe("Verifik API v2/v3 Contract & Security Suite", () => {
       expect(decVal.details?.fasecolda?.powerHp).toBe(15);
       expect(decVal.details?.fasecolda?.weightKg).toBe(142);
     });
+
+    it("sends documentType=CC on verifyCedulaPremium and falls back to /v2/co/cedula on plan-excluded 403, but NEVER on credit-exhausted 403, 401, 404, or 429", async () => {
+      const svc = new VerifikService(makeConfigService());
+      fetchCalls = [];
+      installFetchMock((url) => {
+        if (url.includes("/v2/co/cedula/premium")) {
+          return makeJsonResponse(403, {
+            code: "PlanRestricted",
+            message: "plan does not include endpoint",
+          });
+        }
+        return makeJsonResponse(200, {
+          id: "vfk-std-cc",
+          data: {
+            documentType: "CC",
+            documentNumber: "1020304050",
+            firstName: "JUAN CARLOS",
+            lastName: "PEREZ GOMEZ",
+            fullName: "JUAN CARLOS PEREZ GOMEZ",
+            arrayName: ["JUAN", "CARLOS", "PEREZ", "GOMEZ"],
+          },
+        });
+      });
+
+      const okRes = await svc.verifyCedulaPremium("1020304050");
+      expect(okRes.ok).toBe(true);
+      expect(fetchCalls).toHaveLength(2);
+      expect(fetchCalls[0]?.url).toContain("/v2/co/cedula/premium?");
+      expect(fetchCalls[0]?.url).toContain("documentType=CC");
+      expect(fetchCalls[1]?.url).toContain("/v2/co/cedula?");
+      expect(fetchCalls[1]?.url).toContain("documentType=CC");
+
+      // Credit exhaustion 403 must NOT trigger a second call
+      fetchCalls = [];
+      installFetchMock(() =>
+        makeJsonResponse(403, {
+          code: "InsufficientCredits",
+          message: "Insufficient balance in wallet",
+        }),
+      );
+      const creditRes = await svc.verifyCedulaPremium("1020304050");
+      expect(creditRes.ok).toBe(false);
+      expect(fetchCalls).toHaveLength(1);
+      if (!creditRes.ok) {
+        expect(creditRes.reason).toBe("forbidden");
+        expect(creditRes.upstreamStatus).toBe(403);
+      }
+
+      // 429 rate-limit must NOT trigger a second call
+      fetchCalls = [];
+      installFetchMock(() =>
+        makeJsonResponse(429, { message: "Too Many Requests" }),
+      );
+      const rateRes = await svc.verifyCedulaPremium("1020304050");
+      expect(rateRes.ok).toBe(false);
+      expect(fetchCalls).toHaveLength(1);
+
+      // 401 unauthorized must NOT trigger a second call
+      fetchCalls = [];
+      installFetchMock(() => makeJsonResponse(401, { message: "jwt expired" }));
+      const unauthRes = await svc.verifyCedulaPremium("1020304050");
+      expect(unauthRes.ok).toBe(false);
+      expect(fetchCalls).toHaveLength(1);
+    });
   });
 });

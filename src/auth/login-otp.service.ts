@@ -4,17 +4,24 @@ import {
   UnauthorizedException,
   GoneException,
   BadRequestException,
+  HttpException,
+  HttpStatus,
+  ServiceUnavailableException,
 } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
 import { LoginOtp, LoginOtpDocument } from "./schemas/login-otp.schema";
 import { User, UserDocument } from "../users/schemas/user.schema";
 import { BirdVerifyService } from "../bird-verify/bird-verify.service";
-import { deriveSessionEncryptionKey } from "./login-otp-crypto.helper";
+import {
+  deriveSessionEncryptionKey,
+  decryptSessionCookies,
+} from "./login-otp-crypto.helper";
 import { revokeEncryptedOtpSession } from "./login-otp-check.helper";
 import {
   authenticateAndExtractSession,
   executeDispatchOtpAndSave,
+  extendPendingOtpSessionTtl,
   revokeBetterAuthSessionByCookies,
   assertEmailThrottle,
 } from "./login-otp-session.helper";
@@ -232,12 +239,47 @@ export class LoginOtpService {
     expiresInSeconds: number;
     maskedEmail: string;
   }> {
+    if (!this.birdVerifyService.isConfigured()) {
+      throw new ServiceUnavailableException(
+        "El servicio de verificación no está disponible en este momento.",
+      );
+    }
+
     const now = new Date();
     const cooldownCutoff = new Date(now.getTime() - 60_000);
 
+    const candidate = await this.otpModel.findOne({
+      requestId,
+      status: "pending",
+    });
+    if (!candidate || candidate.expiresAt <= now || candidate.attempts >= 5) {
+      throw new GoneException(
+        "La solicitud de verificación no existe o ha expirado.",
+      );
+    }
+    if (
+      candidate.resendCount >= 3 ||
+      (candidate.lastResentAt && candidate.lastResentAt > cooldownCutoff)
+    ) {
+      throw new BadRequestException(
+        "Has superado el límite de reenvíos o debes esperar 60 segundos antes de solicitar otro código.",
+      );
+    }
+
+    await assertEmailThrottle(
+      this.otpModel,
+      candidate.email,
+      this.EMAIL_INITIATE_WINDOW_MS,
+      this.EMAIL_INITIATE_MAX,
+      this.logger,
+    );
+
+    const prevLastResentAt = candidate.lastResentAt ?? null;
+    const newExpiresAt = new Date(Date.now() + 15 * 60 * 1000);
+
     const otpRecord = await this.otpModel.findOneAndUpdate(
       {
-        requestId,
+        _id: candidate._id,
         status: "pending",
         attempts: { $lt: 5 },
         expiresAt: { $gt: now },
@@ -252,46 +294,61 @@ export class LoginOtpService {
         $inc: { resendCount: 1 },
         $set: { lastResentAt: now },
       },
-      { new: true },
+      { returnDocument: "after" },
     );
 
     if (!otpRecord) {
-      const existing = await this.otpModel.findOne({
-        requestId,
-        status: "pending",
-      });
-      if (!existing || existing.expiresAt <= now || existing.attempts >= 5) {
-        throw new GoneException(
-          "La solicitud de verificación no existe o ha expirado.",
-        );
-      }
       throw new BadRequestException(
         "Has superado el límite de reenvíos o debes esperar 60 segundos antes de solicitar otro código.",
       );
     }
 
-    await assertEmailThrottle(
-      this.otpModel,
-      otpRecord.email,
-      this.EMAIL_INITIATE_WINDOW_MS,
-      this.EMAIL_INITIATE_MAX,
-      this.logger,
-    );
-
-    if (!this.birdVerifyService.isConfigured()) {
-      throw new BadRequestException("Servicio de verificación no disponible.");
+    let birdRes: { id: string };
+    try {
+      birdRes = await this.birdVerifyService.createEmailVerification(
+        otpRecord.email,
+        {
+          purpose: "login_resend",
+          requestId,
+        },
+      );
+    } catch (err: unknown) {
+      await this.otpModel
+        .updateOne(
+          { _id: otpRecord._id },
+          {
+            $inc: { resendCount: -1 },
+            $set: { lastResentAt: prevLastResentAt },
+          },
+        )
+        .catch(() => {});
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.logger.error(
+        `resendOtp Bird failure for ${maskEmail(otpRecord.email)}: ${errMsg}`,
+      );
+      if (/rate|429|too many|retry/i.test(errMsg)) {
+        throw new HttpException(
+          "El servicio de verificación está saturado. Intenta de nuevo en un minuto.",
+          HttpStatus.TOO_MANY_REQUESTS,
+          { cause: err },
+        );
+      }
+      throw new ServiceUnavailableException(
+        "No fue posible reenviar el código de verificación. Intenta de nuevo en unos momentos.",
+      );
     }
 
-    const birdRes = await this.birdVerifyService.createEmailVerification(
-      otpRecord.email,
-      {
-        purpose: "login_resend",
-        requestId,
-      },
-    );
-
     otpRecord.birdVerificationId = birdRes.id;
+    otpRecord.expiresAt = newExpiresAt;
+    otpRecord.attempts = 0;
     await otpRecord.save();
+
+    const rawCookies = decryptSessionCookies(
+      otpRecord.sessionCookies,
+      this.sessionEncKey,
+      this.logger,
+    );
+    await extendPendingOtpSessionTtl(rawCookies, this.logger);
 
     return {
       message: "Nuevo código de seguridad enviado.",
@@ -303,10 +360,12 @@ export class LoginOtpService {
 
   async invalidatePending(email: string): Promise<void> {
     const normalized = email.toLowerCase();
-    const pendingRecords = await this.otpModel.find({
-      email: normalized,
-      status: "pending",
-    });
+    const pendingRecords = await this.otpModel
+      .find({
+        email: normalized,
+        status: "pending",
+      })
+      .limit(50);
     await Promise.all(
       pendingRecords.map((rec: LoginOtpDocument) =>
         revokeEncryptedOtpSession(rec, this.sessionEncKey, this.logger),

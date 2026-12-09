@@ -8,6 +8,7 @@ import { Model } from "mongoose";
 import { type EventDocument, EventStatus } from "./schemas/event.schema";
 import type { EventRegistrationDocument } from "./schemas/event-registration.schema";
 import type { RegisterEventDto } from "./dto/register-event.dto";
+import { maskUserId } from "../common/utils/log-redact.util";
 
 export async function validateEventForRegistration(
   eventModel: Model<EventDocument>,
@@ -87,7 +88,7 @@ export async function incrementEventRegisteredCount(
         },
       },
       { $inc: { registeredCount: safeSeats } },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (!updateResult) {
       throw new BadRequestException(
@@ -165,7 +166,7 @@ export async function updateCancelledRegistration(
         qrCodeData,
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!saved) {
     throw new ConflictException("Ya estás registrado para este evento");
@@ -245,7 +246,7 @@ export async function createNewRegistration(
     throw err;
   }
   logger.log(
-    `Event registration: user=${userId} event=${dto.eventSlug} status=${status} checkInCode=${checkInCode}`,
+    `Event registration: user=${maskUserId(userId)} event=${dto.eventSlug} status=${status}`,
   );
   return saved;
 }

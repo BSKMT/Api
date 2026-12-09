@@ -320,12 +320,12 @@ export function setupSecurityMiddleware(
   const devOrigins = isProduction
     ? []
     : [
-      `${localDevScheme}://localhost:3000`,
-      `${localDevScheme}://localhost:4321`,
-      `${localDevScheme}://localhost:4322`,
-      `${localDevScheme}://localhost:5173`,
-      "https://10.0.2.2",
-    ];
+        `${localDevScheme}://localhost:3000`,
+        `${localDevScheme}://localhost:4321`,
+        `${localDevScheme}://localhost:4322`,
+        `${localDevScheme}://localhost:5173`,
+        "https://10.0.2.2",
+      ];
   const rawAllowedOrigins = [
     ...configuredOrigins,
     "https://bskmt.com",

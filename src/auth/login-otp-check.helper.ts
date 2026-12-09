@@ -45,6 +45,39 @@ export async function revokeEncryptedOtpSession(
   }
 }
 
+async function isPrivilegedBetterAuthUser(
+  db: ReturnType<typeof getMongoDb>,
+  betterAuthId?: string,
+  sessionUserId?: unknown,
+): Promise<boolean> {
+  const lookupBaId =
+    betterAuthId || (typeof sessionUserId === "string" ? sessionUserId : "");
+  if (!lookupBaId) return false;
+  const userDoc = await db
+    .collection("users")
+    .findOne(
+      { betterAuthId: lookupBaId },
+      { projection: { role: 1, subrol: 1 } },
+    );
+  if (!userDoc) return false;
+  const role = typeof userDoc["role"] === "string" ? userDoc["role"] : "";
+  const subrol: unknown = userDoc["subrol"];
+  return (
+    PRIVILEGED_ROLES.has(role) ||
+    (typeof subrol === "string" && subrol.trim().length > 0)
+  );
+}
+
+function resolveSessionTtlMs(
+  rememberMe: boolean,
+  isPrivileged: boolean,
+): number {
+  if (!rememberMe) return STANDARD_SESSION_TTL_MS;
+  return isPrivileged
+    ? PRIVILEGED_SESSION_TTL_MS
+    : REMEMBERED_MEMBER_SESSION_TTL_MS;
+}
+
 async function promoteBetterAuthSessionOnOtpSuccess(
   rawCookies: string[],
   betterAuthId?: string,
@@ -64,37 +97,14 @@ async function promoteBetterAuthSessionOnOtpSuccess(
     const resolvedPortal = normalizeAuthPortal(
       otpAuthPortal ?? existingSession?.authPortal,
     );
+    const isPrivileged = await isPrivilegedBetterAuthUser(
+      db,
+      betterAuthId,
+      existingSession?.userId,
+    );
+    const ttlMs = resolveSessionTtlMs(rememberMe, isPrivileged);
 
-    let isPrivileged = false;
-    const lookupBaId =
-      betterAuthId ||
-      (typeof existingSession?.userId === "string"
-        ? existingSession.userId
-        : undefined);
-    if (lookupBaId) {
-      const userDoc = await db
-        .collection("users")
-        .findOne(
-          { betterAuthId: lookupBaId },
-          { projection: { role: 1, subrol: 1 } },
-        );
-      if (userDoc) {
-        const role = typeof userDoc["role"] === "string" ? userDoc["role"] : "";
-        const subrol: unknown = userDoc["subrol"];
-        isPrivileged =
-          PRIVILEGED_ROLES.has(role) ||
-          (typeof subrol === "string" && subrol.trim().length > 0);
-      }
-    }
-
-    let ttlMs = STANDARD_SESSION_TTL_MS;
-    if (rememberMe) {
-      ttlMs = isPrivileged
-        ? PRIVILEGED_SESSION_TTL_MS
-        : REMEMBERED_MEMBER_SESSION_TTL_MS;
-    }
-
-    await db.collection("session").updateOne(
+    const updateRes = await db.collection("session").updateOne(
       { token },
       {
         $set: {
@@ -107,10 +117,18 @@ async function promoteBetterAuthSessionOnOtpSuccess(
         },
       },
     );
+    if (!updateRes || updateRes.matchedCount < 1) {
+      throw new GoneException(
+        "Tu sesión temporal ha expirado. Inicia sesión nuevamente.",
+      );
+    }
     return {
       maxAgeSeconds: rememberMe ? Math.floor(ttlMs / 1000) : undefined,
     };
   } catch (err) {
+    if (err instanceof GoneException) {
+      throw err;
+    }
     throw new HttpException(
       "No fue posible finalizar la sesión autenticada. Intenta nuevamente.",
       HttpStatus.SERVICE_UNAVAILABLE,
@@ -250,7 +268,7 @@ export async function processBirdCheckResult(
       .findOneAndUpdate(
         { _id: otpRecord._id, status: "pending" },
         { $set: { status: "verified", verifiedAt: new Date() } },
-        { new: true },
+        { returnDocument: "after" },
       );
     if (!updated) {
       throw new GoneException("El código de verificación ya fue procesado.");

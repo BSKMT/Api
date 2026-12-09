@@ -22,7 +22,30 @@ import {
 import { BirdVerifyService } from "../bird-verify/bird-verify.service";
 import type { AuthPortal } from "./better-auth.types";
 
-const OTP_PENDING_SESSION_TTL_MS = 10 * 60 * 1000;
+const OTP_PENDING_SESSION_TTL_MS = 15 * 60 * 1000;
+
+export async function extendPendingOtpSessionTtl(
+  cookies: string[],
+  logger?: Logger,
+): Promise<void> {
+  const token = extractSessionTokenFromCookies(cookies);
+  if (!token) return;
+  try {
+    const db = getMongoDb();
+    await db.collection("session").updateOne(
+      { token },
+      {
+        $set: {
+          expiresAt: new Date(Date.now() + OTP_PENDING_SESSION_TTL_MS),
+        },
+      },
+    );
+  } catch (err) {
+    logger?.warn(
+      `Failed to extend pending OTP session TTL: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
 
 export async function markBetterAuthSessionOtpPending(
   cookies: string[],
@@ -244,10 +267,12 @@ export async function executeDispatchOtpAndSave(
   }
 
   const normalizedTargetEmail = targetEmail.toLowerCase();
-  const priorPendingRecords = await otpModel.find({
-    email: normalizedTargetEmail,
-    status: "pending",
-  });
+  const priorPendingRecords = await otpModel
+    .find({
+      email: normalizedTargetEmail,
+      status: "pending",
+    })
+    .limit(50);
   if (priorPendingRecords.length > 0) {
     await Promise.all(
       priorPendingRecords.map((rec: LoginOtpDocument) =>

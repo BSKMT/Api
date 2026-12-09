@@ -63,11 +63,9 @@ export async function aggregatePendingOnlineReservations(
   }
 
   const query = orderModel.find(match).select("branchId items");
-  const pendingOrders = await (
-    typeof query.limit === "function"
-      ? query.limit(5000).lean()
-      : query.lean()
-  );
+  const pendingOrders = await (typeof query.limit === "function"
+    ? query.limit(5000).lean()
+    : query.lean());
 
   // Map<productSlug, Map<branchIdOrDefault, reservedQty>>
   const reserved = new Map<string, Map<string, number>>();

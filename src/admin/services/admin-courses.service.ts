@@ -142,6 +142,36 @@ export class AdminCoursesService {
     );
   }
 
+  private buildCourseUpdateFields(
+    dto: UpdateCourseDto,
+  ): Record<string, unknown> {
+    const updateFields: Record<string, unknown> = { ...dto };
+    delete updateFields._id;
+    delete updateFields.slug;
+    if (dto.metadata) {
+      updateFields.metadata = sanitizeQuery(dto.metadata);
+    }
+    const assignNullableDate = (
+      field: "date" | "endDate",
+      value: string | null | undefined,
+    ) => {
+      if (value) {
+        updateFields[field] = new Date(value);
+      } else if (value === null || (value as unknown) === "") {
+        updateFields[field] = null;
+      } else {
+        delete updateFields[field];
+      }
+    };
+    assignNullableDate("date", dto.date);
+    assignNullableDate("endDate", dto.endDate);
+
+    if (dto.itinerary !== undefined) {
+      updateFields.itinerary = dto.itinerary.map((item) => sanitizeQuery(item));
+    }
+    return updateFields;
+  }
+
   async updateCourse(
     slug: string,
     dto: UpdateCourseDto,
@@ -151,7 +181,8 @@ export class AdminCoursesService {
     if (!existing) {
       throw new NotFoundException("Curso no encontrado");
     }
-    const occupied = (existing.enrolledCount ?? 0) + (existing.posSoldCount ?? 0);
+    const occupied =
+      (existing.enrolledCount ?? 0) + (existing.posSoldCount ?? 0);
     if (
       dto.maxCapacity !== undefined &&
       dto.maxCapacity > 0 &&
@@ -162,30 +193,12 @@ export class AdminCoursesService {
       );
     }
 
-    const updateFields: Record<string, unknown> = { ...dto };
-    delete updateFields._id;
-    delete updateFields.slug;
-    if (dto.metadata) {
-      updateFields.metadata = sanitizeQuery(dto.metadata);
-    }
-    if (dto.date) updateFields.date = new Date(dto.date);
-    else if (dto.date === null || (dto.date as unknown) === "")
-      updateFields.date = null;
-    else if (dto.date === undefined) delete updateFields.date;
-
-    if (dto.endDate) updateFields.endDate = new Date(dto.endDate);
-    else if (dto.endDate === null || (dto.endDate as unknown) === "")
-      updateFields.endDate = null;
-    else if (dto.endDate === undefined) delete updateFields.endDate;
-
-    if (dto.itinerary !== undefined) {
-      updateFields.itinerary = dto.itinerary.map((item) => sanitizeQuery(item));
-    }
+    const updateFields = this.buildCourseUpdateFields(dto);
 
     const updated = await this.courseModel.findOneAndUpdate(
       { slug },
       { $set: updateFields },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (!updated) {
       throw new NotFoundException("Curso no encontrado");
@@ -237,7 +250,7 @@ export class AdminCoursesService {
     const course = await this.courseModel.findOneAndUpdate(
       { slug },
       { $set: { status } },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (!course) {
       throw new NotFoundException("Curso no encontrado");
@@ -291,7 +304,7 @@ export class AdminCoursesService {
     const prior = await this.enrollmentModel.findOneAndUpdate(
       { _id: enrollmentId, status: { $ne: "CANCELLED" } },
       { $set: { status: "CANCELLED", alegraStockSynced: false } },
-      { new: false },
+      { returnDocument: "before" },
     );
     if (!prior) {
       const existing = await this.enrollmentModel.findById(enrollmentId).lean();
@@ -332,9 +345,9 @@ export class AdminCoursesService {
     this.logger.log(
       `Enrollment admin-cancelled: id=${sanitizeForLog(enrollmentId)} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
-    const priorPlain = (
-      typeof prior.toObject === "function" ? prior.toObject() : prior
-    ) as Record<string, unknown>;
+    const priorPlain = (typeof prior.toObject === "function"
+      ? prior.toObject()
+      : prior) as unknown as Record<string, unknown>;
     return {
       ...priorPlain,
       status: "CANCELLED",

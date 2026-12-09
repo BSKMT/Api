@@ -166,17 +166,22 @@ export class GestionTiendaController {
     const matchFilter: Record<string, unknown> = {
       _id: id,
       status: OrderStatus.PAID,
+      fulfillmentType: { $ne: OrderFulfillmentType.PICKUP },
     };
     if (enforcedBranch) {
       matchFilter.branchId = enforcedBranch;
     }
 
     // AUD-L01: Atomic state transition PAID -> SHIPPED
-    const order = await this.orderModel.findOneAndUpdate(
-      matchFilter,
-      { $set: { status: OrderStatus.SHIPPED, trackingNumber: cleanTracking } },
-      { new: true },
-    );
+    const order = await this.orderModel
+      .findOneAndUpdate(
+        matchFilter,
+        {
+          $set: { status: OrderStatus.SHIPPED, trackingNumber: cleanTracking },
+        },
+        { returnDocument: "after" },
+      )
+      .lean();
 
     if (!order) {
       const existing = await this.orderModel.findById(id).lean();
@@ -186,6 +191,11 @@ export class GestionTiendaController {
       if (enforcedBranch && existing.branchId !== enforcedBranch) {
         throw new ForbiddenException(
           "Solo puedes despachar pedidos de tu sucursal asignada.",
+        );
+      }
+      if (existing.fulfillmentType === OrderFulfillmentType.PICKUP) {
+        throw new BadRequestException(
+          "Esta orden es de recogida presencial en sucursal; utiliza la confirmación de entrega presencial.",
         );
       }
       throw new BadRequestException(
@@ -211,7 +221,18 @@ export class GestionTiendaController {
     return {
       success: true,
       message: "Orden despachada y número de guía asignado",
-      order,
+      order: {
+        _id: order._id,
+        orderNumber: order.orderNumber,
+        status: order.status,
+        fulfillmentType: order.fulfillmentType,
+        branchId: order.branchId ?? null,
+        branchName: order.branchName ?? null,
+        trackingNumber: order.trackingNumber ?? null,
+        total: order.total,
+        shippingAddress: order.shippingAddress ?? null,
+        updatedAt: (order as { updatedAt?: Date }).updatedAt ?? null,
+      },
     };
   }
 
@@ -232,11 +253,13 @@ export class GestionTiendaController {
     }
 
     // AUD-L01: Atomic state transition SHIPPED -> DELIVERED
-    const order = await this.orderModel.findOneAndUpdate(
-      matchFilter,
-      { $set: { status: OrderStatus.DELIVERED } },
-      { new: true },
-    );
+    const order = await this.orderModel
+      .findOneAndUpdate(
+        matchFilter,
+        { $set: { status: OrderStatus.DELIVERED } },
+        { returnDocument: "after" },
+      )
+      .lean();
 
     if (!order) {
       const existing = await this.orderModel.findById(id).lean();
@@ -270,7 +293,18 @@ export class GestionTiendaController {
     return {
       success: true,
       message: "Orden marcada como entregada",
-      order,
+      order: {
+        _id: order._id,
+        orderNumber: order.orderNumber,
+        status: order.status,
+        fulfillmentType: order.fulfillmentType,
+        branchId: order.branchId ?? null,
+        branchName: order.branchName ?? null,
+        trackingNumber: order.trackingNumber ?? null,
+        total: order.total,
+        shippingAddress: null,
+        updatedAt: (order as { updatedAt?: Date }).updatedAt ?? null,
+      },
     };
   }
 
@@ -291,16 +325,18 @@ export class GestionTiendaController {
       matchFilter.branchId = enforcedBranch;
     }
 
-    const order = await this.orderModel.findOneAndUpdate(
-      matchFilter,
-      {
-        $set: {
-          status: OrderStatus.DELIVERED,
-          trackingNumber: "ENTREGA-PRESENCIAL-SUCURSAL",
+    const order = await this.orderModel
+      .findOneAndUpdate(
+        matchFilter,
+        {
+          $set: {
+            status: OrderStatus.DELIVERED,
+            trackingNumber: "ENTREGA-PRESENCIAL-SUCURSAL",
+          },
         },
-      },
-      { new: true },
-    );
+        { returnDocument: "after" },
+      )
+      .lean();
 
     if (!order) {
       const existing = await this.orderModel.findById(id).lean();
@@ -345,7 +381,18 @@ export class GestionTiendaController {
     return {
       success: true,
       message: "Entrega presencial en sucursal confirmada",
-      order,
+      order: {
+        _id: order._id,
+        orderNumber: order.orderNumber,
+        status: order.status,
+        fulfillmentType: order.fulfillmentType,
+        branchId: order.branchId ?? null,
+        branchName: order.branchName ?? null,
+        trackingNumber: order.trackingNumber ?? null,
+        total: order.total,
+        shippingAddress: null,
+        updatedAt: (order as { updatedAt?: Date }).updatedAt ?? null,
+      },
     };
   }
 }

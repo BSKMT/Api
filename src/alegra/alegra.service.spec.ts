@@ -765,7 +765,7 @@ describe("Alegra integration security, DIAN 2.1 compliance and resilience", () =
       expect(findOneAndUpdate).toHaveBeenCalledWith(
         { alegraInvoiceId: "29" },
         { $set: { status: "CANCELLED" } },
-        { new: true },
+        { returnDocument: "after" },
       );
 
       // Stale edit-invoice webhook must never revert a CANCELLED invoice back to PAID

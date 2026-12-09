@@ -32,7 +32,7 @@ export async function sweepAbandonedPaymentsHelper(
       const updated = await deps.transactionModel.findOneAndUpdate(
         { _id: tx._id, status: "PENDING" },
         { $set: { status: "VOIDED" } },
-        { new: true },
+        { returnDocument: "after" },
       );
       if (!updated) return { swept: false, creditReverted: 0 };
 
@@ -45,7 +45,7 @@ export async function sweepAbandonedPaymentsHelper(
             creditUsedAmount: { $gt: 0 },
           },
           { $set: { creditReverted: true } },
-          { new: true },
+          { returnDocument: "after" },
         );
         if (claimed) {
           const reverted = await deps.usersService.revertPartialPaymentCredit(

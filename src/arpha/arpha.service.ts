@@ -176,7 +176,7 @@ export class ArphaService {
         },
         $unset: { activeRequestKey: 1 },
       },
-      { new: true },
+      { returnDocument: "after" },
     );
 
     if (!cancelled) {
@@ -223,7 +223,7 @@ export class ArphaService {
           comment: dto.comment ?? null,
         },
       },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (rated) return rated;
 
@@ -324,7 +324,7 @@ export class ArphaService {
         paymentConfirmed: { $ne: true },
       },
       { $set: { transactionReference, paymentConfirmed: true } },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (!request) {
       const latest = await this.arphaRequestModel.findOne({

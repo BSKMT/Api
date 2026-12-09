@@ -173,7 +173,7 @@ export async function applyCourseCheckIn(
       status: { $ne: "CANCELLED" },
     },
     { $set: updateSet },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   return { updated, checkedByName };

@@ -183,7 +183,7 @@ export class AdminEventsService {
     const updated = await this.eventModel.findOneAndUpdate(
       { slug },
       { $set: update },
-      { new: true },
+      { returnDocument: "after" },
     );
 
     this.logger.log(
@@ -233,7 +233,7 @@ export class AdminEventsService {
     const event = await this.eventModel.findOneAndUpdate(
       { slug },
       { $set: { status } },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (!event) {
       throw new NotFoundException("Evento no encontrado");

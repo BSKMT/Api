@@ -160,7 +160,7 @@ export class AdminArphaService {
     const saved = await this.arphaRequestModel.findOneAndUpdate(
       { _id: id, status: { $nin: FINALIZED_ARPHA_STATUSES } },
       { $set: setFields },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (!saved) {
       const exists = await this.arphaRequestModel.exists({ _id: id });
@@ -191,11 +191,11 @@ export class AdminArphaService {
       saved = await this.arphaRequestModel.findOneAndUpdate(
         { ...filter, arrivedAt: null },
         { $set: { status: ArphaRequestStatus.EN_SITIO, arrivedAt: now } },
-        { new: true },
+        { returnDocument: "after" },
       );
     }
     saved ??= await this.arphaRequestModel.findOneAndUpdate(filter, update, {
-      new: true,
+      returnDocument: "after",
     });
 
     if (!saved) {

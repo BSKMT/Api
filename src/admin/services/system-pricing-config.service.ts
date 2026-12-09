@@ -244,7 +244,12 @@ export class SystemPricingConfigService {
             updatedBy: adminUserId,
           },
         },
-        { upsert: true, new: true, lean: true, runValidators: true },
+        {
+          upsert: true,
+          returnDocument: "after",
+          lean: true,
+          runValidators: true,
+        },
       )
       .exec();
 

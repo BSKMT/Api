@@ -233,7 +233,7 @@ export async function applyEventCheckIn(
         status: "CONFIRMED",
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   return { updated, checkedByName };

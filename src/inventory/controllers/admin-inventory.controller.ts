@@ -23,6 +23,7 @@ import { AlegraService } from "../../alegra/alegra.service";
 import { InventoryOperationsService } from "../inventory-operations.service";
 import { InventorySyncService } from "../inventory-sync.service";
 import { InventoryEntityType } from "../schemas/inventory-movement.schema";
+import { ensureString } from "../../common/utils/sanitize-query.util";
 import {
   AdjustStockDto,
   LinkAlegraItemDto,
@@ -82,18 +83,29 @@ function assertEntityPermission(
 
 function resolveScopedBranchId(
   user: AuthenticatedAdminUser,
-  requestedBranchId?: string,
+  requestedBranchId?: unknown,
 ): string | undefined {
-  if (isUnrestrictedAdmin(user)) return requestedBranchId;
+  const cleanRequested = ensureString(requestedBranchId)?.trim();
+  if (isUnrestrictedAdmin(user)) return cleanRequested;
   const assigned = user.assignedBranchId?.trim();
-  if (!assigned) return requestedBranchId;
-  const requested = requestedBranchId?.trim();
-  if (requested && requested !== assigned) {
+  if (!assigned) return cleanRequested;
+  if (cleanRequested && cleanRequested !== assigned) {
     throw new ForbiddenException(
       "Tu cuenta está restringida a su sucursal asignada.",
     );
   }
   return assigned;
+}
+
+function resolveAllowedEntityTypes(
+  user: AuthenticatedAdminUser,
+): InventoryEntityType[] {
+  const all = [
+    InventoryEntityType.PRODUCT,
+    InventoryEntityType.EVENT,
+    InventoryEntityType.COURSE,
+  ];
+  return all.filter((et) => hasEntityPermission(user, et));
 }
 
 function resolveSafeActorLabel(user: AuthenticatedAdminUser): string {
@@ -148,21 +160,34 @@ export class AdminInventoryController {
   @Get("movements")
   async listMovements(
     @Req() req: AuthenticatedRequest,
-    @Query("entityType") entityType?: string,
-    @Query("entitySlug") entitySlug?: string,
-    @Query("branchId") branchId?: string,
-    @Query("movementType") movementType?: string,
-    @Query("limit") limit?: string,
-    @Query("page") page?: string,
+    @Query("entityType") entityType?: unknown,
+    @Query("entitySlug") entitySlug?: unknown,
+    @Query("branchId") branchId?: unknown,
+    @Query("movementType") movementType?: unknown,
+    @Query("limit") limit?: unknown,
+    @Query("page") page?: unknown,
   ) {
     const scopedBranchId = resolveScopedBranchId(req.user, branchId);
+    const allowedEntityTypes = resolveAllowedEntityTypes(req.user);
+    const requestedType = ensureString(entityType)?.toUpperCase();
+    if (
+      requestedType &&
+      !allowedEntityTypes.includes(requestedType as InventoryEntityType)
+    ) {
+      throw new ForbiddenException(
+        "No tienes permisos administrativos asignados para consultar movimientos de esta entidad.",
+      );
+    }
+    const safeLimit = ensureString(limit);
+    const safePage = ensureString(page);
     return this.operationsService.listMovements({
-      entityType,
-      entitySlug,
+      entityType: requestedType,
+      allowedEntityTypes,
+      entitySlug: ensureString(entitySlug),
       branchId: scopedBranchId,
-      movementType,
-      limit: limit ? Number.parseInt(limit, 10) : 50,
-      page: page ? Number.parseInt(page, 10) : 1,
+      movementType: ensureString(movementType),
+      limit: safeLimit ? Number.parseInt(safeLimit, 10) : 50,
+      page: safePage ? Number.parseInt(safePage, 10) : 1,
     });
   }
 

@@ -256,6 +256,8 @@ export class ContractorManagementService {
       email: user.email,
       role: user.role,
       subrol: user.subrol ?? null,
+      assignedBranchId: user.assignedBranchId ?? null,
+      assignedBranchName: user.assignedBranchName ?? null,
       internalCode,
       contractorInfo: normalizedInfo,
       isActive: user.isActive,
@@ -289,7 +291,7 @@ export class ContractorManagementService {
     const users = await this.userModel
       .find(filter)
       .select(
-        "email username role subrol contractorInfo profile.datos-personales profile.membresia-ecosistema isActive createdAt",
+        "email username role subrol assignedBranchId assignedBranchName contractorInfo profile.datos-personales profile.membresia-ecosistema isActive createdAt",
       )
       .sort({ createdAt: -1 })
       .limit(500)
@@ -306,8 +308,8 @@ export class ContractorManagementService {
     const isSuperAdmin =
       (callerRole || "").toLowerCase() === String(UserRole.SUPERADMIN);
     const selectFields = isSuperAdmin
-      ? "email username role subrol adminPermissions contractorInfo profile.datos-personales profile.membresia-ecosistema isActive createdAt"
-      : "email role subrol contractorInfo profile.datos-personales profile.membresia-ecosistema isActive createdAt";
+      ? "email username role subrol assignedBranchId assignedBranchName adminPermissions contractorInfo profile.datos-personales profile.membresia-ecosistema isActive createdAt"
+      : "email role subrol assignedBranchId assignedBranchName contractorInfo profile.datos-personales profile.membresia-ecosistema isActive createdAt";
     const users = await this.userModel
       .find({
         role: isSuperAdmin

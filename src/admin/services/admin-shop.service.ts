@@ -164,16 +164,10 @@ export class AdminShopService {
     );
   }
 
-  async updateProduct(
-    slug: string,
+  private buildProductUpdateFields(
+    existing: Product,
     dto: UpdateProductDto,
-    actorId = "",
-  ): Promise<ProductDocument> {
-    const existing = await this.productModel.findOne({ slug }).lean();
-    if (!existing) {
-      throw new NotFoundException("Producto no encontrado");
-    }
-
+  ): Record<string, unknown> {
     const updateFields: Record<string, unknown> = { ...dto };
     delete updateFields._id;
     delete updateFields.slug;
@@ -208,11 +202,39 @@ export class AdminShopService {
       updateFields.isNewProduct = dto.isNewProduct ?? dto.isNew;
       delete updateFields.isNew;
     }
+    return updateFields;
+  }
 
+  private async maybeSyncUpdatedProductToAlegra(
+    slug: string,
+    dto: UpdateProductDto,
+  ): Promise<void> {
+    if (dto.syncToAlegra === false || !this.inventorySyncService) {
+      return;
+    }
+    const cfg = await this.inventorySyncService
+      .getSyncConfig()
+      .catch(() => null);
+    if (cfg?.syncEnabled && cfg.autoSyncProductsToAlegra) {
+      await this.inventorySyncService.syncProductToAlegra(slug).catch(() => {});
+    }
+  }
+
+  async updateProduct(
+    slug: string,
+    dto: UpdateProductDto,
+    actorId = "",
+  ): Promise<ProductDocument> {
+    const existing = await this.productModel.findOne({ slug }).lean();
+    if (!existing) {
+      throw new NotFoundException("Producto no encontrado");
+    }
+
+    const updateFields = this.buildProductUpdateFields(existing, dto);
     const updated = await this.productModel.findOneAndUpdate(
       { slug },
       { $set: updateFields },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (!updated) {
       throw new NotFoundException("Producto no encontrado");
@@ -221,17 +243,7 @@ export class AdminShopService {
       `Product updated: slug=${sanitizeForLog(slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
 
-    if (dto.syncToAlegra !== false && this.inventorySyncService) {
-      const cfg = await this.inventorySyncService
-        .getSyncConfig()
-        .catch(() => null);
-      if (cfg?.syncEnabled && cfg.autoSyncProductsToAlegra) {
-        await this.inventorySyncService
-          .syncProductToAlegra(slug)
-          .catch(() => {});
-      }
-    }
-
+    await this.maybeSyncUpdatedProductToAlegra(slug, dto);
     await invalidateProductCacheHelper(this.kvCache, slug);
     return (await this.productModel.findOne({ slug }).lean()) ?? updated;
   }
@@ -269,7 +281,7 @@ export class AdminShopService {
     const product = await this.productModel.findOneAndUpdate(
       { slug },
       { $set: { status } },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (!product) {
       throw new NotFoundException("Producto no encontrado");

@@ -58,7 +58,12 @@ export class AppController {
   }
 
   @Public()
-  @Throttle({ default: { ttl: 60000, limit: 60 } })
+  @Throttle({
+    default: { ttl: 60000, limit: 60 },
+    short: { ttl: 1000, limit: 10 },
+    medium: { ttl: 10000, limit: 30 },
+    long: { ttl: 60000, limit: 60 },
+  })
   @Get("health")
   getHealth() {
     // Mongoose readyState: 0 = disconnected, 1 = connected, 2 = connecting, 3 = disconnecting

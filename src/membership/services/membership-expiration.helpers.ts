@@ -39,7 +39,7 @@ export async function executeRevokeWithoutCredit(
       membershipExpired: true,
       renewalInstallmentsPaid: 0,
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!updateResult) {
     logger.log(
@@ -151,7 +151,7 @@ export async function executeRevokeWithPartialCredit(
         notes: `Crédito generado por ${partialRenewalCount} cuotas de renovación no completadas. El usuario debe elegir: crédito para membresía, crédito para servicios, o reembolso.`,
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!updateResult) {
     logger.log(

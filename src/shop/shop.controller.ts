@@ -158,7 +158,6 @@ export class ShopController {
 
   @UseGuards(SessionGuard)
   @Post("wishlist/remove")
-  @Delete("wishlist")
   @HttpCode(HttpStatus.OK)
   async removeFromWishlist(
     @Req() req: AuthenticatedRequest,
@@ -166,6 +165,17 @@ export class ShopController {
   ) {
     // M2: Use proper DTO instead of raw @Body("productSlug") — prevents
     // NoSQL injection via {"productSlug":{"$ne":null}} deleting all wishlist items
+    const { userId } = req.user;
+    return this.shopService.removeFromWishlist(userId, dto.productSlug);
+  }
+
+  @UseGuards(SessionGuard)
+  @Delete("wishlist")
+  @HttpCode(HttpStatus.OK)
+  async deleteFromWishlist(
+    @Req() req: AuthenticatedRequest,
+    @Body() dto: AddWishlistDto,
+  ) {
     const { userId } = req.user;
     return this.shopService.removeFromWishlist(userId, dto.productSlug);
   }

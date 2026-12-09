@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   HttpException,
   HttpStatus,
   Logger,
@@ -16,7 +17,12 @@ export class ChannelThrottleStore {
     private readonly windowMs = 5 * 60 * 1000,
     private readonly maxSends = 3,
     private readonly kvCache?: KvCacheService,
+    private readonly namespace = "channel",
   ) {}
+
+  private kvKey(key: string): string {
+    return `throttle:${this.namespace}:${key}`;
+  }
 
   async enforce(key: string, logger?: Logger): Promise<void> {
     const now = Date.now();
@@ -25,10 +31,7 @@ export class ChannelThrottleStore {
 
     if (this.kvCache?.isAvailable()) {
       try {
-        const cached = await this.kvCache.get<number[]>(
-          `throttle:${key}`,
-          true,
-        );
+        const cached = await this.kvCache.get<number[]>(this.kvKey(key), true);
         if (Array.isArray(cached)) {
           timestamps = cached.filter(
             (t) => typeof t === "number" && t > cutoff,
@@ -59,10 +62,7 @@ export class ChannelThrottleStore {
 
     if (this.kvCache?.isAvailable()) {
       try {
-        const cached = await this.kvCache.get<number[]>(
-          `throttle:${key}`,
-          true,
-        );
+        const cached = await this.kvCache.get<number[]>(this.kvKey(key), true);
         if (Array.isArray(cached)) {
           const merged = new Set<number>([
             ...timestamps,
@@ -81,7 +81,7 @@ export class ChannelThrottleStore {
     if (this.kvCache?.isAvailable()) {
       try {
         const ttlSec = Math.ceil(this.windowMs / 1000);
-        await this.kvCache.set(`throttle:${key}`, timestamps, ttlSec, true);
+        await this.kvCache.set(this.kvKey(key), timestamps, ttlSec, true);
       } catch {
         // Fallback local silencioso
       }
@@ -105,9 +105,12 @@ export async function handleVerifyCheckResult(
         HttpStatus.GONE,
       );
     }
-    throw new BadRequestException(
-      `Codigo incorrecto. Intentos restantes: ${result.attemptsRemaining}`,
-    );
+    const remaining =
+      typeof result.attemptsRemaining === "number" &&
+      result.attemptsRemaining >= 0
+        ? ` Intentos restantes: ${result.attemptsRemaining}`
+        : "";
+    throw new BadRequestException(`Código incorrecto.${remaining}`);
   }
 }
 
@@ -126,6 +129,15 @@ export async function updateBetterAuthEmail(
     const idFilters: Record<string, unknown>[] = [{ id: betterAuthId }];
     if (ObjectId.isValid(betterAuthId)) {
       idFilters.push({ _id: new ObjectId(betterAuthId) });
+    }
+    const existingBaConflict = await db.collection("user").findOne({
+      email: normalizedEmail,
+      $nor: idFilters,
+    });
+    if (existingBaConflict) {
+      throw new ConflictException(
+        "No se pudo completar el cambio de correo. Intenta con otro correo.",
+      );
     }
     const res = await db.collection("user").updateOne(
       { $or: idFilters },
@@ -146,7 +158,12 @@ export async function updateBetterAuthEmail(
       );
     }
   } catch (err: unknown) {
-    if (err instanceof BadRequestException) throw err;
+    if (
+      err instanceof BadRequestException ||
+      err instanceof ConflictException
+    ) {
+      throw err;
+    }
     logger.error(
       `verifyEmailChange: Failed to update Better Auth user: ${sanitizeForLog(
         err instanceof Error ? err.message : String(err),

@@ -1,4 +1,5 @@
 import {
+  All,
   Controller,
   Post,
   Get,
@@ -10,6 +11,7 @@ import {
   HttpStatus,
   Headers,
   BadRequestException,
+  MethodNotAllowedException,
   UnauthorizedException,
   Logger,
 } from "@nestjs/common";
@@ -162,13 +164,22 @@ export class MembershipController {
    * Sweeps abandoned PENDING membership transactions.
    */
   @Public()
-  @Get("internal/cron/sweep-pending")
-  @Post("internal/cron/sweep-pending")
+  @Throttle({
+    default: { ttl: 60000, limit: 10 },
+    short: { ttl: 1000, limit: 2 },
+    medium: { ttl: 10000, limit: 4 },
+    long: { ttl: 60000, limit: 10 },
+  })
+  @All("internal/cron/sweep-pending")
   @HttpCode(HttpStatus.OK)
   async sweepPending(
+    @Req() req: Request,
     @Headers("x-cron-secret") headerSecret: string | undefined,
     @Headers("authorization") authorization: string | undefined,
   ) {
+    if (req.method !== "GET" && req.method !== "POST") {
+      throw new MethodNotAllowedException("Only GET and POST are supported");
+    }
     this.assertCronSecret(headerSecret, authorization);
     const startedAt = Date.now();
     const result = await this.membershipService.sweepAbandonedPayments();
@@ -186,17 +197,16 @@ export class MembershipController {
     headerSecret: string | undefined,
     authorization: string | undefined,
   ): void {
-    const expected =
-      this.configService.get<string>("CRON_SECRET", { infer: true }) ?? "";
+    const expected = (
+      this.configService.get<string>("CRON_SECRET", { infer: true }) ?? ""
+    ).trim();
     if (!expected) {
       throw new UnauthorizedException("CRON_SECRET not configured");
     }
-    const provided =
-      headerSecret ??
-      (authorization?.startsWith("Bearer ")
-        ? authorization.slice("Bearer ".length)
-        : undefined) ??
-      "";
+    const bearer = authorization?.startsWith("Bearer ")
+      ? authorization.slice("Bearer ".length).trim()
+      : "";
+    const provided = (headerSecret?.trim() || bearer).trim();
     if (!provided) {
       this.logger.warn(
         "Unauthorized cron invocation — secret mismatch (or missing).",

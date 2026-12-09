@@ -739,5 +739,127 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
       ).rejects.toThrow(ConflictException);
       expect(verifikCalls).toBe(1);
     });
+
+    it("overlays declared DTO fields in memory to break KYC deadlock, never persists on mismatch, and audits 503 without burning throttle quota", async () => {
+      const auditEvents: Array<Record<string, unknown>> = [];
+      const userWithTypo = makeMockUser({
+        profile: {
+          "datos-personales": {
+            primerNombre: "TYPO",
+            primerApellido: "NAME",
+          },
+        },
+      });
+      const userModel = {
+        findById: () => Promise.resolve(userWithTypo),
+        findOne: () => ({ lean: () => Promise.resolve(null) }),
+      } as unknown as Model<UserDocument>;
+
+      let mode: "503" | "ok" = "503";
+      const verifikService = {
+        isConfigured: () => true,
+        verifyCedulaPremium: () => {
+          if (mode === "503") {
+            return Promise.resolve({
+              ok: false as const,
+              reason: "forbidden" as const,
+              message: "El servicio de verificación no está disponible.",
+              upstreamStatus: 403,
+              upstreamCode: "PlanRestricted",
+            });
+          }
+          return Promise.resolve({
+            ok: true as const,
+            record: {
+              documentType: "CC",
+              documentNumber: "1020304050",
+              fullName: "JUAN PEREZ",
+              firstName: "JUAN",
+              lastName: "PEREZ",
+              arrayName: ["JUAN", "PEREZ"],
+              dateOfBirth: "1990-01-01",
+              gender: "M",
+              status: "VIGENTE",
+              expirationDate: null,
+              verifikId: "vfk-overlay-1",
+            },
+          });
+        },
+        getDriverLicense: () =>
+          Promise.resolve({
+            documentNumber: "1020304050",
+            documentType: "CC",
+            status: "NO_REGISTRA" as const,
+            categories: [],
+            expeditionDate: null,
+            expiryDate: null,
+          }),
+      } as unknown as VerifikService;
+
+      const auditService = {
+        recordEvent: (evt: Record<string, unknown>) => {
+          auditEvents.push(evt);
+          return Promise.resolve();
+        },
+      } as unknown as SecurityAuditService;
+
+      const svc = new IdentityVerificationService(
+        userModel,
+        verifikService,
+        makeKvCacheMock([]),
+        undefined,
+        auditService,
+      );
+
+      // 4 consecutive upstream 503s must audit structured metadata and NOT lock out user
+      for (let i = 0; i < 4; i++) {
+        await expect(
+          svc.verifyIdentity(userWithTypo._id, {
+            documentType: "CC",
+            documentNumber: "1020304050",
+            primerNombre: "JUAN",
+            primerApellido: "PEREZ",
+            fechaNacimiento: "1990-01-01",
+          }),
+        ).rejects.toThrow("El servicio de verificación no está disponible.");
+      }
+      expect(
+        auditEvents.filter(
+          (e) => e.eventType === "IDENTITY_VERIFICATION_UPSTREAM_ERROR",
+        ),
+      ).toHaveLength(4);
+
+      // When provider recovers, declared wrong DOB fails with checks: null and does NOT mutate stored profile
+      mode = "ok";
+      const mismatchRes = await svc.verifyIdentity(userWithTypo._id, {
+        documentType: "CC",
+        documentNumber: "1020304050",
+        primerNombre: "JUAN",
+        primerApellido: "PEREZ",
+        fechaNacimiento: "1999-12-31",
+      });
+      expect(mismatchRes.verified).toBe(false);
+      expect(mismatchRes.checks).toBeNull();
+      expect(userWithTypo.profile["datos-personales"]?.primerNombre).toBe(
+        "TYPO",
+      );
+
+      // With corrected declared fields matching Verifik, verification succeeds
+      const okRes = await svc.verifyIdentity(userWithTypo._id, {
+        documentType: "CC",
+        documentNumber: "1020304050",
+        primerNombre: "JUAN",
+        primerApellido: "PEREZ",
+        fechaNacimiento: "1990-01-01",
+      });
+      expect(okRes.verified).toBe(true);
+      expect(userWithTypo.identityVerified).toBe(true);
+      expect(userWithTypo.profile["datos-personales"]?.primerNombre).toBe(
+        "JUAN",
+      );
+      expect(userWithTypo.profile["datos-personales"]?.fechaNacimiento).toBe(
+        "1990-01-01",
+      );
+    });
   });
 });

@@ -247,13 +247,6 @@ export class InventoryBranchesService {
       );
     }
 
-    if (dto.isDefault === true) {
-      await this.branchModel.updateMany(
-        { _id: { $ne: existing._id } },
-        { $set: { isDefault: false } },
-      );
-    }
-
     const patch: Record<string, unknown> = { ...dto };
     delete patch._id;
 
@@ -278,10 +271,17 @@ export class InventoryBranchesService {
     const updated = await this.branchModel.findByIdAndUpdate(
       id,
       { $set: patch },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (!updated) {
       throw new NotFoundException("Sucursal no encontrada");
+    }
+
+    if (dto.isDefault === true) {
+      await this.branchModel.updateMany(
+        { _id: { $ne: updated._id } },
+        { $set: { isDefault: false } },
+      );
     }
 
     this.logger.log(

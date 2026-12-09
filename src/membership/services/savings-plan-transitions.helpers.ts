@@ -72,7 +72,7 @@ export async function evaluateSavingsPlanTransitions(
           renewalInstallmentsPaid: 0,
         },
       },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (demoted?.betterAuthId && onUserDemoted) {
       await onUserDemoted(demoted.betterAuthId);

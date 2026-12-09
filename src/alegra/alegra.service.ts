@@ -253,8 +253,8 @@ export class AlegraService {
         .lean();
       return Boolean(
         existing &&
-          existing.alegraInvoiceId !== "0" &&
-          existing.status !== "FAILED",
+        existing.alegraInvoiceId !== "0" &&
+        existing.status !== "FAILED",
       );
     }
 
@@ -414,7 +414,9 @@ export class AlegraService {
 
   async updateWarehouse(
     warehouseId: string,
-    payload: Partial<AlegraWarehouseCreate> & { status?: "active" | "inactive" },
+    payload: Partial<AlegraWarehouseCreate> & {
+      status?: "active" | "inactive";
+    },
   ): Promise<AlegraWarehouse | null> {
     if (!this.isConfigured()) return null;
     return executeUpdateWarehouse(

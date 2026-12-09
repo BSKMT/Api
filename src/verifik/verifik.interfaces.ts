@@ -1,6 +1,18 @@
 export type VerifikFailureReason =
   "unavailable" | "unauthorized" | "forbidden" | "not_found" | "invalid_input";
 
+export interface VerifikFailureDetails {
+  ok: false;
+  reason: VerifikFailureReason;
+  message: string;
+  /** Internal HTTP status from Verifik (for server logging/audit only, never sent to clients). */
+  upstreamStatus?: number;
+  /** Sanitized upstream error code/summary (for server logging/audit only, never sent to clients). */
+  upstreamCode?: string;
+  /** Whether a safe fallback endpoint (e.g. standard /v2/co/cedula) may be attempted. */
+  canFallback?: boolean;
+}
+
 export interface VerifikIdentityRecord {
   documentType: string;
   documentNumber: string;
@@ -22,12 +34,7 @@ export interface VerifikIdentityRecord {
 }
 
 export type VerifikLookupResult =
-  | { ok: true; record: VerifikIdentityRecord }
-  | {
-      ok: false;
-      reason: VerifikFailureReason;
-      message: string;
-    };
+  { ok: true; record: VerifikIdentityRecord } | VerifikFailureDetails;
 
 export interface VerifikSoatRecord {
   status: string | null;
@@ -68,11 +75,7 @@ export type VerifikRuntLookupResult =
       /** True ONLY when Verifik matched both documentNumber + plate on an owner-bound endpoint. */
       ownershipVerified: boolean;
     }
-  | {
-      ok: false;
-      reason: VerifikFailureReason;
-      message: string;
-    };
+  | VerifikFailureDetails;
 
 export interface VerifikFinesItem {
   id?: string;
@@ -280,12 +283,7 @@ export interface VerifikFullDiagnosticRecord {
 }
 
 export type VerifikGenericLookupResult<T> =
-  | { ok: true; record: T }
-  | {
-      ok: false;
-      reason: VerifikFailureReason;
-      message: string;
-    };
+  { ok: true; record: T } | VerifikFailureDetails;
 
 export type VerifikDocumentType =
   "CC" | "CE" | "PA" | "CD" | "NIT" | "TI" | "RC" | "PPT" | "PEP";

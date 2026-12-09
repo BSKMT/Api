@@ -54,7 +54,7 @@ export async function executeCancelRegistration(
         alegraStockSynced: false,
       },
     },
-    { new: false },
+    { returnDocument: "before" },
   );
 
   if (!prior) {
@@ -143,7 +143,7 @@ export async function executeSweepStaleRegistrations(
           transactionReference: null,
         },
         { $set: { status: "CANCELLED", confirmedAt: null } },
-        { new: true },
+        { returnDocument: "after" },
       );
       if (!cancelled) return false;
       const seatsToRelease = Math.max(1, cancelled.seatCount ?? 1);
@@ -175,7 +175,7 @@ export async function executeSweepStaleRegistrations(
           transactionReference: null,
         },
         { $set: { status: "CANCELLED" } },
-        { new: true },
+        { returnDocument: "after" },
       );
       if (!cancelled) return false;
       await courseModel.findOneAndUpdate(

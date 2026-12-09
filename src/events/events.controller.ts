@@ -1,4 +1,5 @@
 import {
+  All,
   Controller,
   Post,
   Get,
@@ -11,6 +12,7 @@ import {
   HttpCode,
   HttpStatus,
   BadRequestException,
+  MethodNotAllowedException,
   Logger,
 } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
@@ -47,21 +49,36 @@ export class EventsController {
   ) {}
 
   @Public()
-  @Throttle({ long: { ttl: 60000, limit: 30 } })
+  @Throttle({
+    default: { ttl: 60000, limit: 30 },
+    short: { ttl: 1000, limit: 10 },
+    medium: { ttl: 10000, limit: 20 },
+    long: { ttl: 60000, limit: 30 },
+  })
   @Get("upcoming")
   async getUpcomingEvents(@Query("limit") limit?: string) {
     return this.eventsService.getUpcomingEvents(clampPaginationLimit(limit, 6));
   }
 
   @Public()
-  @Throttle({ long: { ttl: 60000, limit: 30 } })
+  @Throttle({
+    default: { ttl: 60000, limit: 30 },
+    short: { ttl: 1000, limit: 10 },
+    medium: { ttl: 10000, limit: 20 },
+    long: { ttl: 60000, limit: 30 },
+  })
   @Get("featured")
   async getFeaturedEvents(@Query("limit") limit?: string) {
     return this.eventsService.getFeaturedEvents(clampPaginationLimit(limit, 3));
   }
 
   @Public()
-  @Throttle({ long: { ttl: 60000, limit: 20 } })
+  @Throttle({
+    default: { ttl: 60000, limit: 20 },
+    short: { ttl: 1000, limit: 10 },
+    medium: { ttl: 10000, limit: 15 },
+    long: { ttl: 60000, limit: 20 },
+  })
   @Get("stats")
   async getEventStats() {
     return this.eventsService.getEventStats();
@@ -213,13 +230,22 @@ export class EventsController {
    * `X-Cron-Secret` header or `Authorization: Bearer <secret>`.
    */
   @Public()
-  @Get("internal/cron/sweep-stale-registrations")
-  @Post("internal/cron/sweep-stale-registrations")
+  @Throttle({
+    default: { ttl: 60000, limit: 10 },
+    short: { ttl: 1000, limit: 2 },
+    medium: { ttl: 10000, limit: 4 },
+    long: { ttl: 60000, limit: 10 },
+  })
+  @All("internal/cron/sweep-stale-registrations")
   @HttpCode(HttpStatus.OK)
   async sweepStaleRegistrations(
+    @Req() req: Request,
     @Headers("x-cron-secret") headerSecret: string | undefined,
     @Headers("authorization") authorization: string | undefined,
   ) {
+    if (req.method !== "GET" && req.method !== "POST") {
+      throw new MethodNotAllowedException("Only GET and POST are supported");
+    }
     assertCronSecret(
       this.configService,
       this.logger,

@@ -77,8 +77,6 @@ export class NotificationsController {
   }
 
   @Post(":id/read")
-  @Patch(":id/read")
-  @Put(":id/read")
   @HttpCode(HttpStatus.OK)
   @Throttle({ default: { ttl: 60000, limit: 20 } })
   // B-9: Validate notificationId is a valid ObjectId
@@ -90,11 +88,36 @@ export class NotificationsController {
     return this.notificationsService.markAsRead(userId, notificationId);
   }
 
+  @Patch(":id/read")
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { ttl: 60000, limit: 20 } })
+  async markAsReadPatch(
+    @Req() req: AuthenticatedRequest,
+    @Param("id", ParseObjectIdPipe) notificationId: string,
+  ) {
+    return this.markAsRead(req, notificationId);
+  }
+
+  @Put(":id/read")
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { ttl: 60000, limit: 20 } })
+  async markAsReadPut(
+    @Req() req: AuthenticatedRequest,
+    @Param("id", ParseObjectIdPipe) notificationId: string,
+  ) {
+    return this.markAsRead(req, notificationId);
+  }
+
   @Public()
   @UseGuards(InternalEdgeSecretGuard)
   @Post("renewal-reminder")
   @HttpCode(HttpStatus.OK)
-  @Throttle({ default: { ttl: 60000, limit: 30 } })
+  @Throttle({
+    default: { ttl: 60000, limit: 120 },
+    short: { ttl: 1000, limit: 20 },
+    medium: { ttl: 10000, limit: 60 },
+    long: { ttl: 60000, limit: 120 },
+  })
   async sendRenewalReminder(@Body() dto: RenewalReminderDto) {
     return this.notificationsService.sendRenewalReminder(
       dto.userId,

@@ -154,7 +154,7 @@ export async function handleReEnrollment(
         qrCodeData,
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!updated) {
     throw new ConflictException("Ya estás inscrito en este curso");
@@ -286,7 +286,7 @@ export async function executeLinkCoursePayment(
     {
       $set: { transactionReference, paymentConfirmed: true, status: "ACTIVE" },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   if (!enrollment) {

@@ -73,7 +73,7 @@ export class EventsService {
     private readonly birdEmailService: BirdEmailService,
     private readonly configService: ConfigService,
     @Optional() private readonly inventorySyncService?: InventorySyncService,
-  ) { }
+  ) {}
 
   async registerForEvent(
     userId: string,
@@ -367,7 +367,7 @@ export class EventsService {
             referenceId: `${eventSlug}:${userId}`,
             notes: `Cupo liberado por cancelación de inscripción (${event.slug})`,
           })
-          .catch(() => { });
+          .catch(() => {});
       }
     }
     return { message: res.message };

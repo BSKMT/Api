@@ -101,7 +101,6 @@ export async function executeInitiatePhoneVerification(
 
   user.pendingPhone = normalizedPhone;
   user.pendingPhoneVerificationId = birdVerificationId;
-  user.phoneVerified = false;
   await user.save();
 
   logger.log(

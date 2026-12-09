@@ -189,7 +189,46 @@ export class VerifikService {
   async verifyCedulaPremium(
     documentNumber: string,
   ): Promise<VerifikLookupResult> {
-    return this.getIdentity("/v2/co/cedula/premium", { documentNumber });
+    const primary = await this.getIdentity("/v2/co/cedula/premium", {
+      documentType: "CC",
+      documentNumber,
+    });
+    if (primary.ok) {
+      return primary;
+    }
+
+    // Fall back to standard official /v2/co/cedula ONLY when /v2/co/cedula/premium
+    // is unavailable (409 out-of-service / 5xx / 3xx / non-JSON / timeout) or excluded
+    // from the account plan (non-credit 403). Never fall back on 404, 422, 401, 429,
+    // or credit-exhaustion 403.
+    const shouldFallback =
+      (primary.reason === "forbidden" && primary.canFallback !== false) ||
+      (primary.reason === "unavailable" &&
+        primary.upstreamStatus !== 429 &&
+        primary.canFallback !== false);
+
+    if (shouldFallback) {
+      const statusDetail = primary.upstreamStatus
+        ? ` HTTP ${primary.upstreamStatus}`
+        : "";
+      this.logger.warn(
+        `Verifik /v2/co/cedula/premium failed (${primary.reason}${statusDetail}); falling back to /v2/co/cedula`,
+      );
+      const standard = await this.getIdentity("/v2/co/cedula", {
+        documentType: "CC",
+        documentNumber,
+      });
+      if (
+        standard.ok ||
+        standard.reason === "not_found" ||
+        standard.reason === "invalid_input"
+      ) {
+        return standard;
+      }
+      return primary;
+    }
+
+    return primary;
   }
 
   async verifyCe(
@@ -866,6 +905,9 @@ export class VerifikService {
           reason: "unavailable",
           message:
             "El registro oficial (Registraduría / Migración) presenta indisponibilidad temporal. Intenta de nuevo en unos minutos.",
+          upstreamStatus: 409,
+          upstreamCode: "endpoint_out_of_service",
+          canFallback: true,
         };
       }
       return {
@@ -873,6 +915,9 @@ export class VerifikService {
         reason: "invalid_input",
         message:
           "Los datos del documento no cumplen el formato requerido. Verifica el número y la fecha de expedición.",
+        upstreamStatus: 409,
+        upstreamCode: "invalid_input",
+        canFallback: false,
       };
     }
 
@@ -882,6 +927,9 @@ export class VerifikService {
         reason: "invalid_input",
         message:
           "El formato de los datos enviados no es válido. Verifica el número de documento e intenta de nuevo.",
+        upstreamStatus: 422,
+        upstreamCode: "unprocessable_entity",
+        canFallback: false,
       };
     }
 
@@ -892,17 +940,24 @@ export class VerifikService {
         reason: "unavailable",
         message:
           "El servicio de verificación está saturado. Intenta de nuevo en unos minutos.",
+        upstreamStatus: 429,
+        upstreamCode: "rate_limited",
+        canFallback: false,
       };
     }
 
     if (!response.ok || !body.data) {
+      const rawErr = sanitizeForLog(extractVerifikRawError(body));
       this.logger.error(
-        `Verifik error ${response.status} on ${path}: ${sanitizeForLog(extractVerifikRawError(body))}`,
+        `Verifik error ${response.status} on ${path}: ${rawErr}`,
       );
       return {
         ok: false,
         reason: "unavailable",
         message: "La verificación de identidad no está disponible.",
+        upstreamStatus: response.status,
+        upstreamCode: rawErr.slice(0, 80),
+        canFallback: response.status >= 500 || !body.data,
       };
     }
 

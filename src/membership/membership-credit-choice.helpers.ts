@@ -186,7 +186,7 @@ export async function requestRefundHelper(
           },
         },
       },
-      { upsert: true, new: false },
+      { upsert: true, returnDocument: "before" },
     );
   } catch (err: unknown) {
     if ((err as { code?: number })?.code === 11000) {

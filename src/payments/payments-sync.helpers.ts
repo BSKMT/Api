@@ -149,7 +149,7 @@ export async function applyBoldVoucherBody(
       status: { $in: allowedPredecessors },
     },
     { $set: setFields },
-    { new: false },
+    { returnDocument: "before" },
   );
   if (!prior) {
     deps.logger.warn(
@@ -210,7 +210,7 @@ export async function syncWithBoldHelper(
       ],
     },
     { $set: { lastBoldSyncAt: now } },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!claimedSync) {
     return;

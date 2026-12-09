@@ -18,6 +18,7 @@ import {
 } from "./identity-verification-matcher";
 import { toVerifikDate } from "./identity-verification-checks";
 import type { KvCacheService } from "../kv/kv-cache.service";
+import type { VerifyIdentityDto } from "./dto/verify-identity.dto";
 
 const IN_FLIGHT_LOCK_TTL_SECONDS = 60;
 const IN_FLIGHT_LOCK_MAX_AGE_MS = 30_000;
@@ -222,7 +223,7 @@ export function extractAndValidateDocument(
     verifikExpeditionDate = toVerifikDate(dtoObj.expeditionDate);
     if (!verifikExpeditionDate) {
       throw new BadRequestException(
-        "Debes ingresar la fecha de expedición de tu documento de extranjería (DD/MM/AAAA).",
+        "Debes ingresar la fecha de expedición de tu documento de extranjería (AAAA-MM-DD).",
       );
     }
   }
@@ -243,6 +244,52 @@ export function handleLookupFailure(
     `Verifik lookup failed (${lookup.reason}) for user ${userId} doc ${maskDocument(documentNumber)}`,
   );
   throw new ServiceUnavailableException(lookup.message);
+}
+
+const AUTO_VERIFIABLE_DOC_TYPES = new Set<VerifikDocumentType>([
+  "CC",
+  "CE",
+  "PPT",
+  "PEP",
+]);
+
+export function isAutoVerifiableDocumentType(
+  verifikType: VerifikDocumentType,
+): boolean {
+  return AUTO_VERIFIABLE_DOC_TYPES.has(verifikType);
+}
+
+export function mergeDeclaredPersonalForKyc(
+  storedPersonal: Record<string, unknown>,
+  dto?: VerifyIdentityDto | string,
+): Record<string, unknown> {
+  if (!dto || typeof dto === "string") {
+    return { ...storedPersonal };
+  }
+  const merged: Record<string, unknown> = { ...storedPersonal };
+  const textFields = [
+    "primerNombre",
+    "segundoNombre",
+    "primerApellido",
+    "segundoApellido",
+    "genero",
+  ] as const;
+
+  for (const field of textFields) {
+    const raw = dto[field];
+    if (typeof raw === "string" && raw.trim().length > 0) {
+      merged[field] = raw.trim();
+    }
+  }
+
+  if (typeof dto.fechaNacimiento === "string" && dto.fechaNacimiento.trim()) {
+    const trimmedDob = dto.fechaNacimiento.trim();
+    if (toVerifikDate(trimmedDob)) {
+      merged.fechaNacimiento = trimmedDob;
+    }
+  }
+
+  return merged;
 }
 
 export async function callVerifikService(
