@@ -29,7 +29,14 @@ import {
   handleWebhookHelper,
   type PaymentStatusDeps,
 } from "./payments-status.helpers";
+import { reconcilePaymentsAndInvoicingHelper } from "./payments-reconcile.helpers";
+import { retryInvoiceHelper } from "./payments-management.helpers";
+import type { AlegraService } from "../alegra/alegra.service";
 import { PaymentsService } from "./payments.service";
+import { processVerifiedMembershipWebhookHelper } from "../membership/membership-webhook.helpers";
+import type { MembershipTransactionDocument } from "../membership/schemas/membership-transaction.schema";
+import type { UsersService } from "../users/users.service";
+import type { NotificationsService } from "../notifications/notifications.service";
 
 function makeConfigService(
   overrides: Record<string, string | undefined> = {},
@@ -266,7 +273,7 @@ describe("Bold Payment Gateway Protocol & Security", () => {
       );
     });
 
-    it("maps VOID_REJECTED to null (audit-only) and allows APPROVED -> VOIDED transition only", () => {
+    it("maps VOID_REJECTED to null, allows retry approvals from REJECTED/FAILED, and blocks APPROVED regression or VOIDED re-approval", () => {
       expect(mapBoldWebhookStatus("VOID_REJECTED")).toBeNull();
       expect(mapBoldWebhookStatus("VOID_APPROVED")).toBe("VOIDED");
       expect(mapBoldWebhookStatus("SALE_APPROVED")).toBe("APPROVED");
@@ -274,12 +281,244 @@ describe("Bold Payment Gateway Protocol & Security", () => {
 
       expect(canTransitionBoldStatus("PENDING", "APPROVED")).toBe(true);
       expect(canTransitionBoldStatus("PROCESSING", "APPROVED")).toBe(true);
+      expect(canTransitionBoldStatus("REJECTED", "APPROVED")).toBe(true);
+      expect(canTransitionBoldStatus("FAILED", "APPROVED")).toBe(true);
+      expect(canTransitionBoldStatus("REJECTED", "PROCESSING")).toBe(true);
+      expect(canTransitionBoldStatus("FAILED", "PROCESSING")).toBe(true);
       expect(canTransitionBoldStatus("APPROVED", "VOIDED")).toBe(true);
       expect(canTransitionBoldStatus("APPROVED", "REJECTED")).toBe(false);
       expect(canTransitionBoldStatus("APPROVED", "FAILED")).toBe(false);
-      expect(canTransitionBoldStatus("REJECTED", "APPROVED")).toBe(false);
       expect(canTransitionBoldStatus("VOIDED", "APPROVED")).toBe(false);
-      expect(canTransitionBoldStatus("FAILED", "APPROVED")).toBe(false);
+    });
+
+    it("transitions REJECTED -> APPROVED on Bold checkout retry with new payment_id, overwrites boldPaymentId, and invoices", async () => {
+      const cfg = makeConfigService();
+      const logger = makeLoggerMock();
+      const { kvCache, store } = makeKvMock();
+      const linkPaymentByPurpose = jest.fn().mockResolvedValue(true);
+      const processAlegraInvoicing = jest.fn().mockResolvedValue(undefined);
+
+      const txDoc = {
+        _id: "tx-retry-1",
+        userId: "user-javier",
+        reference: "SHOP-retry-1796911630549-dd844cf4",
+        amount: 1500,
+        description: "Compra Tienda BSK - ORD-RETRY-1",
+        tier: "shop",
+        purpose: "shop",
+        relatedReference: "ORD-RETRY-1",
+        status: "REJECTED",
+        boldPaymentId: "T8XRZBZJKOA",
+        paymentMethod: "PSE",
+        benefitGranted: false,
+        webhookEvents: [
+          {
+            type: "SALE_REJECTED",
+            notificationId: "notif-rej-1",
+            paymentId: "T8XRZBZJKOA",
+            receivedAt: new Date("2026-12-10T14:08:46Z"),
+            data: {},
+          },
+        ],
+      } as unknown as TransactionDocument;
+
+      const findOneAndUpdate = jest.fn().mockResolvedValue({ ...txDoc });
+      const transactionModel = {
+        findOne: jest.fn().mockResolvedValue(txDoc),
+        findOneAndUpdate,
+        updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+      } as unknown as Model<TransactionDocument>;
+
+      const deps: PaymentStatusDeps = {
+        transactionModel,
+        configService: cfg,
+        kvCache,
+        logger,
+        linkPaymentByPurpose,
+        processAlegraInvoicing,
+      };
+
+      const approvedEvent = {
+        id: "notif-app-2",
+        type: "SALE_APPROVED",
+        data: {
+          payment_id: "TESLNH7IWQZ",
+          payment_method: "PSE",
+          payer_email: "buyer@example.com",
+          metadata: { reference: txDoc.reference },
+          amount: { total: 1500, currency: "COP" },
+        },
+      };
+      const rawBody = Buffer.from(JSON.stringify(approvedEvent), "utf8");
+      const sig = signBoldBody(rawBody, "test_secret_key_super_secret");
+
+      await handleWebhookHelper(deps, rawBody, sig);
+
+      expect(txDoc.status).toBe("APPROVED");
+      expect(txDoc.boldPaymentId).toBe("TESLNH7IWQZ");
+      expect(linkPaymentByPurpose).toHaveBeenCalledWith(txDoc);
+      expect(processAlegraInvoicing).toHaveBeenCalledWith(txDoc);
+      expect(store.has(`pay:status:user-javier:${txDoc.reference}`)).toBe(
+        false,
+      );
+    });
+
+    it("does NOT cache REJECTED in KV and still invoices approved payments even if order linking fails", async () => {
+      const cfg = makeConfigService();
+      const logger = makeLoggerMock();
+      const { kvCache, store } = makeKvMock();
+      const linkPaymentByPurpose = jest.fn().mockResolvedValue(false);
+      const processAlegraInvoicing = jest.fn().mockResolvedValue(undefined);
+
+      const txDoc = {
+        _id: "tx-rejected-sync",
+        userId: "user-2",
+        reference: "SHOP-user2-1796911630549-11223344",
+        amount: 25000,
+        description: "Compra Tienda BSK",
+        tier: "shop",
+        purpose: "shop",
+        status: "REJECTED",
+        boldPaymentId: "OLD_REJ_ID",
+        benefitGranted: false,
+        lastBoldSyncAt: new Date(), // rate-limited for initial status check
+        webhookEvents: [],
+      } as unknown as TransactionDocument;
+
+      const transactionModel = {
+        findOne: jest.fn().mockResolvedValue(txDoc),
+        findOneAndUpdate: jest.fn().mockResolvedValue({ ...txDoc }),
+        updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+      } as unknown as Model<TransactionDocument>;
+
+      const deps: PaymentStatusDeps = {
+        transactionModel,
+        configService: cfg,
+        kvCache,
+        logger,
+        linkPaymentByPurpose,
+        processAlegraInvoicing,
+      };
+
+      await getTransactionStatusHelper(deps, "user-2", txDoc.reference);
+      expect(store.has(`pay:status:user-2:${txDoc.reference}`)).toBe(false);
+
+      // Even if linking returns false, real approved money must still trigger DIAN invoicing
+      await applyBoldVoucherBody(
+        {
+          configService: cfg,
+          transactionModel,
+          logger,
+          kvCache,
+          linkPaymentByPurpose,
+          processAlegraInvoicing,
+        },
+        txDoc,
+        {
+          transaction_id: "NEW_APPROVED_ID",
+          total: 25000,
+          reference_id: txDoc.reference,
+          payment_method: "PSE",
+          payment_status: "APPROVED",
+        },
+      );
+
+      expect(txDoc.status).toBe("APPROVED");
+      expect(txDoc.boldPaymentId).toBe("NEW_APPROVED_ID");
+      expect(linkPaymentByPurpose).toHaveBeenCalledWith(txDoc);
+      expect(processAlegraInvoicing).toHaveBeenCalledWith(txDoc);
+    });
+
+    it("reconciles dropped SALE_APPROVED webhooks and missing Alegra invoices globally", async () => {
+      const logger = makeLoggerMock();
+      const { kvCache } = makeKvMock();
+      const linkPaymentByPurpose = jest.fn().mockResolvedValue(true);
+      const processAlegraInvoicing = jest.fn().mockResolvedValue(undefined);
+
+      const droppedTx = {
+        _id: "tx-dropped-1",
+        userId: "user-dropped",
+        reference: "SHOP-dropped-1",
+        amount: 1500,
+        purpose: "shop",
+        relatedReference: "ORD-DROPPED-1",
+        status: "REJECTED",
+        benefitGranted: false,
+        webhookEvents: [
+          {
+            type: "SALE_REJECTED",
+            notificationId: "n1",
+            paymentId: "P1",
+            data: {},
+          },
+          {
+            type: "SALE_APPROVED",
+            notificationId: "n2",
+            paymentId: "P2",
+            data: {
+              id: "n2",
+              type: "SALE_APPROVED",
+              data: {
+                payment_id: "P2",
+                payment_method: "PSE",
+                payer_email: "buyer@example.com",
+                metadata: { reference: "SHOP-dropped-1" },
+                amount: { total: 1500, currency: "COP" },
+              },
+            },
+          },
+        ],
+      } as unknown as TransactionDocument;
+
+      const missingInvTx = {
+        _id: "tx-no-inv-1",
+        userId: "user-paid",
+        reference: "SHOP-no-inv-1",
+        amount: 50000,
+        purpose: "shop",
+        status: "APPROVED",
+        benefitGranted: true,
+        webhookEvents: [],
+      } as unknown as TransactionDocument;
+
+      const makeChain = (rows: TransactionDocument[]) => ({
+        sort: jest.fn().mockReturnValue({
+          limit: jest.fn().mockResolvedValue(rows),
+        }),
+      });
+
+      const transactionModel = {
+        find: jest
+          .fn()
+          .mockReturnValueOnce(makeChain([droppedTx]))
+          .mockReturnValueOnce(makeChain([]))
+          .mockReturnValueOnce(makeChain([missingInvTx])),
+        findOneAndUpdate: jest.fn().mockResolvedValue({
+          ...droppedTx,
+          status: "APPROVED",
+          boldPaymentId: "P2",
+        }),
+        updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+      } as unknown as Model<TransactionDocument>;
+
+      const alegraService = {
+        isAlegraEnabled: jest.fn().mockReturnValue(true),
+        getInvoiceRecordsByReferences: jest.fn().mockResolvedValue([]),
+      } as unknown as AlegraService;
+
+      const result = await reconcilePaymentsAndInvoicingHelper({
+        transactionModel,
+        alegraService,
+        kvCache,
+        logger,
+        linkPaymentByPurpose,
+        processAlegraInvoicing,
+      });
+
+      expect(result.recoveredWebhooks).toBe(1);
+      expect(result.invoicedMissing).toBe(1);
+      expect(linkPaymentByPurpose).toHaveBeenCalledTimes(1);
+      expect(processAlegraInvoicing).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -599,6 +838,118 @@ describe("Bold Payment Gateway Protocol & Security", () => {
       expect(batchRes.processed).toBe(0);
       expect(batchRes.failed).toBe(2);
       expect(batchRes.failedIds).toEqual(["msg-transient-db-err"]);
+    });
+
+    it("blocks membership auto-activation when Bold retry approves after reverted partial credit was exhausted", async () => {
+      const cfg = makeConfigService();
+      const logger = makeLoggerMock();
+      const { kvCache } = makeKvMock();
+      const recordEvent = jest.fn().mockResolvedValue(undefined);
+      const auditService = { recordEvent } as unknown as SecurityAuditService;
+      const processApprovedPayment = jest.fn().mockResolvedValue(undefined);
+      const processApprovedAlegra = jest.fn().mockResolvedValue(true);
+      const alegraService = {
+        processApprovedPayment: processApprovedAlegra,
+      } as unknown as AlegraService;
+      const notifyCreate = jest.fn().mockResolvedValue(undefined);
+      const notificationsService = {
+        create: notifyCreate,
+      } as unknown as NotificationsService;
+      const usersService = {
+        findById: jest.fn().mockResolvedValue({
+          partialPaymentCredit: {
+            type: "membership",
+            amount: 500000,
+            usedAmount: 500000,
+          },
+        }),
+        incrementPartialPaymentCreditUsedAmount: jest.fn(),
+      } as unknown as UsersService;
+
+      const memTx = {
+        _id: "mem-tx-credit-exhausted",
+        userId: "user-credit-1",
+        reference: "MEM-cred1-1-1761060600000",
+        amount: 2750000,
+        creditUsedAmount: 500000,
+        creditReverted: true,
+        paymentPlan: "annual",
+        isRenewal: false,
+        installmentNumber: 1,
+        installmentTotal: 1,
+        status: "REJECTED",
+        benefitGranted: false,
+        webhookEvents: [],
+      } as unknown as MembershipTransactionDocument;
+
+      const transactionModel = {
+        findOne: jest.fn().mockResolvedValue(memTx),
+        findOneAndUpdate: jest.fn().mockResolvedValue({ ...memTx }),
+        updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+      } as unknown as Model<MembershipTransactionDocument>;
+
+      const event = {
+        id: "notif-mem-retry-1",
+        type: "SALE_APPROVED",
+        data: {
+          payment_id: "BOLD-RETRY-MEM-1",
+          payment_method: "PSE",
+          metadata: { reference: memTx.reference },
+          amount: { total: 2750000, currency: "COP" },
+        },
+      };
+
+      const handled = await processVerifiedMembershipWebhookHelper(
+        {
+          configService: cfg,
+          transactionModel,
+          usersService,
+          notificationsService,
+          alegraService,
+          kvCache,
+          auditService,
+          logger,
+          processApprovedPayment,
+        },
+        event,
+        parseBoldWebhookPayload(event),
+      );
+
+      expect(handled).toBe(true);
+      expect(memTx.status).toBe("APPROVED");
+      expect(memTx.benefitGranted).toBe(true);
+      expect(processApprovedPayment).not.toHaveBeenCalled();
+      expect(recordEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          eventType: "MEMBERSHIP_BOLD_RETRY_CREDIT_EXHAUSTED",
+          severity: "CRITICAL",
+        }),
+      );
+      expect(notifyCreate).toHaveBeenCalledTimes(1);
+      expect(processApprovedAlegra).toHaveBeenCalledWith(
+        expect.objectContaining({
+          transactionReference: memTx.reference,
+          amount: 2750000,
+          purpose: "membership",
+        }),
+      );
+    });
+
+    it("rejects malformed transaction references in retryInvoiceHelper", async () => {
+      const findOne = jest.fn();
+      const transactionModel = {
+        findOne,
+      } as unknown as Model<TransactionDocument>;
+      const alegraService = {} as unknown as AlegraService;
+
+      await expect(
+        retryInvoiceHelper(
+          { transactionModel, alegraService },
+          "user-1",
+          "../$ne",
+        ),
+      ).rejects.toThrow(BadRequestException);
+      expect(findOne).not.toHaveBeenCalled();
     });
   });
 });

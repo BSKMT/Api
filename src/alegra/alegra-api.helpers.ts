@@ -44,7 +44,17 @@ export interface CreateInvoiceDetailedResult {
   errorCode: string | null;
 }
 
-const BASIC_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function isValidBasicEmail(value: string): boolean {
+  if (!value || value.length > 254) return false;
+  for (let i = 0; i < value.length; i++) {
+    if (value.codePointAt(i)! <= 32) return false;
+  }
+  const atIndex = value.indexOf("@");
+  if (atIndex <= 0 || atIndex !== value.lastIndexOf("@")) return false;
+  const domain = value.slice(atIndex + 1);
+  const dotIndex = domain.lastIndexOf(".");
+  return dotIndex > 0 && dotIndex < domain.length - 1;
+}
 
 interface ParsedAlegraError {
   code: number | null;
@@ -260,16 +270,38 @@ export async function executeCreateInvoice(
   return detailed.data;
 }
 
+const ALEGRA_PAYMENTS_UNSUPPORTED_TTL_SECONDS = 6 * 60 * 60;
+
+export interface ExecuteCreatePaymentDeps {
+  makeRequest: AlegraRequestFn;
+  makeDetailedRequest?: AlegraDetailedRequestFn;
+  configService: ConfigService<EnvironmentConfig>;
+  kvCache: KvCacheService;
+  logger: Logger;
+}
+
+export interface ExecuteCreatePaymentParams {
+  invoiceId: string;
+  amount: number;
+  paymentMethod?: string | null;
+}
+
 export async function executeCreatePayment(
-  makeRequest: AlegraRequestFn,
-  configService: ConfigService<EnvironmentConfig>,
-  kvCache: KvCacheService,
-  invoiceId: string,
-  amount: number,
-  logger: Logger,
-  paymentMethod?: string | null,
+  deps: ExecuteCreatePaymentDeps,
+  params: ExecuteCreatePaymentParams,
 ): Promise<string | null> {
+  const { makeRequest, makeDetailedRequest, configService, kvCache, logger } =
+    deps;
+  const { invoiceId, amount, paymentMethod } = params;
   if (amount <= 0 || !isValidAlegraId(invoiceId)) return null;
+
+  const unsupportedKey = `${ALEGRA_KV_PREFIX}payments_plan_unsupported`;
+  const planUnsupported = await kvCache
+    .get<boolean>(unsupportedKey, true)
+    .catch(() => null);
+  if (planUnsupported) {
+    return null;
+  }
 
   const bankAccountId = await discoverDefaultBankAccountId(
     configService,
@@ -291,11 +323,35 @@ export async function executeCreatePayment(
     bankAccountId,
     paymentMethod,
   );
-  const payment = await makeRequest<AlegraPaymentResponse>(
-    "POST",
-    "/payments",
-    payload,
-  );
+  let payment: AlegraPaymentResponse | null = null;
+  if (makeDetailedRequest) {
+    const detailed = await makeDetailedRequest<AlegraPaymentResponse>(
+      "POST",
+      "/payments",
+      payload,
+    );
+    if (detailed.status === 402) {
+      await kvCache
+        .set(
+          unsupportedKey,
+          true,
+          ALEGRA_PAYMENTS_UNSUPPORTED_TTL_SECONDS,
+          true,
+        )
+        .catch(() => {});
+      logger.warn(
+        `Alegra POST /payments returned 402 (plan restriction) for invoiceId=${sanitizeForLog(invoiceId)} — invoice remains validly stamped; skipping payment registration for 6h`,
+      );
+      return null;
+    }
+    payment = detailed.ok ? detailed.data : null;
+  } else {
+    payment = await makeRequest<AlegraPaymentResponse>(
+      "POST",
+      "/payments",
+      payload,
+    );
+  }
 
   if (!payment?.id) {
     logger.warn(
@@ -321,7 +377,7 @@ export async function executeEmailInvoice(
     return false;
   }
   const cleanEmail = recipientEmail?.trim() ?? "";
-  if (!cleanEmail || !BASIC_EMAIL_REGEX.test(cleanEmail)) {
+  if (!isValidBasicEmail(cleanEmail)) {
     logger.warn(
       `Missing or invalid recipient email for Alegra invoiceId=${sanitizeForLog(invoiceId)} — skipping email`,
     );

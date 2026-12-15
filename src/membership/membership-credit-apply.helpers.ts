@@ -11,12 +11,23 @@ import { CreateMembershipPaymentDto } from "./dto/create-membership-payment.dto"
 import { UsersService } from "../users/users.service";
 import { CreditType } from "../users/schemas/user.schema";
 import type { PartialPaymentCredit } from "../users/schemas/user.schema";
+import type { NotificationsService } from "../notifications/notifications.service";
+import {
+  NotificationPriority,
+  NotificationType,
+} from "../notifications/schemas/notification.schema";
+import {
+  AuditSeverity,
+  type SecurityAuditService,
+} from "../common/audit/security-audit.service";
+import type { AlegraService } from "../alegra/alegra.service";
 import {
   maskAmount,
   maskReference,
   maskUserId,
 } from "../common/utils/log-redact.util";
 import { BOLD_MIN_AMOUNT_COP } from "../payments/bold.helpers";
+import { processAlegraInvoicingHelper } from "./membership-invoicing.helpers";
 
 export interface MembershipPaymentContext {
   installmentNumber: number;
@@ -158,6 +169,129 @@ export async function revertCreditIfUsed(
     await deps.transactionModel.updateOne(
       { _id: claimed._id },
       { $set: { creditReverted: false } },
+    );
+  }
+}
+
+/**
+ * When Bold approves a retry on the same order_id after a prior SALE_REJECTED
+ * reverted the user's partial payment credit, atomically attempt to re-consume
+ * that credit. Returns true if credit was re-applied (or none was used), false
+ * if the user no longer has enough available credit (caller blocks automatic
+ * activation, logs a CRITICAL audit event, and still invoices the cash paid).
+ */
+export async function reapplyRevertedCreditIfNeeded(
+  deps: {
+    usersService: UsersService;
+    transactionModel: Model<MembershipTransactionDocument>;
+    logger: Logger;
+  },
+  transaction: MembershipTransactionDocument,
+): Promise<boolean> {
+  if (transaction.creditUsedAmount <= 0 || !transaction.creditReverted) {
+    return true;
+  }
+
+  const user = await deps.usersService.findById(transaction.userId);
+  const credit = user?.partialPaymentCredit;
+  const available = credit ? credit.amount - credit.usedAmount : 0;
+  if (
+    !credit ||
+    credit.type !== CreditType.MEMBERSHIP ||
+    available < transaction.creditUsedAmount
+  ) {
+    deps.logger.error(
+      `CRITICAL FINANCIAL EVENT: Bold retry approved ref=${maskReference(transaction.reference)} after partial credit (${maskAmount(transaction.creditUsedAmount)}) was reverted and is no longer available`,
+    );
+    return false;
+  }
+
+  const updated =
+    await deps.usersService.incrementPartialPaymentCreditUsedAmount(
+      transaction.userId,
+      transaction.creditUsedAmount,
+      credit.usedAmount,
+      CreditType.MEMBERSHIP,
+    );
+  if (!updated) {
+    deps.logger.error(
+      `CRITICAL FINANCIAL EVENT: Optimistic lock failed re-applying reverted credit for retry-approved ref=${maskReference(transaction.reference)}`,
+    );
+    return false;
+  }
+
+  await deps.transactionModel.updateOne(
+    { _id: transaction._id },
+    { $set: { creditReverted: false } },
+  );
+  transaction.creditReverted = false;
+  deps.logger.log(
+    `Re-applied reverted credit on Bold retry approval: user=${maskUserId(transaction.userId)} amount=${maskAmount(transaction.creditUsedAmount)} ref=${maskReference(transaction.reference)}`,
+  );
+  return true;
+}
+
+/**
+ * Security guard (OWASP A04 / NIST PR.DS-05):
+ * Prevents partial-credit double-spend if a user fails attempt #1 (reverting credit),
+ * spends that credit elsewhere, and then retries Bold paying only the reduced cash amount.
+ * Records a CRITICAL audit alert, blocks automatic membership activation (`benefitGranted: true`),
+ * notifies the user for manual balance reconciliation, and still invoices the real cash collected.
+ */
+export async function handleUnavailableCreditOnApprovedRetry(
+  deps: {
+    auditService?: SecurityAuditService;
+    notificationsService?: NotificationsService;
+    alegraService?: AlegraService;
+    logger: Logger;
+  },
+  transaction: MembershipTransactionDocument,
+  sourcePath: string,
+): Promise<void> {
+  deps.logger.error(
+    `CRITICAL SECURITY EVENT: Blocking auto-activation for ref=${maskReference(transaction.reference)} because reverted partial credit (${maskAmount(transaction.creditUsedAmount)}) could not be re-applied`,
+  );
+
+  deps.auditService
+    ?.recordEvent({
+      requestId: crypto.randomUUID(),
+      eventType: "MEMBERSHIP_BOLD_RETRY_CREDIT_EXHAUSTED",
+      severity: AuditSeverity.CRITICAL,
+      clientIp: "membership-payment",
+      method: "POST",
+      path: sourcePath,
+      statusCode: 409,
+      userId: transaction.userId,
+      details: {
+        reference: maskReference(transaction.reference),
+        cashAmount: transaction.amount,
+        creditUsedAmount: transaction.creditUsedAmount,
+      },
+    })
+    .catch(() => {});
+
+  if (deps.notificationsService) {
+    await deps.notificationsService
+      .create({
+        userId: transaction.userId,
+        type: NotificationType.MEMBERSHIP_PAYMENT_REJECTED,
+        title: "Pago recibido — requiere validación de saldo",
+        message: `Recibimos tu pago en Bold (${transaction.reference}), pero el crédito parcial previamente aplicado ya no está disponible. Nuestro equipo validará el saldo para activar tu membresía.`,
+        priority: NotificationPriority.HIGH,
+        metadata: {
+          reference: transaction.reference,
+          requiresManualReconciliation: true,
+        },
+        relatedReference: transaction.reference,
+        notifyCategory: "Membresia y pagos",
+      })
+      .catch(() => {});
+  }
+
+  if (deps.alegraService && transaction.amount > 0) {
+    await processAlegraInvoicingHelper(
+      { alegraService: deps.alegraService, logger: deps.logger },
+      transaction,
     );
   }
 }

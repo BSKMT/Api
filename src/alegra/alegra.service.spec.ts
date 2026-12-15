@@ -252,11 +252,45 @@ describe("Alegra integration security, DIAN 2.1 compliance and resilience", () =
       expect(person.mobile).toBe("3101234567");
       expect(person.address).toEqual({
         address: "Calle 100 # 10-20",
-        department: "Cundinamarca",
+        department: "Bogotá D.C.",
         city: "Bogotá, D.C.",
         country: "Colombia",
       });
       expect(person.settings).toEqual({ sendElectronicDocuments: true });
+
+      const profileKeyUser = buildContactData({
+        email: "rider2@bskmt.com",
+        profile: {
+          "datos-personales": {
+            primerNombre: "Jhon",
+            segundoNombre: "Javier",
+            primerApellido: "Cortes",
+            segundoApellido: "Florez",
+            tipoDocumento: "Cédula de Extranjería",
+            numeroDocumento: "1045424704",
+          },
+          contacto: {
+            celular: "+573246838490",
+            telefonoFijo: "+576015551234",
+            departamento: "Cundinamarca",
+            ciudad: "Bogotá",
+            direccionResidencia: "cr 70h#127c-34",
+            codigoPostal: "111011",
+          },
+        },
+      });
+      expect(profileKeyUser.identificationObject).toEqual({
+        type: "CE",
+        number: "1045424704",
+      });
+      expect(profileKeyUser.phonePrimary).toBe("+576015551234");
+      expect(profileKeyUser.address).toEqual({
+        address: "cr 70h#127c-34",
+        department: "Bogotá D.C.",
+        city: "Bogotá, D.C.",
+        zipCode: "111011",
+        country: "Colombia",
+      });
 
       const company = buildContactData({
         email: "facturacion@empresa.co",
@@ -311,6 +345,39 @@ describe("Alegra integration security, DIAN 2.1 compliance and resilience", () =
         logger,
       );
       expect(reused).toBe("42");
+
+      // Fallback: if Alegra returns 400 on optional address validation, retry without address
+      const makeDetailedAddressFallback = jest
+        .fn()
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 400,
+          data: null,
+          errorText: JSON.stringify({ message: "Invalid department/city" }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 201,
+          data: { id: "99" },
+          errorText: null,
+        });
+      const createdFallback = await tryCreateContact(
+        makeDetailedAddressFallback as never,
+        {
+          name: "Test Fallback",
+          type: ["client"],
+          address: {
+            city: "Unknown",
+            department: "Unknown",
+            country: "Colombia",
+          },
+        },
+        logger,
+      );
+      expect(createdFallback).toBe("99");
+      expect(makeDetailedAddressFallback).toHaveBeenCalledTimes(2);
+      const retryCalls = makeDetailedAddressFallback.mock.calls as unknown[][];
+      expect(retryCalls[1]?.[2]).not.toHaveProperty("address");
     });
   });
 

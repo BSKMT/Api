@@ -51,6 +51,7 @@ import {
   checkPendingForPurposeHelper,
   assertNoPendingForPurposeHelper,
 } from "./payments-management.helpers";
+import { reconcilePaymentsAndInvoicingHelper } from "./payments-reconcile.helpers";
 
 @Injectable()
 export class PaymentsService {
@@ -220,9 +221,27 @@ export class PaymentsService {
       {
         transactionModel: this.transactionModel,
         alegraService: this.alegraService,
+        processAlegraInvoicing: (t) => this.processAlegraInvoicing(t),
       },
       userId,
       reference,
+    );
+  }
+
+  async reconcilePaymentsAndInvoicing(now: Date = new Date()) {
+    return reconcilePaymentsAndInvoicingHelper(
+      {
+        transactionModel: this.transactionModel,
+        alegraService: this.alegraService,
+        kvCache: this.kvCache,
+        logger: this.logger,
+        linkPaymentByPurpose: (t) => this.linkPaymentByPurpose(t),
+        processAlegraInvoicing: (t) => this.processAlegraInvoicing(t),
+        reconcileMembership: this.membershipService
+          ? () => this.membershipService!.reconcilePaymentsAndInvoicing(now)
+          : undefined,
+      },
+      now,
     );
   }
 

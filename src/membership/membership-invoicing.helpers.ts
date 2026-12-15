@@ -7,10 +7,15 @@ import {
 import { Model } from "mongoose";
 import { MembershipTransactionDocument } from "./schemas/membership-transaction.schema";
 import { AlegraService } from "../alegra/alegra.service";
-import { sanitizeAlegraErrorForUser } from "../alegra/alegra.constants";
+import {
+  ALEGRA_PROCESSING_STALE_MS,
+  sanitizeAlegraErrorForUser,
+} from "../alegra/alegra.constants";
 import type { AlegraBillingContext } from "../alegra/alegra.interfaces";
 import { maskReference } from "../common/utils/log-redact.util";
 import { formatStoredMembershipDescription } from "./membership-formatting.helpers";
+
+const SAFE_TX_REF_REGEX = /^[A-Za-z0-9_-]{3,128}$/;
 
 export async function processAlegraInvoicingHelper(
   deps: { alegraService: AlegraService; logger: Logger },
@@ -45,10 +50,15 @@ export async function retryMembershipInvoiceHelper(
   deps: {
     transactionModel: Model<MembershipTransactionDocument>;
     alegraService: AlegraService;
+    logger?: Logger;
   },
   userId: string,
   reference: string,
 ): Promise<{ message: string }> {
+  if (!reference || !SAFE_TX_REF_REGEX.test(reference)) {
+    throw new BadRequestException("Referencia de transacción inválida");
+  }
+
   const transaction = await deps.transactionModel.findOne({
     userId,
     reference,
@@ -62,6 +72,49 @@ export async function retryMembershipInvoiceHelper(
     throw new BadRequestException(
       "Solo se pueden reintentar facturas de transacciones aprobadas",
     );
+  }
+
+  if (transaction.amount <= 0) {
+    throw new BadRequestException(
+      "Las transacciones con monto $0 no requieren factura electrónica",
+    );
+  }
+
+  const existing =
+    typeof deps.alegraService.getInvoiceRecord === "function"
+      ? await deps.alegraService.getInvoiceRecord(reference, "membership")
+      : null;
+
+  const isStaleProcessing =
+    existing?.status === "PROCESSING" &&
+    existing.alegraInvoiceId === "0" &&
+    existing.updatedAt != null &&
+    Date.now() - new Date(existing.updatedAt).getTime() >=
+      ALEGRA_PROCESSING_STALE_MS;
+
+  if (!existing || isStaleProcessing) {
+    await processAlegraInvoicingHelper(
+      {
+        alegraService: deps.alegraService,
+        logger: deps.logger ?? new Logger("MembershipInvoicing"),
+      },
+      transaction,
+    );
+    const created =
+      typeof deps.alegraService.getInvoiceRecord === "function"
+        ? await deps.alegraService.getInvoiceRecord(reference, "membership")
+        : null;
+    if (
+      !created ||
+      created.status === "FAILED" ||
+      created.alegraInvoiceId === "0"
+    ) {
+      throw new BadGatewayException(
+        sanitizeAlegraErrorForUser(created?.errorMessage) ??
+          "No fue posible emitir la factura electrónica ante la DIAN en este momento.",
+      );
+    }
+    return { message: "Factura electrónica generada exitosamente" };
   }
 
   const outcome = await deps.alegraService.retryFailedInvoiceDetailed(

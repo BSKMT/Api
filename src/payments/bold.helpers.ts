@@ -315,11 +315,29 @@ export function mapBoldVoucherStatusShared(boldStatus: string): string | null {
   }
 }
 
+export const BOLD_SYNCABLE_STATUSES: readonly string[] = [
+  "PENDING",
+  "PROCESSING",
+  "REJECTED",
+  "FAILED",
+];
+
+/**
+ * Only truly final Bold states may be cached for 24h in KV.
+ * REJECTED / FAILED are intentionally excluded because Bold Checkout allows
+ * buyers to retry payment on the same order_id (`metadata.reference`) with a
+ * new `payment_id`, producing a subsequent `SALE_APPROVED`.
+ */
+export const BOLD_CACHEABLE_TERMINAL_STATUSES = new Set(["APPROVED", "VOIDED"]);
+
 /**
  * Explicit Bold transaction state machine:
  * - PENDING / PROCESSING -> PROCESSING | APPROVED | REJECTED | FAILED | VOIDED
- * - APPROVED -> VOIDED ONLY (supports Bold VOID_APPROVED reversals)
- * - REJECTED / FAILED / VOIDED -> strictly immutable
+ * - REJECTED / FAILED -> PROCESSING | APPROVED | VOIDED (Bold Checkout allows
+ *   retrying a declined/failed payment on the same order_id with a new payment_id)
+ * - APPROVED -> VOIDED ONLY (supports Bold VOID_APPROVED reversals; out-of-order
+ *   SALE_REJECTED can never regress an approved payment)
+ * - VOIDED -> strictly immutable once voided by Bold
  */
 export function canTransitionBoldStatus(
   currentStatus: string,
@@ -330,6 +348,13 @@ export function canTransitionBoldStatus(
   }
   if (currentStatus === "PENDING" || currentStatus === "PROCESSING") {
     return true;
+  }
+  if (currentStatus === "REJECTED" || currentStatus === "FAILED") {
+    return (
+      nextStatus === "PROCESSING" ||
+      nextStatus === "APPROVED" ||
+      nextStatus === "VOIDED"
+    );
   }
   if (currentStatus === "APPROVED") {
     return nextStatus === "VOIDED";
@@ -346,16 +371,111 @@ export function getAllowedPredecessorBoldStatuses(
 ): string[] {
   switch (nextStatus) {
     case "PROCESSING":
-      return ["PENDING"];
+      return ["PENDING", "REJECTED", "FAILED"];
     case "APPROVED":
+      return ["PENDING", "PROCESSING", "REJECTED", "FAILED"];
     case "REJECTED":
     case "FAILED":
       return ["PENDING", "PROCESSING"];
     case "VOIDED":
-      return ["PENDING", "PROCESSING", "APPROVED"];
+      return ["PENDING", "PROCESSING", "APPROVED", "REJECTED", "FAILED"];
     default:
       return [];
   }
+}
+
+export interface BoldWebhookEventLike {
+  type?: string;
+  notificationId?: string;
+  paymentId?: string;
+  data?: Record<string, unknown>;
+}
+
+export function hasBoldVoidWebhookEvent(
+  webhookEvents?: readonly BoldWebhookEventLike[],
+): boolean {
+  if (!webhookEvents || webhookEvents.length === 0) return false;
+  return webhookEvents.some(
+    (e) => e.type === "VOID_APPROVED" || e.type === "PAYMENT_VOIDED",
+  );
+}
+
+/**
+ * Detects transactions that were locally marked VOIDED (e.g. by a 30-min shop hold
+ * expiration or user cancel) WITHOUT a Bold VOID_APPROVED reversal and WITHOUT
+ * granting benefits. If Bold subsequently confirms SALE_APPROVED (real money
+ * charged on a late PSE or in-flight retry), these transactions must be recovered
+ * and invoiced rather than silently dropped.
+ */
+export function isLocallyExpiredVoidedTransaction(transaction: {
+  status: string;
+  benefitGranted?: boolean;
+  webhookEvents?: readonly BoldWebhookEventLike[];
+}): boolean {
+  return (
+    transaction.status === "VOIDED" &&
+    !transaction.benefitGranted &&
+    !hasBoldVoidWebhookEvent(transaction.webhookEvents)
+  );
+}
+
+const APPROVED_WEBHOOK_TYPES = new Set(["SALE_APPROVED", "PAYMENT_APPROVED"]);
+
+function resolveStoredWebhookString(
+  parsedValue: string | undefined,
+  storedValue: string | undefined,
+): string | undefined {
+  if (parsedValue) return parsedValue;
+  return storedValue && storedValue !== "UNKNOWN" ? storedValue : undefined;
+}
+
+export function buildBoldStatusTransitionFilter(
+  transactionId: unknown,
+  allowedPredecessors: readonly string[],
+  recoveringExpiredVoid: boolean,
+): Record<string, unknown> {
+  const filter: Record<string, unknown> = {
+    _id: transactionId,
+    status: {
+      $in: recoveringExpiredVoid
+        ? [...allowedPredecessors, "VOIDED"]
+        : [...allowedPredecessors],
+    },
+  };
+  if (recoveringExpiredVoid) {
+    filter.benefitGranted = false;
+    filter["webhookEvents.type"] = {
+      $nin: ["VOID_APPROVED", "PAYMENT_VOIDED"],
+    };
+  }
+  return filter;
+}
+
+export function extractApprovedBoldWebhookPayload(
+  webhookEvents?: readonly BoldWebhookEventLike[],
+): { event: Record<string, unknown>; parsed: ParsedBoldWebhookPayload } | null {
+  if (!webhookEvents?.length) {
+    return null;
+  }
+  const entry = [...webhookEvents]
+    .reverse()
+    .find((e) => Boolean(e.type && APPROVED_WEBHOOK_TYPES.has(e.type)));
+  if (!entry) {
+    return null;
+  }
+  const rawEvent: Record<string, unknown> =
+    entry.data && typeof entry.data === "object" ? entry.data : {};
+  const parsed = parseBoldWebhookPayload(rawEvent);
+  parsed.eventType = parsed.eventType ?? entry.type;
+  parsed.paymentId = resolveStoredWebhookString(
+    parsed.paymentId,
+    entry.paymentId,
+  );
+  parsed.notificationId = resolveStoredWebhookString(
+    parsed.notificationId,
+    entry.notificationId,
+  );
+  return { event: rawEvent, parsed };
 }
 
 /**

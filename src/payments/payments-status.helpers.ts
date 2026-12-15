@@ -6,7 +6,6 @@ import { KvCacheService } from "../kv/kv-cache.service";
 import type { EnvironmentConfig } from "../config/config.interface";
 import type { SecurityAuditService } from "../common/audit/security-audit.service";
 import { maskReference } from "../common/utils/log-redact.util";
-import { TERMINAL_STATUSES } from "./payments.constants";
 import { buildBoldConfigFor } from "./payments-creation.helpers";
 import {
   type ParsedBoldWebhookEvent,
@@ -19,9 +18,12 @@ import {
 } from "./payments-webhook.helpers";
 import { syncWithBoldHelper } from "./payments-sync.helpers";
 import {
+  BOLD_CACHEABLE_TERMINAL_STATUSES,
+  BOLD_SYNCABLE_STATUSES,
   buildBoldWebhookDedupFilter,
   buildBoldWebhookEventRecord,
   getAllowedPredecessorBoldStatuses,
+  isLocallyExpiredVoidedTransaction,
   parseBoldWebhookJson,
   recordBoldVoidedAudit,
 } from "./bold.helpers";
@@ -65,7 +67,7 @@ function isCompleteCachedReceipt(
   const obj = cached as Record<string, unknown>;
   return (
     typeof obj["status"] === "string" &&
-    TERMINAL_STATUSES.has(obj["status"]) &&
+    BOLD_CACHEABLE_TERMINAL_STATUSES.has(obj["status"]) &&
     typeof obj["amount"] === "number" &&
     typeof obj["purpose"] === "string" &&
     obj["purpose"].length > 0 &&
@@ -131,7 +133,9 @@ async function applyPostStatusChangeEffects(
 
   const linked = await deps.linkPaymentByPurpose(transaction);
   if (!linked) {
-    return;
+    deps.logger.warn(
+      `Proceeding with Alegra DIAN invoicing despite link failure for approved payment ref=${maskReference(transaction.reference)}`,
+    );
   }
   await deps.processAlegraInvoicing(transaction);
 }
@@ -162,8 +166,10 @@ function buildWebhookTransitionSetFields(
   statusFromEvent: string,
 ): Record<string, unknown> {
   const setFields: Record<string, unknown> = { status: statusFromEvent };
-  if (parsed.paymentId && !transaction.boldPaymentId) {
-    setFields.boldPaymentId = parsed.paymentId;
+  if (parsed.paymentId) {
+    if (statusFromEvent === "APPROVED" || !transaction.boldPaymentId) {
+      setFields.boldPaymentId = parsed.paymentId;
+    }
   }
   if (statusFromEvent === "APPROVED") {
     if (parsed.paymentMethod) setFields.paymentMethod = parsed.paymentMethod;
@@ -248,12 +254,27 @@ export async function handleWebhookHelper(
     statusFromEvent,
   );
 
-  const prior = await deps.transactionModel.findOneAndUpdate(
-    {
-      _id: transaction._id,
-      status: { $in: allowedPredecessors },
-      ...dedupFilter,
+  const recoveringExpiredVoid =
+    statusFromEvent === "APPROVED" &&
+    isLocallyExpiredVoidedTransaction(transaction);
+  const transitionFilter: Record<string, unknown> = {
+    _id: transaction._id,
+    status: {
+      $in: recoveringExpiredVoid
+        ? [...allowedPredecessors, "VOIDED"]
+        : allowedPredecessors,
     },
+    ...dedupFilter,
+  };
+  if (recoveringExpiredVoid) {
+    transitionFilter.benefitGranted = false;
+    transitionFilter["webhookEvents.type"] = {
+      $nin: ["VOID_APPROVED", "PAYMENT_VOIDED"],
+    };
+  }
+
+  const prior = await deps.transactionModel.findOneAndUpdate(
+    transitionFilter,
     {
       $set: setFields,
       $push: { webhookEvents: webhookEvent },
@@ -334,7 +355,7 @@ export async function getTransactionStatusHelper(
   }
 
   if (
-    (transaction.status === "PENDING" || transaction.status === "PROCESSING") &&
+    BOLD_SYNCABLE_STATUSES.includes(transaction.status) &&
     transaction.amount > 0
   ) {
     await syncWithBoldHelper(
@@ -374,7 +395,7 @@ export async function getTransactionStatusHelper(
     );
   }
 
-  if (TERMINAL_STATUSES.has(transaction.status)) {
+  if (BOLD_CACHEABLE_TERMINAL_STATUSES.has(transaction.status)) {
     const receiptSnapshot: CachedTransactionReceipt = {
       reference: transaction.reference,
       status: transaction.status,

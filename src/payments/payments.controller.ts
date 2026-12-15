@@ -1,4 +1,5 @@
 import {
+  All,
   Controller,
   Post,
   Get,
@@ -10,11 +11,14 @@ import {
   HttpStatus,
   Headers,
   BadRequestException,
+  MethodNotAllowedException,
   UnauthorizedException,
   Query,
+  Logger,
+  Optional,
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   ArrayMaxSize,
   IsArray,
@@ -36,6 +40,11 @@ import { IdentityVerifiedGuard } from "../common/guards/identity-verified.guard"
 import { InternalEdgeSecretGuard } from "../common/guards/internal-edge-secret.guard";
 import { Public } from "../common/decorators";
 import { ensureString } from "../common/utils/sanitize-query.util";
+import {
+  AuditSeverity,
+  SecurityAuditService,
+} from "../common/audit/security-audit.service";
+import { sanitizeForLog } from "../common/utils/log-redact.util";
 import { ConfigService } from "@nestjs/config";
 import type { EnvironmentConfig } from "../config/config.interface";
 
@@ -89,9 +98,12 @@ interface AuthenticatedRequest extends Request {
 
 @Controller("payments")
 export class PaymentsController {
+  private readonly logger = new Logger(PaymentsController.name);
+
   constructor(
     private readonly paymentsService: PaymentsService,
     private readonly configService: ConfigService<EnvironmentConfig>,
+    @Optional() private readonly auditService?: SecurityAuditService,
   ) {}
 
   @UseGuards(SessionGuard, IdentityVerifiedGuard)
@@ -233,7 +245,11 @@ export class PaymentsController {
     @Param("reference") reference: string,
   ) {
     const { userId } = req.user;
-    return this.paymentsService.retryInvoice(userId, reference);
+    const safeReference = ensureString(reference);
+    if (!safeReference) {
+      throw new BadRequestException("Referencia de transacción inválida");
+    }
+    return this.paymentsService.retryInvoice(userId, safeReference);
   }
 
   @UseGuards(SessionGuard)
@@ -269,5 +285,87 @@ export class PaymentsController {
       safePurpose,
       ensureString(eventSlug),
     );
+  }
+
+  @Public()
+  @Throttle({
+    default: { ttl: 60000, limit: 10 },
+    short: { ttl: 1000, limit: 2 },
+    medium: { ttl: 10000, limit: 4 },
+    long: { ttl: 60000, limit: 10 },
+  })
+  @All("internal/cron/reconcile-invoicing")
+  @HttpCode(HttpStatus.OK)
+  async reconcilePaymentsAndInvoicing(
+    @Req() req: Request,
+    @Headers("x-cron-secret") cronHeader?: string,
+    @Headers("x-edge-secret") edgeHeader?: string,
+    @Headers("authorization") authorization?: string,
+  ) {
+    if (req.method !== "GET" && req.method !== "POST") {
+      throw new MethodNotAllowedException("Only GET and POST are supported");
+    }
+    this.assertCronOrEdgeSecret(req, cronHeader, authorization, edgeHeader);
+    const startedAt = Date.now();
+    const result = await this.paymentsService.reconcilePaymentsAndInvoicing();
+    return { ok: true, ...result, elapsedMs: Date.now() - startedAt };
+  }
+
+  private assertCronOrEdgeSecret(
+    req: Request,
+    cronHeader: string | undefined,
+    authorization: string | undefined,
+    edgeHeader: string | undefined,
+  ): void {
+    const expectedCron =
+      this.configService.get<string>("CRON_SECRET", { infer: true })?.trim() ??
+      "";
+    const expectedEdge =
+      this.configService
+        .get<string>("INTERNAL_EDGE_SECRET", { infer: true })
+        ?.trim() ?? "";
+
+    const bearer = authorization?.startsWith("Bearer ")
+      ? authorization.slice("Bearer ".length).trim()
+      : "";
+    const providedCron = (cronHeader?.trim() || bearer).trim();
+    const providedEdge = edgeHeader?.trim() ?? "";
+
+    const matches = (candidate: string, target: string): boolean => {
+      if (!candidate || !target) return false;
+      const a = createHash("sha256").update(candidate, "utf8").digest();
+      const b = createHash("sha256").update(target, "utf8").digest();
+      return timingSafeEqual(a, b);
+    };
+
+    if (
+      !matches(providedCron, expectedCron) &&
+      !matches(providedEdge, expectedEdge)
+    ) {
+      const clientIp = sanitizeForLog(
+        (typeof req.headers["cf-connecting-ip"] === "string"
+          ? req.headers["cf-connecting-ip"]
+          : req.ip) ?? "unknown",
+      );
+      this.logger.warn(
+        `Unauthorized cron reconcile attempt from ip=${clientIp} method=${sanitizeForLog(req.method)}`,
+      );
+      this.auditService
+        ?.recordEvent({
+          requestId: randomUUID(),
+          eventType: "UNAUTHORIZED_CRON_ACCESS",
+          severity: AuditSeverity.WARN,
+          clientIp,
+          method: req.method,
+          path: "/api/payments/internal/cron/reconcile-invoicing",
+          statusCode: HttpStatus.UNAUTHORIZED,
+          details: {
+            hasCronHeader: Boolean(providedCron),
+            hasEdgeHeader: Boolean(providedEdge),
+          },
+        })
+        .catch(() => {});
+      throw new UnauthorizedException("Invalid or missing cron/edge secret");
+    }
   }
 }

@@ -130,6 +130,7 @@ export async function linkPaymentByPurposeHelper(
       await deps.shopService.linkOrderPayment(
         transaction.relatedReference,
         transaction.reference,
+        transaction.userId,
       );
       deps.logger.log(
         `Shop order payment linked: order=${maskReference(transaction.relatedReference)} ref=${maskReference(transaction.reference)}`,

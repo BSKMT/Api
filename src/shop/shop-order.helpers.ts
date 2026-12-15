@@ -98,6 +98,27 @@ export async function cancelPendingOrdersOlderThan(
   const staleOrders = await orderModel.find(filter).limit(200);
   const cancellationResults = await Promise.all(
     staleOrders.map(async (stale) => {
+      if (transactionModel) {
+        const hasApprovedPayment = await transactionModel.exists({
+          purpose: "shop",
+          relatedReference: stale.orderNumber,
+          $or: [
+            { status: "APPROVED" },
+            {
+              "webhookEvents.type": {
+                $in: ["SALE_APPROVED", "PAYMENT_APPROVED"],
+              },
+            },
+          ],
+        });
+        if (hasApprovedPayment) {
+          log.warn(
+            `Skipping expiration of shop order ${sanitizeForLog(stale.orderNumber)} — an approved Bold payment exists`,
+          );
+          return 0;
+        }
+      }
+
       const updated = await orderModel.findOneAndUpdate(
         { _id: stale._id, status: OrderStatus.PENDING },
         {

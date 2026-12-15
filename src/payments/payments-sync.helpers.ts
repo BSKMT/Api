@@ -7,10 +7,13 @@ import type { KvCacheService } from "../kv/kv-cache.service";
 import type { SecurityAuditService } from "../common/audit/security-audit.service";
 import { maskReference } from "../common/utils/log-redact.util";
 import {
+  BOLD_SYNCABLE_STATUSES,
+  buildBoldStatusTransitionFilter,
   canTransitionBoldStatus,
   fetchBoldPaymentVoucher,
   getAllowedPredecessorBoldStatuses,
   isBoldVoucherMismatch,
+  isLocallyExpiredVoidedTransaction,
   mapBoldVoucherStatusShared,
   recordBoldVoidedAudit,
 } from "./bold.helpers";
@@ -56,7 +59,7 @@ export function isVoucherAmountMismatch(
 }
 
 function buildApprovedVoucherFields(
-  transaction: TransactionDocument,
+  _transaction: TransactionDocument,
   body: Record<string, unknown>,
 ): Record<string, unknown> {
   const fields: Record<string, unknown> = {};
@@ -65,7 +68,7 @@ function buildApprovedVoucherFields(
   const boldPaymentId = body["transaction_id"] as string | undefined;
   if (paymentMethod) fields.paymentMethod = paymentMethod;
   if (payerEmail) fields.payerEmail = payerEmail;
-  if (boldPaymentId && !transaction.boldPaymentId) {
+  if (boldPaymentId) {
     fields.boldPaymentId = boldPaymentId;
   }
   return fields;
@@ -95,76 +98,19 @@ export async function grantSyncBenefit(
   transaction.benefitGranted = true;
   const linked = await deps.linkPaymentByPurpose(transaction);
   if (!linked) {
-    return;
+    deps.logger.warn(
+      `Bold sync: proceeding with Alegra DIAN invoicing despite link failure for approved ref ${maskReference(transaction.reference)}`,
+    );
   }
   await deps.processAlegraInvoicing(transaction);
 }
 
-export async function applyBoldVoucherBody(
+async function dispatchPaymentVoucherOutcome(
   deps: BoldSyncDeps,
   transaction: TransactionDocument,
-  body: Record<string, unknown>,
+  previousStatus: string,
+  mappedStatus: string,
 ): Promise<void> {
-  const boldStatus = body["payment_status"] as string | undefined;
-
-  if (!boldStatus || boldStatus === "NO_TRANSACTION_FOUND") {
-    deps.logger.log(
-      `Bold sync: no transaction found yet for ref ${maskReference(transaction.reference)}`,
-    );
-    return;
-  }
-
-  const mappedStatus = mapBoldVoucherStatus(boldStatus);
-  if (!mappedStatus) {
-    return;
-  }
-
-  if (!canTransitionBoldStatus(transaction.status, mappedStatus)) {
-    deps.logger.warn(
-      `Bold sync: ignoring ${mappedStatus} for ${transaction.status} ref ${maskReference(transaction.reference)}`,
-    );
-    return;
-  }
-
-  if (
-    mappedStatus === "APPROVED" &&
-    isVoucherAmountMismatch(deps.logger, transaction, body)
-  ) {
-    return;
-  }
-
-  const allowedPredecessors = getAllowedPredecessorBoldStatuses(mappedStatus);
-  if (allowedPredecessors.length === 0) {
-    return;
-  }
-
-  const setFields: Record<string, unknown> = { status: mappedStatus };
-  if (mappedStatus === "APPROVED") {
-    Object.assign(setFields, buildApprovedVoucherFields(transaction, body));
-  }
-
-  const prior = await deps.transactionModel.findOneAndUpdate(
-    {
-      _id: transaction._id,
-      status: { $in: allowedPredecessors },
-    },
-    { $set: setFields },
-    { returnDocument: "before" },
-  );
-  if (!prior) {
-    deps.logger.warn(
-      `Bold sync: atomic transition skipped for ${mappedStatus} on ref ${maskReference(transaction.reference)}`,
-    );
-    return;
-  }
-
-  const previousStatus = prior.status;
-  Object.assign(transaction, setFields);
-
-  deps.logger.log(
-    `Bold sync: updating ${maskReference(transaction.reference)} from ${previousStatus} to ${mappedStatus}`,
-  );
-
   if (deps.kvCache) {
     await deps.kvCache
       .delete(`pay:status:${transaction.userId}:${transaction.reference}`, true)
@@ -182,11 +128,99 @@ export async function applyBoldVoucherBody(
       transaction.amount,
       "voucher_sync",
     );
+    return;
   }
 
   if (mappedStatus === "APPROVED") {
     await grantSyncBenefit(deps, transaction);
   }
+}
+
+function resolveVoucherTargetStatus(
+  deps: BoldSyncDeps,
+  transaction: TransactionDocument,
+  body: Record<string, unknown>,
+): { mappedStatus: string; recoveringExpiredVoid: boolean } | null {
+  const boldStatus = body["payment_status"] as string | undefined;
+  if (!boldStatus || boldStatus === "NO_TRANSACTION_FOUND") {
+    deps.logger.log(
+      `Bold sync: no transaction found yet for ref ${maskReference(transaction.reference)}`,
+    );
+    return null;
+  }
+
+  const mappedStatus = mapBoldVoucherStatus(boldStatus);
+  if (!mappedStatus) {
+    return null;
+  }
+
+  const recoveringExpiredVoid =
+    mappedStatus === "APPROVED" &&
+    isLocallyExpiredVoidedTransaction(transaction);
+  if (
+    !recoveringExpiredVoid &&
+    !canTransitionBoldStatus(transaction.status, mappedStatus)
+  ) {
+    deps.logger.warn(
+      `Bold sync: ignoring ${mappedStatus} for ${transaction.status} ref ${maskReference(transaction.reference)}`,
+    );
+    return null;
+  }
+
+  if (
+    mappedStatus === "APPROVED" &&
+    isVoucherAmountMismatch(deps.logger, transaction, body)
+  ) {
+    return null;
+  }
+
+  return { mappedStatus, recoveringExpiredVoid };
+}
+
+export async function applyBoldVoucherBody(
+  deps: BoldSyncDeps,
+  transaction: TransactionDocument,
+  body: Record<string, unknown>,
+): Promise<void> {
+  const resolved = resolveVoucherTargetStatus(deps, transaction, body);
+  if (!resolved) return;
+
+  const { mappedStatus, recoveringExpiredVoid } = resolved;
+  const allowedPredecessors = getAllowedPredecessorBoldStatuses(mappedStatus);
+  if (allowedPredecessors.length === 0) return;
+
+  const setFields: Record<string, unknown> = { status: mappedStatus };
+  if (mappedStatus === "APPROVED") {
+    Object.assign(setFields, buildApprovedVoucherFields(transaction, body));
+  }
+
+  const transitionFilter = buildBoldStatusTransitionFilter(
+    transaction._id,
+    allowedPredecessors,
+    recoveringExpiredVoid,
+  );
+  const prior = await deps.transactionModel.findOneAndUpdate(
+    transitionFilter,
+    { $set: setFields },
+    { returnDocument: "before" },
+  );
+  if (!prior) {
+    deps.logger.warn(
+      `Bold sync: atomic transition skipped for ${mappedStatus} on ref ${maskReference(transaction.reference)}`,
+    );
+    return;
+  }
+
+  Object.assign(transaction, setFields);
+  deps.logger.log(
+    `Bold sync: updating ${maskReference(transaction.reference)} from ${prior.status} to ${mappedStatus}`,
+  );
+  await dispatchPaymentVoucherOutcome(
+    deps,
+    transaction,
+    prior.status,
+    mappedStatus,
+  );
 }
 
 export async function syncWithBoldHelper(
@@ -202,7 +236,7 @@ export async function syncWithBoldHelper(
   const claimedSync = await deps.transactionModel.findOneAndUpdate(
     {
       _id: transaction._id,
-      status: { $in: ["PENDING", "PROCESSING"] },
+      status: { $in: [...BOLD_SYNCABLE_STATUSES] },
       $or: [
         { lastBoldSyncAt: null },
         { lastBoldSyncAt: { $exists: false } },

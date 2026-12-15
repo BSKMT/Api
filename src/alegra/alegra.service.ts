@@ -198,13 +198,15 @@ export class AlegraService {
   ): Promise<string | null> {
     if (!this.isConfigured()) return null;
     return executeCreatePayment(
-      (m, p, b) => this.makeRequest(m, p, b),
-      this.configService,
-      this.kvCache,
-      invoiceId,
-      amount,
-      this.logger,
-      paymentMethod,
+      {
+        makeRequest: (m, p, b) => this.makeRequest(m, p, b),
+        makeDetailedRequest: (m, p, b, h) =>
+          this.makeDetailedRequest(m, p, b, h),
+        configService: this.configService,
+        kvCache: this.kvCache,
+        logger: this.logger,
+      },
+      { invoiceId, amount, paymentMethod },
     );
   }
 
@@ -545,5 +547,25 @@ export class AlegraService {
   async hasKnownInvoice(alegraInvoiceId: string): Promise<boolean> {
     const exists = await this.invoiceModel.exists({ alegraInvoiceId });
     return Boolean(exists);
+  }
+
+  async getInvoiceRecord(
+    transactionReference: string,
+    purpose: string,
+  ): Promise<AlegraInvoiceDocument | null> {
+    return this.invoiceModel
+      .findOne({ transactionReference, purpose })
+      .lean<AlegraInvoiceDocument>()
+      .exec();
+  }
+
+  async getInvoiceRecordsByReferences(
+    references: string[],
+  ): Promise<AlegraInvoiceDocument[]> {
+    if (!references || references.length === 0) return [];
+    return this.invoiceModel
+      .find({ transactionReference: { $in: references } })
+      .lean<AlegraInvoiceDocument[]>()
+      .exec();
   }
 }

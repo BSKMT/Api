@@ -80,6 +80,10 @@
       "schedule": "0 6 * * *"
     },
     {
+      "path": "/api/payments/internal/cron/reconcile-invoicing",
+      "schedule": "15 6 * * *"
+    },
+    {
       "path": "/api/internal/cron/alegra-inventory-sync",
       "schedule": "0 7 * * *"
     }

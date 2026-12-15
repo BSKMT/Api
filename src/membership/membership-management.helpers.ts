@@ -10,6 +10,7 @@ import {
   buildBoldConfig,
 } from "./membership-formatting.helpers";
 import { syncWithBold, MembershipSyncDeps } from "./membership-sync.helpers";
+import { BOLD_SYNCABLE_STATUSES } from "../payments/bold.helpers";
 
 export async function getMembershipPaymentHelper(
   deps: MembershipSyncDeps,
@@ -25,7 +26,7 @@ export async function getMembershipPaymentHelper(
   }
 
   if (
-    (transaction.status === "PENDING" || transaction.status === "PROCESSING") &&
+    BOLD_SYNCABLE_STATUSES.includes(transaction.status) &&
     transaction.amount > 0
   ) {
     await syncWithBold(deps, transaction);

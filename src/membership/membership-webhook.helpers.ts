@@ -8,14 +8,21 @@ import { maskReference } from "../common/utils/log-redact.util";
 import { KvCacheService } from "../kv/kv-cache.service";
 import type { EnvironmentConfig } from "../config/config.interface";
 import type { SecurityAuditService } from "../common/audit/security-audit.service";
-import { revertCreditIfUsed } from "./membership-credit-apply.helpers";
+import {
+  handleUnavailableCreditOnApprovedRetry,
+  reapplyRevertedCreditIfNeeded,
+  revertCreditIfUsed,
+} from "./membership-credit-apply.helpers";
+import type { AlegraService } from "../alegra/alegra.service";
 import { sendRejectionNotification } from "./membership-sync.helpers";
 import {
+  buildBoldStatusTransitionFilter,
   buildBoldWebhookDedupFilter,
   buildBoldWebhookEventRecord,
   canTransitionBoldStatus,
   getAllowedPredecessorBoldStatuses,
   isBoldAmountOrCurrencyMismatch,
+  isLocallyExpiredVoidedTransaction,
   parseBoldWebhookJson,
   recordBoldVoidedAudit,
   verifyBoldWebhookSignatureShared,
@@ -136,6 +143,7 @@ export interface WebhookHandlerDeps {
   transactionModel: Model<MembershipTransactionDocument>;
   usersService: UsersService;
   notificationsService: NotificationsService;
+  alegraService?: AlegraService;
   kvCache?: KvCacheService;
   auditService?: SecurityAuditService;
   logger: Logger;
@@ -245,8 +253,10 @@ function buildMembershipTransitionSetFields(
   statusFromEvent: string,
 ): Record<string, unknown> {
   const setFields: Record<string, unknown> = { status: statusFromEvent };
-  if (parsed.paymentId && !transaction.boldPaymentId) {
-    setFields.boldPaymentId = parsed.paymentId;
+  if (parsed.paymentId) {
+    if (statusFromEvent === "APPROVED" || !transaction.boldPaymentId) {
+      setFields.boldPaymentId = parsed.paymentId;
+    }
   }
   if (statusFromEvent === "APPROVED") {
     setFields.paidAt = new Date();
@@ -254,6 +264,29 @@ function buildMembershipTransitionSetFields(
     if (parsed.payerEmail) setFields.payerEmail = parsed.payerEmail;
   }
   return setFields;
+}
+
+async function checkMembershipCreditBlockedOnApproval(
+  deps: WebhookHandlerDeps,
+  transaction: MembershipTransactionDocument,
+  statusFromEvent: string,
+): Promise<boolean> {
+  if (
+    statusFromEvent !== "APPROVED" ||
+    transaction.creditUsedAmount <= 0 ||
+    !transaction.creditReverted
+  ) {
+    return false;
+  }
+  const reapplied = await reapplyRevertedCreditIfNeeded(
+    {
+      usersService: deps.usersService,
+      transactionModel: deps.transactionModel,
+      logger: deps.logger,
+    },
+    transaction,
+  );
+  return !reapplied;
 }
 
 /**
@@ -329,20 +362,34 @@ export async function processVerifiedMembershipWebhookHelper(
     return true;
   }
 
+  const creditBlocked = await checkMembershipCreditBlockedOnApproval(
+    deps,
+    transaction,
+    statusFromEvent,
+  );
+
+  const recoveringExpiredVoid =
+    statusFromEvent === "APPROVED" &&
+    isLocallyExpiredVoidedTransaction(transaction);
+
   const transitionFilter: Record<string, unknown> = {
-    _id: transaction._id,
-    status: { $in: allowedPredecessors },
+    ...buildBoldStatusTransitionFilter(
+      transaction._id,
+      allowedPredecessors,
+      recoveringExpiredVoid,
+    ),
     ...dedupFilter,
   };
-  if (statusFromEvent === "APPROVED") {
-    transitionFilter.creditReverted = false;
-  }
 
   const setFields = buildMembershipTransitionSetFields(
     transaction,
     parsed,
     statusFromEvent,
   );
+  if (creditBlocked) {
+    // Hold benefitGranted=true so automatic activation cannot trigger without full credit value
+    setFields.benefitGranted = true;
+  }
 
   const prior = await deps.transactionModel.findOneAndUpdate(
     transitionFilter,
@@ -375,6 +422,20 @@ export async function processVerifiedMembershipWebhookHelper(
   deps.logger.log(
     `Membership webhook processed: ${parsed.eventType} for ${maskReference(parsed.referenceId)}`,
   );
+
+  if (creditBlocked) {
+    await handleUnavailableCreditOnApprovedRetry(
+      {
+        auditService: deps.auditService,
+        notificationsService: deps.notificationsService,
+        alegraService: deps.alegraService,
+        logger: deps.logger,
+      },
+      transaction,
+      "/api/membership/webhook",
+    );
+    return true;
+  }
 
   await dispatchWebhookOutcome(
     deps,

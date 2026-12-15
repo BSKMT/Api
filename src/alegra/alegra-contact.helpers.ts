@@ -45,16 +45,68 @@ function normalizeIdForComparison(value: string | null | undefined): string {
   return value.replace(/[^0-9A-Za-z]/g, "").toUpperCase();
 }
 
+const DOCUMENT_LABEL_TO_ALEGRA_CODE: Record<string, string> = {
+  CC: "CC",
+  "CEDULA DE CIUDADANIA": "CC",
+  "CEDULA CIUDADANIA": "CC",
+  CE: "CE",
+  "CEDULA DE EXTRANJERIA": "CE",
+  "CEDULA EXTRANJERIA": "CE",
+  TI: "TI",
+  "TARJETA DE IDENTIDAD": "TI",
+  PASSPORT: "PASSPORT",
+  PASAPORTE: "PASSPORT",
+  PP: "PASSPORT",
+  PEP: "PEP",
+  "PERMISO ESPECIAL DE PERMANENCIA": "PEP",
+  PPT: "PPT",
+  "PERMISO POR PROTECCION TEMPORAL": "PPT",
+  DIE: "DIE",
+  "DOCUMENTO DE IDENTIFICACION EXTRANJERO": "DIE",
+  FOREIGN_NIT: "FOREIGN_NIT",
+  "NIT DE OTRO PAIS": "FOREIGN_NIT",
+  NIT: "NIT",
+};
+
+const BOGOTA_CITY_ALIASES = new Set([
+  "bogota",
+  "bogota d.c.",
+  "bogota dc",
+  "bogota, d.c.",
+  "bogota, dc",
+  "santafe de bogota",
+  "santa fe de bogota",
+]);
+
+const BOGOTA_DEPT_ALIASES = new Set([
+  "bogota",
+  "bogota d.c.",
+  "bogota dc",
+  "bogota, d.c.",
+  "distrito capital",
+  "bogota distrito capital",
+]);
+
+function normalizeTextForLookup(value: string): string {
+  return value
+    .normalize("NFD")
+    .replaceAll(/[\u0300-\u036f]/g, "")
+    .replaceAll(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
 export function mapDocumentTypeToAlegra(rawType?: string | null): {
   type: string;
   kindOfPerson: "PERSON_ENTITY" | "LEGAL_ENTITY";
 } {
-  const clean = (rawType ?? "CC").trim().toUpperCase();
-  if (clean === "NIT") {
+  const normalized = normalizeTextForLookup(rawType ?? "CC").toUpperCase();
+  const mapped = DOCUMENT_LABEL_TO_ALEGRA_CODE[normalized] ?? normalized;
+  if (mapped === "NIT") {
     return { type: "NIT", kindOfPerson: "LEGAL_ENTITY" };
   }
-  if (PERSON_DOC_TYPES.has(clean)) {
-    return { type: clean, kindOfPerson: "PERSON_ENTITY" };
+  if (PERSON_DOC_TYPES.has(mapped)) {
+    return { type: mapped, kindOfPerson: "PERSON_ENTITY" };
   }
   return { type: "CC", kindOfPerson: "PERSON_ENTITY" };
 }
@@ -130,14 +182,34 @@ function buildIdentificationFields(
 function buildAddressField(
   ct: Record<string, unknown>,
 ): AlegraContactCreate["address"] | undefined {
-  const city = readTrimmedString(ct, "ciudad")?.slice(0, 100);
-  const department = readTrimmedString(ct, "departamento")?.slice(0, 100);
-  const address = readTrimmedString(ct, "direccion")?.slice(0, 100);
+  let city = readTrimmedString(ct, "ciudad")?.slice(0, 100);
+  let department = readTrimmedString(ct, "departamento")?.slice(0, 100);
+  const address = (
+    readTrimmedString(ct, "direccionResidencia") ||
+    readTrimmedString(ct, "direccion")
+  )?.slice(0, 100);
+  const zipCode = readTrimmedString(ct, "codigoPostal")?.slice(0, 20);
+
+  // Colombia DIAN 2.1 DIVIPOLA normalization: Bogotá belongs to department
+  // "Bogotá D.C." (city "Bogotá, D.C."), never "Cundinamarca".
+  const normalizedCity = city ? normalizeTextForLookup(city) : "";
+  const normalizedDept = department ? normalizeTextForLookup(department) : "";
+  if (BOGOTA_CITY_ALIASES.has(normalizedCity)) {
+    city = "Bogotá, D.C.";
+    department = "Bogotá D.C.";
+  } else if (BOGOTA_DEPT_ALIASES.has(normalizedDept)) {
+    department = "Bogotá D.C.";
+    if (!city) {
+      city = "Bogotá, D.C.";
+    }
+  }
+
   if (!city && !department && !address) return undefined;
   return {
     ...(address ? { address } : {}),
     ...(department ? { department } : {}),
     ...(city ? { city } : {}),
+    ...(zipCode ? { zipCode } : {}),
     country: "Colombia",
   };
 }
@@ -178,8 +250,12 @@ export function buildContactData(user: {
   const mobile =
     readTrimmedString(ct, "celular") ||
     user.phone?.trim() ||
+    readTrimmedString(ct, "telefonoFijo") ||
     readTrimmedString(ct, "telefono");
-  const phonePrimary = readTrimmedString(ct, "telefono") || mobile;
+  const phonePrimary =
+    readTrimmedString(ct, "telefonoFijo") ||
+    readTrimmedString(ct, "telefono") ||
+    mobile;
 
   const contactData: AlegraContactCreate = {
     name: String(fullName).slice(0, 100),
@@ -259,6 +335,25 @@ export async function findContactByIdentification(
   );
 }
 
+function extractDuplicateContactId(
+  status: number,
+  errorText: string | null,
+): string | null {
+  if (status !== 400 || !errorText) return null;
+  try {
+    const error = JSON.parse(errorText) as {
+      code?: number;
+      contactId?: string | number;
+    };
+    if (error.code === 2006 && error.contactId) {
+      return String(error.contactId);
+    }
+  } catch {
+    // Non-JSON error response — ignore
+  }
+  return null;
+}
+
 export async function tryCreateContact(
   makeDetailedRequest: AlegraDetailedRequestFn,
   contactData: AlegraContactCreate,
@@ -275,20 +370,41 @@ export async function tryCreateContact(
     return String(res.data.id);
   }
 
-  if (res.status === 400 && res.errorText) {
-    try {
-      const error = JSON.parse(res.errorText) as {
-        code?: number;
-        contactId?: string | number;
-      };
-      if (error.code === 2006 && error.contactId) {
-        logger.log(
-          `Alegra contact already exists — reusing contactId=${error.contactId}`,
-        );
-        return String(error.contactId);
-      }
-    } catch {
-      // Non-JSON error response — ignore
+  const existingId = extractDuplicateContactId(res.status, res.errorText);
+  if (existingId) {
+    logger.log(
+      `Alegra contact already exists — reusing contactId=${existingId}`,
+    );
+    return existingId;
+  }
+
+  // Fallback: if Alegra rejected optional address fields (e.g. non-DIVIPOLA city/department),
+  // retry once without `address` so DIAN invoicing is not blocked by profile address typos.
+  if (res.status === 400 && contactData.address) {
+    logger.warn(
+      "Alegra contact creation returned 400 with address — retrying without optional address field",
+    );
+    const { address: _omittedAddress, ...minimalContact } = contactData;
+    const retryRes = await makeDetailedRequest<AlegraContact>(
+      "POST",
+      "/contacts",
+      minimalContact,
+    );
+    if (retryRes.ok && retryRes.data?.id) {
+      logger.log(
+        `Alegra contact created (fallback without address): contactId=${retryRes.data.id}`,
+      );
+      return String(retryRes.data.id);
+    }
+    const retryExistingId = extractDuplicateContactId(
+      retryRes.status,
+      retryRes.errorText,
+    );
+    if (retryExistingId) {
+      logger.log(
+        `Alegra contact already exists on retry — reusing contactId=${retryExistingId}`,
+      );
+      return retryExistingId;
     }
   }
 

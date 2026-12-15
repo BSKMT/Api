@@ -52,6 +52,7 @@ export interface AlegraContactCreate {
     city?: string;
     department?: string;
     address?: string;
+    zipCode?: string;
     country?: string;
   };
   settings?: {

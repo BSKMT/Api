@@ -43,6 +43,7 @@ import {
   getCreditBalanceHelper,
 } from "./membership-credit-usage.helpers";
 import { sweepAbandonedPaymentsHelper } from "./membership-sweep.helpers";
+import { reconcileMembershipPaymentsHelper } from "./membership-reconcile.helpers";
 
 @Injectable()
 export class MembershipService {
@@ -90,6 +91,7 @@ export class MembershipService {
         transactionModel: this.transactionModel,
         usersService: this.usersService,
         notificationsService: this.notificationsService,
+        alegraService: this.alegraService,
         kvCache: this.kvCache,
         auditService: this.auditService,
         logger: this.logger,
@@ -114,6 +116,7 @@ export class MembershipService {
         transactionModel: this.transactionModel,
         usersService: this.usersService,
         notificationsService: this.notificationsService,
+        alegraService: this.alegraService,
         kvCache: this.kvCache,
         auditService: this.auditService,
         logger: this.logger,
@@ -134,6 +137,7 @@ export class MembershipService {
         transactionModel: this.transactionModel,
         usersService: this.usersService,
         notificationsService: this.notificationsService,
+        alegraService: this.alegraService,
         auditService: this.auditService,
         logger: this.logger,
         processApprovedPayment: (t) => this.processApprovedPayment(t),
@@ -177,9 +181,25 @@ export class MembershipService {
       {
         transactionModel: this.transactionModel,
         alegraService: this.alegraService,
+        logger: this.logger,
       },
       userId,
       reference,
+    );
+  }
+
+  async reconcilePaymentsAndInvoicing(now: Date = new Date()) {
+    return reconcileMembershipPaymentsHelper(
+      {
+        transactionModel: this.transactionModel,
+        usersService: this.usersService,
+        notificationsService: this.notificationsService,
+        auditService: this.auditService,
+        alegraService: this.alegraService,
+        logger: this.logger,
+        processApprovedPayment: (t) => this.processApprovedPayment(t),
+      },
+      now,
     );
   }
 

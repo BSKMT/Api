@@ -11,12 +11,20 @@ import {
 import type { EnvironmentConfig } from "../config/config.interface";
 import type { SecurityAuditService } from "../common/audit/security-audit.service";
 import { maskReference } from "../common/utils/log-redact.util";
-import { revertCreditIfUsed } from "./membership-credit-apply.helpers";
 import {
+  handleUnavailableCreditOnApprovedRetry,
+  reapplyRevertedCreditIfNeeded,
+  revertCreditIfUsed,
+} from "./membership-credit-apply.helpers";
+import type { AlegraService } from "../alegra/alegra.service";
+import {
+  BOLD_SYNCABLE_STATUSES,
+  buildBoldStatusTransitionFilter,
   canTransitionBoldStatus,
   fetchBoldPaymentVoucher,
   getAllowedPredecessorBoldStatuses,
   isBoldVoucherMismatch,
+  isLocallyExpiredVoidedTransaction,
   mapBoldVoucherStatusShared,
   recordBoldVoidedAudit,
 } from "../payments/bold.helpers";
@@ -28,6 +36,7 @@ export interface MembershipSyncDeps {
   transactionModel: Model<MembershipTransactionDocument>;
   usersService: UsersService;
   notificationsService: NotificationsService;
+  alegraService?: AlegraService;
   auditService?: SecurityAuditService;
   logger: Logger;
   processApprovedPayment: (t: MembershipTransactionDocument) => Promise<void>;
@@ -63,7 +72,7 @@ export function isVoucherAmountMismatch(
 }
 
 function buildApprovedMembershipVoucherFields(
-  transaction: MembershipTransactionDocument,
+  _transaction: MembershipTransactionDocument,
   body: Record<string, unknown>,
 ): Record<string, unknown> {
   const fields: Record<string, unknown> = { paidAt: new Date() };
@@ -72,7 +81,7 @@ function buildApprovedMembershipVoucherFields(
   const boldPaymentId = body["transaction_id"] as string | undefined;
   if (paymentMethod) fields.paymentMethod = paymentMethod;
   if (payerEmail) fields.payerEmail = payerEmail;
-  if (boldPaymentId && !transaction.boldPaymentId) {
+  if (boldPaymentId) {
     fields.boldPaymentId = boldPaymentId;
   }
   return fields;
@@ -114,75 +123,51 @@ export async function sendRejectionNotification(
   });
 }
 
-export async function applyBoldVoucherBody(
+function resolveMembershipVoucherTarget(
   deps: MembershipSyncDeps,
   transaction: MembershipTransactionDocument,
   body: Record<string, unknown>,
-): Promise<void> {
+): { mappedStatus: string; recoveringExpiredVoid: boolean } | null {
   const boldStatus = body["payment_status"] as string | undefined;
-
   if (!boldStatus || boldStatus === "NO_TRANSACTION_FOUND") {
     deps.logger.log(
       `Bold sync: no transaction found yet for ref ${maskReference(transaction.reference)}`,
     );
-    return;
+    return null;
   }
 
   const mappedStatus = mapBoldVoucherStatus(boldStatus);
-  if (!mappedStatus) return;
+  if (!mappedStatus) return null;
 
-  if (!canTransitionBoldStatus(transaction.status, mappedStatus)) {
+  const recoveringExpiredVoid =
+    mappedStatus === "APPROVED" &&
+    isLocallyExpiredVoidedTransaction(transaction);
+  if (
+    !recoveringExpiredVoid &&
+    !canTransitionBoldStatus(transaction.status, mappedStatus)
+  ) {
     deps.logger.warn(
       `Bold sync: ignoring ${mappedStatus} for ${transaction.status} membership ref ${maskReference(transaction.reference)}`,
     );
-    return;
+    return null;
   }
 
   if (
     mappedStatus === "APPROVED" &&
     isVoucherAmountMismatch(deps.logger, transaction, body)
   ) {
-    return;
+    return null;
   }
 
-  const allowedPredecessors = getAllowedPredecessorBoldStatuses(mappedStatus);
-  if (allowedPredecessors.length === 0) return;
+  return { mappedStatus, recoveringExpiredVoid };
+}
 
-  const filter: Record<string, unknown> = {
-    _id: transaction._id,
-    status: { $in: allowedPredecessors },
-  };
-  if (mappedStatus === "APPROVED") {
-    filter.creditReverted = false;
-  }
-
-  const setFields: Record<string, unknown> = { status: mappedStatus };
-  if (mappedStatus === "APPROVED") {
-    Object.assign(
-      setFields,
-      buildApprovedMembershipVoucherFields(transaction, body),
-    );
-  }
-
-  const prior = await deps.transactionModel.findOneAndUpdate(
-    filter,
-    { $set: setFields },
-    { returnDocument: "before" },
-  );
-  if (!prior) {
-    deps.logger.warn(
-      `Bold sync: atomic transition skipped for ${mappedStatus} on membership ref ${maskReference(transaction.reference)}`,
-    );
-    return;
-  }
-
-  const previousStatus = prior.status;
-  Object.assign(transaction, setFields);
-
-  deps.logger.log(
-    `Bold sync: updating membership ${maskReference(transaction.reference)} from ${previousStatus} to ${mappedStatus}`,
-  );
-
+async function dispatchMembershipVoucherOutcome(
+  deps: MembershipSyncDeps,
+  transaction: MembershipTransactionDocument,
+  previousStatus: string,
+  mappedStatus: string,
+): Promise<void> {
   if (previousStatus === "APPROVED" && mappedStatus === "VOIDED") {
     deps.logger.warn(
       `CRITICAL FINANCIAL EVENT: Approved membership payment ${maskReference(transaction.reference)} was VOIDED in Bold voucher sync`,
@@ -199,7 +184,10 @@ export async function applyBoldVoucherBody(
 
   if (mappedStatus === "APPROVED") {
     await deps.processApprovedPayment(transaction);
-  } else if (mappedStatus === "REJECTED" || mappedStatus === "FAILED") {
+    return;
+  }
+
+  if (mappedStatus === "REJECTED" || mappedStatus === "FAILED") {
     await revertCreditIfUsed(
       {
         usersService: deps.usersService,
@@ -216,6 +204,84 @@ export async function applyBoldVoucherBody(
   }
 }
 
+export async function applyBoldVoucherBody(
+  deps: MembershipSyncDeps,
+  transaction: MembershipTransactionDocument,
+  body: Record<string, unknown>,
+): Promise<void> {
+  const resolved = resolveMembershipVoucherTarget(deps, transaction, body);
+  if (!resolved) return;
+
+  const { mappedStatus, recoveringExpiredVoid } = resolved;
+  const allowedPredecessors = getAllowedPredecessorBoldStatuses(mappedStatus);
+  if (allowedPredecessors.length === 0) return;
+
+  let creditBlocked = false;
+  if (mappedStatus === "APPROVED") {
+    const reapplied = await reapplyRevertedCreditIfNeeded(
+      {
+        usersService: deps.usersService,
+        transactionModel: deps.transactionModel,
+        logger: deps.logger,
+      },
+      transaction,
+    );
+    creditBlocked = !reapplied;
+  }
+
+  const filter = buildBoldStatusTransitionFilter(
+    transaction._id,
+    allowedPredecessors,
+    recoveringExpiredVoid,
+  );
+  const setFields: Record<string, unknown> = { status: mappedStatus };
+  if (mappedStatus === "APPROVED") {
+    Object.assign(
+      setFields,
+      buildApprovedMembershipVoucherFields(transaction, body),
+    );
+  }
+  if (creditBlocked) {
+    setFields.benefitGranted = true;
+  }
+
+  const prior = await deps.transactionModel.findOneAndUpdate(
+    filter,
+    { $set: setFields },
+    { returnDocument: "before" },
+  );
+  if (!prior) {
+    deps.logger.warn(
+      `Bold sync: atomic transition skipped for ${mappedStatus} on membership ref ${maskReference(transaction.reference)}`,
+    );
+    return;
+  }
+
+  Object.assign(transaction, setFields);
+  deps.logger.log(
+    `Bold sync: updating membership ${maskReference(transaction.reference)} from ${prior.status} to ${mappedStatus}`,
+  );
+  if (creditBlocked) {
+    await handleUnavailableCreditOnApprovedRetry(
+      {
+        auditService: deps.auditService,
+        notificationsService: deps.notificationsService,
+        alegraService: deps.alegraService,
+        logger: deps.logger,
+      },
+      transaction,
+      "/api/membership/payment",
+    );
+    return;
+  }
+  await dispatchMembershipVoucherOutcome(
+    deps,
+    transaction,
+    prior.status,
+    mappedStatus,
+  );
+}
+
 export async function syncWithBold(
   deps: MembershipSyncDeps,
   transaction: MembershipTransactionDocument,
@@ -229,7 +295,7 @@ export async function syncWithBold(
   const claimedSync = await deps.transactionModel.findOneAndUpdate(
     {
       _id: transaction._id,
-      status: { $in: ["PENDING", "PROCESSING"] },
+      status: { $in: [...BOLD_SYNCABLE_STATUSES] },
       $or: [
         { lastBoldSyncAt: null },
         { lastBoldSyncAt: { $exists: false } },
