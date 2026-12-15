@@ -16,7 +16,11 @@ import {
   REQUIRES_EXPEDITION_DATE,
   mapDocumentType,
 } from "./identity-verification-matcher";
-import { toVerifikDate } from "./identity-verification-checks";
+import {
+  getColombiaTodayIso,
+  toIsoDate,
+  toVerifikDate,
+} from "./identity-verification-checks";
 import type { KvCacheService } from "../kv/kv-cache.service";
 import type { VerifyIdentityDto } from "./dto/verify-identity.dto";
 
@@ -166,6 +170,40 @@ export class IdentityAttemptThrottle {
   }
 }
 
+const NUMERIC_IDENTITY_DOC_TYPES = new Set<VerifikDocumentType>([
+  "CC",
+  "CE",
+  "PPT",
+  "PEP",
+  "NIT",
+  "TI",
+  "RC",
+]);
+
+function validateForeignerExpeditionDate(
+  verifikType: VerifikDocumentType,
+  rawDate?: string,
+): string | null {
+  if (!REQUIRES_EXPEDITION_DATE[verifikType]) {
+    return null;
+  }
+  const verifikExpeditionDate = toVerifikDate(rawDate);
+  if (!verifikExpeditionDate) {
+    throw new BadRequestException(
+      "Debes ingresar la fecha de expedición de tu documento de extranjería (AAAA-MM-DD).",
+    );
+  }
+  if (verifikType === "PPT") {
+    const isoExp = toIsoDate(verifikExpeditionDate);
+    if (!isoExp || isoExp < "2021-03-01" || isoExp >= getColombiaTodayIso()) {
+      throw new BadRequestException(
+        "La fecha de expedición del PPT debe ser igual o posterior al 01/03/2021 y anterior a hoy.",
+      );
+    }
+  }
+  return verifikExpeditionDate;
+}
+
 export function extractAndValidateDocument(
   personal: Record<string, unknown>,
   dto?:
@@ -200,16 +238,9 @@ export function extractAndValidateDocument(
     );
   }
 
-  const documentNumber =
-    verifikType === "CC" ||
-    verifikType === "CE" ||
-    verifikType === "PPT" ||
-    verifikType === "PEP" ||
-    verifikType === "NIT" ||
-    verifikType === "TI" ||
-    verifikType === "RC"
-      ? rawNumber.replace(/\D/g, "")
-      : rawNumber.toUpperCase().replace(/[^A-Z0-9-]/g, "");
+  const documentNumber = NUMERIC_IDENTITY_DOC_TYPES.has(verifikType)
+    ? rawNumber.replace(/\D/g, "")
+    : rawNumber.toUpperCase().replace(/[^A-Z0-9-]/g, "");
   if (!DOCUMENT_NUMBER_PATTERN[verifikType].test(documentNumber)) {
     throw new BadRequestException(
       verifikType === "PEP"
@@ -218,15 +249,10 @@ export function extractAndValidateDocument(
     );
   }
 
-  let verifikExpeditionDate: string | null = null;
-  if (REQUIRES_EXPEDITION_DATE[verifikType]) {
-    verifikExpeditionDate = toVerifikDate(dtoObj.expeditionDate);
-    if (!verifikExpeditionDate) {
-      throw new BadRequestException(
-        "Debes ingresar la fecha de expedición de tu documento de extranjería (AAAA-MM-DD).",
-      );
-    }
-  }
+  const verifikExpeditionDate = validateForeignerExpeditionDate(
+    verifikType,
+    dtoObj.expeditionDate,
+  );
 
   return { verifikType, documentNumber, verifikExpeditionDate };
 }

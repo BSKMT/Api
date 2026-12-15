@@ -40,6 +40,10 @@ import {
 interface DiagnosticTargetParams {
   plate: string;
   fallbackRecord?: Partial<VerifikRuntVehicleRecord>;
+  preverifiedVehicle?: {
+    record: VerifikRuntVehicleRecord;
+    ownershipVerified: boolean;
+  };
 }
 
 const VALID_PLATE_PATTERN = /^[A-Z0-9]{5,9}$/;
@@ -63,6 +67,10 @@ function parseDiagnosticTarget(
     | {
         plate: string;
         fallbackRecord?: Partial<VerifikRuntVehicleRecord>;
+        preverifiedVehicle?: {
+          record: VerifikRuntVehicleRecord;
+          ownershipVerified: boolean;
+        };
       },
   existingFallback?: Partial<VerifikRuntVehicleRecord>,
 ): DiagnosticTargetParams {
@@ -70,6 +78,7 @@ function parseDiagnosticTarget(
     return {
       plate: sanitizePlate(queryKeyOrOptions.plate),
       fallbackRecord: queryKeyOrOptions.fallbackRecord || existingFallback,
+      preverifiedVehicle: queryKeyOrOptions.preverifiedVehicle,
     };
   }
 
@@ -301,7 +310,7 @@ export class VerifikService {
       };
     }
     return this.getRuntVehicle(
-      "/v2/co/runt/propietarios",
+      "/v2/co/runt/vehiculo/owners",
       { plate: cleanPlate },
       false,
     );
@@ -319,25 +328,13 @@ export class VerifikService {
       };
     }
 
-    // 1. Primary: /v2/co/runt/vehicle-by-plate-only (full RUNT record without owner document)
-    const result = await this.getRuntVehicle(
+    // Official plate-only lookup. Never auto-fallback to /v2/co/runt/vehiculo/owners
+    // (6 credits / 20x cost + exposes historical third-party owner PII).
+    return this.getRuntVehicle(
       "/v2/co/runt/vehicle-by-plate-only",
       { plate: cleanPlate },
       false,
     );
-    if (result.ok) {
-      return result;
-    }
-
-    // 2. Fallback to /v2/co/runt/propietarios ONLY when primary is unavailable
-    if (result.reason === "unavailable") {
-      const ownersResult = await this.verifyRuntVehicleOwners(cleanPlate);
-      if (ownersResult.ok) {
-        return ownersResult;
-      }
-    }
-
-    return result;
   }
 
   async getVehicleFines(plate: string): Promise<VerifikFinesRecord> {
@@ -687,12 +684,164 @@ export class VerifikService {
     return { vehicleResult, resolvedPlate };
   }
 
+  private resolveDiagnosticDriverDoc(
+    driverDoc:
+      { documentType?: string; documentNumber?: string } | null | undefined,
+    userDocHolder?: string,
+    userDocType?: string,
+  ): { driverDocNumber: string; driverDocType: string } {
+    // Strictly isolate the driver's license lookup from the motorcycle owner's document:
+    // whenever `driverDoc` is explicitly passed (including `null`), NEVER fall back to
+    // `userDocHolder` (which may belong to a third-party Licencia de Tránsito owner).
+    if (driverDoc !== undefined) {
+      return {
+        driverDocNumber: driverDoc?.documentNumber?.trim() || "",
+        driverDocType: driverDoc?.documentType ?? "CC",
+      };
+    }
+    return {
+      driverDocNumber: userDocHolder?.trim() || "",
+      driverDocType: userDocType ?? "CC",
+    };
+  }
+
+  private resolveDiagnosticVehicleState(
+    vehicleResult: VerifikRuntLookupResult | null,
+    plate: string,
+    fallbackRecord?: Partial<VerifikRuntVehicleRecord>,
+  ): {
+    vehicle: VerifikRuntVehicleRecord;
+    runtUnavailable: boolean;
+    runtMessage?: string;
+  } {
+    if (vehicleResult?.ok) {
+      return { vehicle: vehicleResult.record, runtUnavailable: false };
+    }
+    const runtMessage =
+      vehicleResult?.message ||
+      "La verificación con el RUNT no está disponible en este momento.";
+    if (!plate) {
+      throw new BadRequestException(
+        `No fue posible consultar el vehículo en Verifik RUNT: ${runtMessage}`,
+      );
+    }
+    this.logger.warn(
+      `Verifik RUNT lookup failed for plate ${sanitizeForLog(plate)}: ${sanitizeForLog(runtMessage)}. Fallback record used to continue diagnostics.`,
+    );
+    return {
+      vehicle: buildFallbackVehicleRecord(plate, fallbackRecord),
+      runtUnavailable: true,
+      runtMessage,
+    };
+  }
+
+  private async fetchSecondaryVehicleDiagnostics(params: {
+    plate: string;
+    vehicleYear: number | null;
+    userDocType?: string;
+    userDocHolder?: string;
+    driverDocType: string;
+    driverDocNumber: string;
+    primerApellido?: string;
+    skipPaidVehicleLookups: boolean;
+    isUpstreamAuthFailure: boolean;
+  }): Promise<
+    [
+      VerifikFinesRecord,
+      VerifikTaxesRecord,
+      VerifikValuationRecord,
+      VerifikSinisterRecord,
+      VerifikDriverLicenseRecord | null,
+    ]
+  > {
+    const skipReasonText = params.isUpstreamAuthFailure
+      ? "el servicio de verificación no está disponible temporalmente."
+      : "el vehículo no figura en el RUNT.";
+
+    const finesPromise = params.skipPaidVehicleLookups
+      ? Promise.resolve(
+          buildUnavailableFinesRecord(
+            `Consulta SIMIT omitida porque ${skipReasonText}`,
+          ),
+        )
+      : this.getVehicleFines(params.plate).catch(() =>
+          buildUnavailableFinesRecord(
+            "No fue posible consultar multas SIMIT en este momento.",
+          ),
+        );
+
+    const taxesPromise = params.skipPaidVehicleLookups
+      ? Promise.resolve(
+          buildUnavailableTaxesRecord(
+            params.plate,
+            `Consulta de impuestos omitida porque ${skipReasonText}`,
+          ),
+        )
+      : this.getVehicleTaxes(
+          params.plate,
+          params.userDocType,
+          params.userDocHolder,
+        ).catch(() =>
+          buildUnavailableTaxesRecord(
+            params.plate,
+            "No fue posible consultar impuestos vehiculares en este momento.",
+          ),
+        );
+
+    const valuationPromise = params.skipPaidVehicleLookups
+      ? Promise.resolve(
+          normalizeValuation(null, null, params.plate, params.vehicleYear),
+        )
+      : this.getVehicleValuation(params.plate, {
+          documentType: params.userDocType,
+          documentNumber: params.userDocHolder,
+          vehicleYear: params.vehicleYear,
+        }).catch(() =>
+          normalizeValuation(null, null, params.plate, params.vehicleYear),
+        );
+
+    const sinisterPromise = params.skipPaidVehicleLookups
+      ? Promise.resolve(
+          buildUnavailableSinisterRecord(
+            params.plate,
+            `Consulta de siniestros omitida porque ${skipReasonText}`,
+          ),
+        )
+      : this.getVehicleSinister(params.plate).catch(() =>
+          buildUnavailableSinisterRecord(
+            params.plate,
+            "No fue posible consultar siniestros Fasecolda en este momento.",
+          ),
+        );
+
+    const licensePromise =
+      params.driverDocNumber && !params.isUpstreamAuthFailure
+        ? this.getDriverLicense(
+            params.driverDocType,
+            params.driverDocNumber,
+            params.primerApellido,
+          ).catch(() => null)
+        : Promise.resolve(null);
+
+    return Promise.all([
+      finesPromise,
+      taxesPromise,
+      valuationPromise,
+      sinisterPromise,
+      licensePromise,
+    ]);
+  }
+
   async getFullVehicleDiagnostic(
     queryKeyOrOptions:
       | string
       | {
           plate: string;
           fallbackRecord?: Partial<VerifikRuntVehicleRecord>;
+          preverifiedVehicle?: {
+            record: VerifikRuntVehicleRecord;
+            ownershipVerified: boolean;
+          };
         },
     userDocHolder?: string,
     userDocType?: string,
@@ -700,117 +849,55 @@ export class VerifikService {
     primerApellido?: string,
     driverDoc?: { documentType?: string; documentNumber?: string } | null,
   ): Promise<VerifikFullDiagnosticRecord> {
-    const { plate: initialPlate, fallbackRecord } = parseDiagnosticTarget(
-      queryKeyOrOptions,
-      existingFallback,
-    );
+    const {
+      plate: initialPlate,
+      fallbackRecord,
+      preverifiedVehicle,
+    } = parseDiagnosticTarget(queryKeyOrOptions, existingFallback);
 
-    const { vehicleResult, resolvedPlate } = await this.resolveRuntVehicle(
-      initialPlate,
+    const { vehicleResult, resolvedPlate } = preverifiedVehicle
+      ? {
+          vehicleResult: {
+            ok: true as const,
+            record: preverifiedVehicle.record,
+            ownershipVerified: preverifiedVehicle.ownershipVerified,
+          },
+          resolvedPlate: preverifiedVehicle.record.plate || initialPlate,
+        }
+      : await this.resolveRuntVehicle(initialPlate, userDocHolder, userDocType);
+
+    const foundPlate = vehicleResult?.ok ? vehicleResult.record.plate : "";
+    const plate = resolvedPlate || foundPlate || initialPlate;
+    const { vehicle, runtUnavailable, runtMessage } =
+      this.resolveDiagnosticVehicleState(vehicleResult, plate, fallbackRecord);
+    const { driverDocNumber, driverDocType } = this.resolveDiagnosticDriverDoc(
+      driverDoc,
       userDocHolder,
       userDocType,
     );
 
-    const foundPlate = vehicleResult?.ok ? vehicleResult.record.plate : "";
-    const plate = resolvedPlate || foundPlate || initialPlate;
-
-    let vehicle: VerifikRuntVehicleRecord;
-    let runtUnavailable = false;
-    let runtMessage: string | undefined;
-
-    if (vehicleResult?.ok) {
-      vehicle = vehicleResult.record;
-    } else {
-      runtUnavailable = true;
-      runtMessage =
-        vehicleResult?.message ||
-        "La verificación con el RUNT no está disponible en este momento.";
-
-      if (!plate) {
-        throw new BadRequestException(
-          `No fue posible consultar el vehículo en Verifik RUNT: ${runtMessage}`,
-        );
-      }
-
-      this.logger.warn(
-        `Verifik RUNT lookup failed for plate ${sanitizeForLog(plate)}: ${sanitizeForLog(runtMessage)}. Fallback record used to continue diagnostics.`,
-      );
-      vehicle = buildFallbackVehicleRecord(plate, fallbackRecord);
-    }
-
-    // Strictly isolate the driver's license lookup from the motorcycle owner's document:
-    // whenever `driverDoc` is explicitly passed (including `null`), NEVER fall back to
-    // `userDocHolder` (which may belong to a third-party Licencia de Tránsito owner).
-    const hasExplicitDriverParam = driverDoc !== undefined;
-    const driverDocNumber = hasExplicitDriverParam
-      ? driverDoc?.documentNumber?.trim() || ""
-      : userDocHolder?.trim() || "";
-    const driverDocType = hasExplicitDriverParam
-      ? (driverDoc?.documentType ?? "CC")
-      : (userDocType ?? "CC");
-
-    // MED-07: When RUNT confirms the plate/owner does not exist (`not_found`), skip the 4
-    // downstream paid vehicle calls (fines/taxes/valuation/sinister) while still honoring
-    // any explicit driverDoc license query.
+    const isUpstreamAuthFailure =
+      vehicleResult !== null &&
+      !vehicleResult.ok &&
+      isVerifikAuthFailure(vehicleResult.reason);
     const skipPaidVehicleLookups =
       runtUnavailable &&
       vehicleResult !== null &&
       !vehicleResult.ok &&
-      vehicleResult.reason === "not_found";
+      (vehicleResult.reason === "not_found" || isUpstreamAuthFailure);
 
-    const [fines, taxes, valuation, sinister, license] = await Promise.all([
-      skipPaidVehicleLookups
-        ? Promise.resolve(
-            buildUnavailableFinesRecord(
-              "Consulta SIMIT omitida porque el vehículo no figura en el RUNT.",
-            ),
-          )
-        : this.getVehicleFines(plate).catch(() =>
-            buildUnavailableFinesRecord(
-              "No fue posible consultar multas SIMIT en este momento.",
-            ),
-          ),
-      skipPaidVehicleLookups
-        ? Promise.resolve(
-            buildUnavailableTaxesRecord(
-              plate,
-              "Consulta de impuestos omitida porque el vehículo no figura en el RUNT.",
-            ),
-          )
-        : this.getVehicleTaxes(plate, userDocType, userDocHolder).catch(() =>
-            buildUnavailableTaxesRecord(
-              plate,
-              "No fue posible consultar impuestos vehiculares en este momento.",
-            ),
-          ),
-      skipPaidVehicleLookups
-        ? Promise.resolve(normalizeValuation(null, null, plate, vehicle.year))
-        : this.getVehicleValuation(plate, {
-            documentType: userDocType,
-            documentNumber: userDocHolder,
-            vehicleYear: vehicle.year,
-          }).catch(() => normalizeValuation(null, null, plate, vehicle.year)),
-      skipPaidVehicleLookups
-        ? Promise.resolve(
-            buildUnavailableSinisterRecord(
-              plate,
-              "Consulta de siniestros omitida porque el vehículo no figura en el RUNT.",
-            ),
-          )
-        : this.getVehicleSinister(plate).catch(() =>
-            buildUnavailableSinisterRecord(
-              plate,
-              "No fue posible consultar siniestros Fasecolda en este momento.",
-            ),
-          ),
-      driverDocNumber
-        ? this.getDriverLicense(
-            driverDocType,
-            driverDocNumber,
-            primerApellido,
-          ).catch(() => null)
-        : Promise.resolve(null),
-    ]);
+    const [fines, taxes, valuation, sinister, license] =
+      await this.fetchSecondaryVehicleDiagnostics({
+        plate,
+        vehicleYear: vehicle.year,
+        userDocType,
+        userDocHolder,
+        driverDocType,
+        driverDocNumber,
+        primerApellido,
+        skipPaidVehicleLookups,
+        isUpstreamAuthFailure,
+      });
 
     const picoYPlaca = calculatePicoYPlaca(plate, "bogota");
 
@@ -881,14 +968,15 @@ export class VerifikService {
       };
     }
 
-    if (response.status === 422) {
+    if (response.status === 400 || response.status === 422) {
       return {
         ok: false,
         reason: "invalid_input",
         message:
           "El formato de los datos enviados no es válido. Verifica el número de documento e intenta de nuevo.",
-        upstreamStatus: 422,
-        upstreamCode: "unprocessable_entity",
+        upstreamStatus: response.status,
+        upstreamCode:
+          response.status === 400 ? "bad_request" : "unprocessable_entity",
       };
     }
 
@@ -970,12 +1058,15 @@ export class VerifikService {
       };
     }
 
-    if (response.status === 422) {
+    if (response.status === 400 || response.status === 422) {
       return {
         ok: false,
         reason: "invalid_input",
         message:
           "El formato de la placa o documento no es válido para el RUNT.",
+        upstreamStatus: response.status,
+        upstreamCode:
+          response.status === 400 ? "bad_request" : "unprocessable_entity",
       };
     }
 

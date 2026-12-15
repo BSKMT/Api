@@ -49,6 +49,13 @@ export function validateVerifikBaseUrl(rawUrl: string): string | null {
     process.env.NODE_ENV === "test" &&
     (host === "localhost" || host === "127.0.0.1");
 
+  if (
+    parsed.username ||
+    parsed.password ||
+    (!isTestLoopback && parsed.port !== "")
+  ) {
+    return null;
+  }
   if (!isOfficialVerifikHost && !isTestLoopback) {
     return null;
   }
@@ -255,22 +262,22 @@ async function classifyVerifikAuthFailure(
   path: string,
 ): Promise<VerifikFetchFailure> {
   const isUnauthorized = response.status === 401;
+  const isPaymentRequired = response.status === 402;
   const errorBody = await readBoundedJsonBody(response, logger, path).catch(
     () => null,
   );
   const rawDetail = errorBody
     ? sanitizeForLog(extractVerifikRawError(errorBody)).slice(0, 180)
     : "non-json-or-empty";
-  const creditExhausted = !isUnauthorized && isVerifikCreditError(errorBody);
+  const creditExhausted =
+    isPaymentRequired || (!isUnauthorized && isVerifikCreditError(errorBody));
   const hint = resolveVerifikAuthHint(isUnauthorized, creditExhausted);
   logger.error(
     `Verifik responded ${response.status} for ${path} (${rawDetail}) — ${hint}`,
   );
-  const upstreamCode = resolveVerifikUpstreamCode(
-    errorBody,
-    creditExhausted,
-    rawDetail,
-  );
+  const upstreamCode = isPaymentRequired
+    ? "insufficient_credits"
+    : resolveVerifikUpstreamCode(errorBody, creditExhausted, rawDetail);
   return {
     ok: false,
     reason: isUnauthorized ? "unauthorized" : "forbidden",
@@ -296,7 +303,11 @@ async function classifyVerifikHttpFailure(
     };
   }
 
-  if (response.status === 401 || response.status === 403) {
+  if (
+    response.status === 401 ||
+    response.status === 402 ||
+    response.status === 403
+  ) {
     return classifyVerifikAuthFailure(response, logger, path);
   }
 

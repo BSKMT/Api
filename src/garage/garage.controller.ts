@@ -70,6 +70,15 @@ export class GarageController {
     return this.garageService.updateMotorcycle(req.user.userId, id, dto);
   }
 
+  @Patch("motorcycles/:id")
+  async patchMotorcycle(
+    @Req() req: AuthenticatedRequest,
+    @Param("id", ParseObjectIdPipe) id: string,
+    @Body() dto: UpdateMotorcycleDto,
+  ) {
+    return this.garageService.updateMotorcycle(req.user.userId, id, dto);
+  }
+
   @Delete("motorcycles/:id")
   async deleteMotorcycle(
     @Req() req: AuthenticatedRequest,

@@ -31,6 +31,7 @@ import {
 } from "../common/audit/security-audit.service";
 import {
   REQUIRES_EXPEDITION_DATE,
+  asString,
   mapDocumentType,
   parseOfficialNames,
   mapVerifikTypeToLabel,
@@ -564,6 +565,15 @@ export class IdentityVerificationService {
         userId,
         documentNumber,
         verifikType,
+      );
+    }
+
+    if (
+      !asString(declaredPersonal.primerNombre) ||
+      !asString(declaredPersonal.primerApellido)
+    ) {
+      throw new BadRequestException(
+        "Debes registrar tu primer nombre y primer apellido en Datos Personales antes de verificar tu identidad.",
       );
     }
 

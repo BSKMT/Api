@@ -16,6 +16,15 @@ import {
 } from "./identity-verification-matcher";
 
 /**
+ * Returns today's calendar date in Colombia (`America/Bogota`, UTC-5) as `YYYY-MM-DD`.
+ * Used for deterministic non-future and PPT issue-date bounds without host TZ drift.
+ */
+export function getColombiaTodayIso(nowMs: number = Date.now()): string {
+  const colombiaMs = nowMs - 5 * 60 * 60 * 1000;
+  return new Date(colombiaMs).toISOString().slice(0, 10);
+}
+
+/**
  * Converts a client date (`YYYY-MM-DD`, `DD/MM/YYYY`, or `D/M/YYYY`)
  * into Verifik's required `DD/MM/YYYY` format.
  */
@@ -41,14 +50,15 @@ export function toVerifikDate(raw: string | undefined): string | null {
   const day = Number(d);
   const padM = m.padStart(2, "0");
   const padD = d.padStart(2, "0");
-  const date = new Date(`${y}-${padM}-${padD}T00:00:00Z`);
+  const isoStr = `${y}-${padM}-${padD}`;
+  const date = new Date(`${isoStr}T00:00:00Z`);
   if (
     Number.isNaN(date.getTime()) ||
     year < 1900 ||
     date.getUTCFullYear() !== year ||
     date.getUTCMonth() + 1 !== month ||
     date.getUTCDate() !== day ||
-    date.getTime() > Date.now() + 24 * 60 * 60 * 1000
+    isoStr > getColombiaTodayIso()
   ) {
     return null;
   }

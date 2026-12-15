@@ -12,13 +12,7 @@ export const RUNT_VEHICLE_ALLOWED_DOC_TYPES = new Set([
   "NIT",
 ]);
 
-export const RUNT_DRIVER_ALLOWED_DOC_TYPES = new Set([
-  "CC",
-  "TI",
-  "CE",
-  "PA",
-  "PPT",
-]);
+export const RUNT_DRIVER_ALLOWED_DOC_TYPES = new Set(["CC", "CE", "PA", "PPT"]);
 
 export const BOGOTA_TAX_ALLOWED_DOC_TYPES = new Set(["CC", "NIT"]);
 
@@ -260,7 +254,7 @@ export function normalizeRuntVehicle(
   // - /v2/co/runt/vehicle-by-plate & /vehicle-by-plate-only -> informacionGeneral + datosTecnicos
   // - /v2/co/runt/vehiculo (basic) -> vehicle
   // - /v2/co/runt/vehiculo (SOAT/RTM variant) -> vehicleInformation + soat + techReview
-  // - /v2/co/runt/propietarios -> top-level plate/brand/line/model
+  // - /v2/co/runt/vehiculo/owners -> top-level plate/brand/line/model
   const infoGen = asRecord(unwrapped.informacionGeneral);
   const vehicleBlock = asRecord(unwrapped.vehicle);
   const vehicleInfo = asRecord(unwrapped.vehicleInformation);

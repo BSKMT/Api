@@ -2,8 +2,6 @@ import {
   Controller,
   Get,
   Post,
-  Put,
-  Patch,
   Param,
   Query,
   Req,
@@ -40,6 +38,11 @@ import {
   SecurityAuditService,
   AuditSeverity,
 } from "../../common/audit/security-audit.service";
+import { mapDocumentType } from "../../profile/identity-verification-matcher";
+import {
+  normalizeRuntDocumentNumber,
+  normalizeRuntDocumentType,
+} from "../../verifik/verifik-runt.helpers";
 
 interface AuthenticatedRequest extends Request {
   user: {
@@ -214,19 +217,20 @@ export class GestionMembresiasController {
       existingKyc?.fullName ||
       `${primerNombre} ${primerApellido}`.trim() ||
       "Verificado Manual";
+    const rawDocType =
+      existingKyc?.documentType || (personal?.tipoDocumento as string) || "CC";
+    const docType =
+      mapDocumentType(rawDocType) ?? normalizeRuntDocumentType(rawDocType);
     const rawDocNumber =
       existingKyc?.documentNumber ||
       (personal?.numeroDocumento as string) ||
       "";
-    const docNumber = rawDocNumber.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+    const docNumber = normalizeRuntDocumentNumber(docType, rawDocNumber);
     if (docNumber.length < 5) {
       throw new BadRequestException(
         "El usuario debe registrar primero un número de documento válido (mín. 5 caracteres) en Datos Personales antes de la verificación manual.",
       );
     }
-    const rawDocType =
-      existingKyc?.documentType || (personal?.tipoDocumento as string) || "CC";
-    const docType = rawDocType.trim().toUpperCase() || "CC";
     return { primerNombre, primerApellido, fullName, docNumber, docType };
   }
 
@@ -252,8 +256,6 @@ export class GestionMembresiasController {
   @RequireSubroles(UserSubrole.LIDER_MEMBRESIAS)
   @Throttle({ default: { ttl: 60000, limit: 5 } })
   @Post("verify/:id")
-  @Put("verify/:id")
-  @Patch("verify/:id")
   @HttpCode(HttpStatus.OK)
   async verifyIdentity(
     @Param("id", ParseObjectIdPipe) id: string,

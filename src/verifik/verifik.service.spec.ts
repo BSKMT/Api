@@ -984,5 +984,127 @@ describe("Verifik API v2/v3 Contract & Security Suite", () => {
       expect(unauthRes.ok).toBe(false);
       expect(fetchCalls).toHaveLength(1);
     });
+
+    it("VFK-02/05/09: handles 402 credits, 400 invalid_input, blocks owners fallback & TI driver lookup, reuses preverifiedVehicle, and hardens base URL", async () => {
+      // Base URL SSRF hardening: reject credentials and non-standard ports
+      expect(
+        validateVerifikBaseUrl("https://user:pass@api.verifik.co"),
+      ).toBeNull();
+      expect(validateVerifikBaseUrl("https://api.verifik.co:8443")).toBeNull();
+      expect(validateVerifikBaseUrl("https://api.verifik.co/")).toBe(
+        "https://api.verifik.co",
+      );
+
+      const svc = new VerifikService(makeConfigService());
+
+      // HTTP 402 Payment Required -> forbidden + insufficient_credits
+      fetchCalls = [];
+      installFetchMock(() =>
+        makeJsonResponse(402, { message: "Payment Required" }),
+      );
+      const payRes = await svc.verifyCedula("1020304050");
+      expect(payRes.ok).toBe(false);
+      if (!payRes.ok) {
+        expect(payRes.reason).toBe("forbidden");
+        expect(payRes.upstreamStatus).toBe(402);
+        expect(payRes.upstreamCode).toBe("insufficient_credits");
+      }
+
+      // HTTP 400 Bad Request -> invalid_input (never 503 unavailable)
+      fetchCalls = [];
+      installFetchMock(() =>
+        makeJsonResponse(400, { message: "Invalid documentNumber" }),
+      );
+      const badRes = await svc.verifyCedula("1020304050");
+      expect(badRes.ok).toBe(false);
+      if (!badRes.ok) {
+        expect(badRes.reason).toBe("invalid_input");
+        expect(badRes.upstreamStatus).toBe(400);
+      }
+
+      // getFullVehicleDiagnostic short-circuits ALL downstream calls (including driver license) on 401/402/403
+      fetchCalls = [];
+      installFetchMock(() =>
+        makeJsonResponse(402, { message: "Credits exhausted" }),
+      );
+      const authFailDiag = await svc.getFullVehicleDiagnostic(
+        "SBQ88F",
+        "1031165404",
+        "CC",
+        undefined,
+        "PEREZ",
+        { documentType: "CC", documentNumber: "1031165404" },
+      );
+      expect(authFailDiag.runtUnavailable).toBe(true);
+      expect(authFailDiag.license).toBeNull();
+      expect(fetchCalls).toHaveLength(1);
+      expect(fetchCalls[0]?.url).toContain("/v2/co/runt/vehicle-by-plate?");
+
+      // verifyRuntVehicleByPlate NEVER silently falls back to 6-credit /v2/co/runt/vehiculo/owners
+      fetchCalls = [];
+      installFetchMock(() =>
+        makeJsonResponse(503, { message: "Upstream maintenance" }),
+      );
+      const plateRes = await svc.verifyRuntVehicleByPlate("SBQ88F");
+      expect(plateRes.ok).toBe(false);
+      expect(fetchCalls).toHaveLength(1);
+      expect(fetchCalls[0]?.url).toContain("/v2/co/runt/vehicle-by-plate-only");
+
+      // verifyRuntVehicleOwners uses official /v2/co/runt/vehiculo/owners path
+      fetchCalls = [];
+      installFetchMock(() =>
+        makeJsonResponse(200, {
+          id: "vfk-own",
+          data: { plate: "SBQ88F", brand: "HONDA", line: "CB160F" },
+        }),
+      );
+      const ownRes = await svc.verifyRuntVehicleOwners("SBQ88F");
+      expect(ownRes.ok).toBe(true);
+      expect(fetchCalls[0]?.url).toContain("/v2/co/runt/vehiculo/owners");
+
+      // getDriverLicense rejects unsupported TI without calling Verifik
+      fetchCalls = [];
+      installFetchMock(() => makeJsonResponse(200, { data: {} }));
+      const tiRes = await svc.getDriverLicense("TI", "1031165404", "PEREZ");
+      expect(tiRes.status).toBe("NO_REGISTRA");
+      expect(fetchCalls).toHaveLength(0);
+
+      // getFullVehicleDiagnostic reuses preverifiedVehicle without duplicate RUNT lookup
+      fetchCalls = [];
+      installFetchMock(() => makeJsonResponse(404, { message: "Not found" }));
+      const preverifiedDiag = await svc.getFullVehicleDiagnostic(
+        {
+          plate: "SBQ88F",
+          preverifiedVehicle: {
+            ownershipVerified: true,
+            record: {
+              plate: "SBQ88F",
+              brand: "HONDA",
+              modelLine: "CB160F",
+              year: 2022,
+              displacementCc: 162,
+              color: "ROJO",
+              serviceType: "PARTICULAR",
+              classType: "MOTOCICLETA",
+              engineNumber: null,
+              vinOrChassis: null,
+              soat: null,
+              rtm: null,
+              verifikId: "vfk-pre-1",
+            },
+          },
+        },
+        "1031165404",
+        "CC",
+        undefined,
+        "PEREZ",
+        null,
+      );
+      expect(preverifiedDiag.runtUnavailable).toBe(false);
+      expect(preverifiedDiag.ownershipVerified).toBe(true);
+      expect(
+        fetchCalls.some((c) => c.url.includes("/v2/co/runt/vehicle-by-plate")),
+      ).toBe(false);
+    });
   });
 });

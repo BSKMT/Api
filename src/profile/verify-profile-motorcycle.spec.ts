@@ -1,6 +1,9 @@
 import { validate } from "class-validator";
 import { plainToInstance } from "class-transformer";
-import { BadRequestException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ServiceUnavailableException,
+} from "@nestjs/common";
 import type { Model } from "mongoose";
 import { VerifyProfileMotorcycleDto } from "./dto/verify-profile-motorcycle.dto";
 import { CreateMotorcycleDto } from "../garage/dto/create-motorcycle.dto";
@@ -548,7 +551,7 @@ describe("VerifyProfileMotorcycle & Profile Verifik Integration Suite", () => {
       expect(calls).toHaveLength(0);
     });
 
-    it("does not make a redundant plate-only call when Verifik returns unauthorized (401/403)", async () => {
+    it("does not make a redundant plate-only call when Verifik returns unauthorized (401/403), throws 503, and does not burn throttle", async () => {
       const plateOnlyCalls: string[] = [];
       const { service } = buildGarageService({
         user: {
@@ -566,6 +569,8 @@ describe("VerifyProfileMotorcycle & Profile Verifik Integration Suite", () => {
               ok: false as const,
               reason: "unauthorized" as const,
               message: "El servicio de verificación no está disponible.",
+              upstreamStatus: 401,
+              upstreamCode: "jwt_expired",
             }),
           verifyRuntVehicleByPlate: (plate: string) => {
             plateOnlyCalls.push(plate);
@@ -578,9 +583,14 @@ describe("VerifyProfileMotorcycle & Profile Verifik Integration Suite", () => {
         },
       });
 
-      await expect(
-        service.verifyAndSyncProfileMotorcycle("u-unauth", { plate: "SBQ88F" }),
-      ).rejects.toThrow(BadRequestException);
+      // 4 consecutive upstream 503 failures must NOT lock out the user with 429
+      for (let i = 0; i < 4; i++) {
+        await expect(
+          service.verifyAndSyncProfileMotorcycle("u-unauth", {
+            plate: "SBQ88F",
+          }),
+        ).rejects.toThrow(ServiceUnavailableException);
+      }
       expect(plateOnlyCalls).toHaveLength(0);
     });
   });

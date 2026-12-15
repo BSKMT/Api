@@ -11,7 +11,10 @@ import type { KvCacheService } from "../kv/kv-cache.service";
 import type { SecurityAuditService } from "../common/audit/security-audit.service";
 import { IdentityVerificationService } from "./identity-verification.service";
 import { extractAndValidateDocument } from "./identity-verification.helpers";
-import { namesMatch } from "./identity-verification-matcher";
+import {
+  namesMatch,
+  parseOfficialNames,
+} from "./identity-verification-matcher";
 import { resetIdentityIfDocumentChanged } from "../users/users-official-number.helper";
 import {
   executeUpdateProfileSection,
@@ -128,6 +131,69 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
           { documentType: "CE", documentNumber: "456789" },
         ),
       ).toThrow(BadRequestException);
+
+      // VFK-09: Verifik PPT requires expeditionDate >= 01/03/2021 and < today
+      expect(() =>
+        extractAndValidateDocument(
+          {},
+          {
+            documentType: "PPT",
+            documentNumber: "1234567",
+            expeditionDate: "2020-12-31",
+          },
+        ),
+      ).toThrow(BadRequestException);
+
+      expect(() =>
+        extractAndValidateDocument(
+          {},
+          {
+            documentType: "CE",
+            documentNumber: "456789",
+            expeditionDate: "2099-01-01",
+          },
+        ),
+      ).toThrow(BadRequestException);
+    });
+
+    it("VFK-04: parseOfficialNames prefers structured firstName/lastName over arrayName heuristics for compound names", () => {
+      expect(
+        parseOfficialNames({
+          firstName: "JUAN CARLOS",
+          lastName: "PEREZ",
+          arrayName: ["JUAN", "CARLOS", "PEREZ"],
+        }),
+      ).toEqual({
+        primerNombre: "JUAN",
+        segundoNombre: "CARLOS",
+        primerApellido: "PEREZ",
+        segundoApellido: "",
+      });
+
+      expect(
+        parseOfficialNames({
+          firstName: "MARIA DE LOS ANGELES",
+          lastName: "GOMEZ LOPEZ",
+          arrayName: ["MARIA", "DE", "LOS", "ANGELES", "GOMEZ", "LOPEZ"],
+        }),
+      ).toEqual({
+        primerNombre: "MARIA",
+        segundoNombre: "DE LOS ANGELES",
+        primerApellido: "GOMEZ",
+        segundoApellido: "LOPEZ",
+      });
+
+      // Fallback to arrayName when structured fields are absent
+      expect(
+        parseOfficialNames({
+          arrayName: ["ANA", "GOMEZ", "PEREZ"],
+        }),
+      ).toEqual({
+        primerNombre: "ANA",
+        segundoNombre: "",
+        primerApellido: "GOMEZ",
+        segundoApellido: "PEREZ",
+      });
     });
   });
 
@@ -1014,6 +1080,43 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
         "1990-05-15",
       );
       expect(premUser.profile["datos-personales"]?.genero).toBe("Masculino");
+    });
+
+    it("VFK-09: blocks verifyIdentity before spending Verifik credit when declared names are missing", async () => {
+      let verifikCalls = 0;
+      const blankNameUser = makeMockUser({
+        profile: {
+          "datos-personales": {
+            tipoDocumento: "Cédula de Ciudadanía",
+            numeroDocumento: "1020304050",
+          },
+        },
+      });
+      const userModel = {
+        findById: () => Promise.resolve(blankNameUser),
+        findOne: () => ({ lean: () => Promise.resolve(null) }),
+      } as unknown as Model<UserDocument>;
+      const verifikService = {
+        isConfigured: () => true,
+        verifyCedula: () => {
+          verifikCalls++;
+          return Promise.resolve({
+            ok: false as const,
+            reason: "not_found" as const,
+            message: "not found",
+          });
+        },
+      } as unknown as VerifikService;
+
+      const svc = new IdentityVerificationService(
+        userModel,
+        verifikService,
+        makeKvCacheMock([]),
+      );
+      await expect(svc.verifyIdentity(blankNameUser._id)).rejects.toThrow(
+        BadRequestException,
+      );
+      expect(verifikCalls).toBe(0);
     });
   });
 });

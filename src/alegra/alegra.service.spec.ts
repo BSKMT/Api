@@ -306,6 +306,49 @@ describe("Alegra integration security, DIAN 2.1 compliance and resilience", () =
         number: "901444877",
         dv: "6",
       });
+
+      // VFK-08: Verifik canonical codes & labels (PA, Permiso de Protección Temporal, CD) map cleanly to DIAN 2.1
+      const passportUser = buildContactData({
+        email: "pa@bskmt.com",
+        identityVerification: {
+          fullName: "Carlos Ruiz",
+          documentType: "PA",
+          documentNumber: "AB123456",
+        },
+      });
+      expect(passportUser.identificationObject).toEqual({
+        type: "PASSPORT",
+        number: "AB123456",
+      });
+
+      const pptUser = buildContactData({
+        email: "ppt@bskmt.com",
+        profile: {
+          "datos-personales": {
+            primerNombre: "Luis",
+            primerApellido: "Silva",
+            tipoDocumento: "Permiso de Protección Temporal",
+            numeroDocumento: "2081381",
+          },
+        },
+      });
+      expect(pptUser.identificationObject).toEqual({
+        type: "PPT",
+        number: "2081381",
+      });
+
+      const diplomaticUser = buildContactData({
+        email: "cd@bskmt.com",
+        identityVerification: {
+          fullName: "Ana Diplomatica",
+          documentType: "CD",
+          documentNumber: "CD998877",
+        },
+      });
+      expect(diplomaticUser.identificationObject).toEqual({
+        type: "DIE",
+        number: "CD998877",
+      });
     });
 
     it("ignores inactive contacts when searching by email and reuses contactId on 400 code 2006", async () => {

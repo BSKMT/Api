@@ -1,4 +1,8 @@
-import { BadRequestException, Logger } from "@nestjs/common";
+import {
+  BadRequestException,
+  Logger,
+  ServiceUnavailableException,
+} from "@nestjs/common";
 import { GarageMotorcycleDocument } from "./schemas/garage-motorcycle.schema";
 import type { VerifyRuntDto } from "./dto/verify-runt.dto";
 import {
@@ -7,13 +11,30 @@ import {
   type VerifikRuntVehicleRecord,
   type VerifikRuntLookupResult,
 } from "../verifik/verifik.service";
-import { isVerifikAuthFailure } from "../verifik/verifik-fetch.helper";
+import {
+  isVerifikAuthFailure,
+  type VerifikFailureReason,
+} from "../verifik/verifik-fetch.helper";
 import {
   normalizeRuntDocumentType,
   normalizeRuntDocumentNumber,
   RUNT_VEHICLE_ALLOWED_DOC_TYPES,
 } from "../verifik/verifik-runt.helpers";
 import { sanitizeForLog } from "../common/utils/log-redact.util";
+
+export type RuntUpstreamErrorReporter = (meta: {
+  plate: string;
+  reason: VerifikFailureReason;
+  upstreamStatus?: number | null;
+  upstreamCode?: string | null;
+  path: string;
+}) => void;
+
+export function isVerifikUpstreamFailure(
+  reason: VerifikFailureReason,
+): boolean {
+  return reason === "unavailable" || isVerifikAuthFailure(reason);
+}
 
 export interface UserDocumentSource {
   identityVerification?: {
@@ -274,6 +295,63 @@ export function applyRuntSync(
   return { updatedFields, discrepancies };
 }
 
+async function queryRuntForMotorcycle(
+  verifikService: VerifikService,
+  plate: string,
+  documentType: string,
+  documentNumber: string,
+  canQueryOwnerBound: boolean,
+): Promise<VerifikRuntLookupResult> {
+  if (!canQueryOwnerBound) {
+    return verifikService.verifyRuntVehicleByPlate(plate);
+  }
+  const primary = await verifikService.verifyRuntVehicle(
+    documentType,
+    documentNumber,
+    plate,
+  );
+  // Only fall back to plate-only when primary RUNT endpoint is temporarily unavailable
+  // (never on 404 not_found — avoids double-billing per Verifik Billing Policy §1.2).
+  if (!primary.ok && primary.reason === "unavailable") {
+    const plateResult = await verifikService.verifyRuntVehicleByPlate(plate);
+    if (plateResult.ok) {
+      return plateResult;
+    }
+  }
+  return primary;
+}
+
+function throwVerifyRuntFailure(
+  runtResult: Extract<VerifikRuntLookupResult, { ok: false }>,
+  canQueryOwnerBound: boolean,
+  plate: string,
+  userId: string,
+  logger: Logger,
+  onUpstreamError?: RuntUpstreamErrorReporter,
+): never {
+  if (!canQueryOwnerBound && runtResult.reason === "forbidden") {
+    throw new BadRequestException(
+      `Error al consultar el RUNT oficial: ${RUNT_OWNER_DOC_REQUIRED_MESSAGE}`,
+    );
+  }
+  logger.warn(
+    `Verifik RUNT lookup failed for moto ${sanitizeForLog(plate)} (user ${userId}): ${sanitizeForLog(runtResult.message)}`,
+  );
+  if (isVerifikUpstreamFailure(runtResult.reason)) {
+    onUpstreamError?.({
+      plate,
+      reason: runtResult.reason,
+      upstreamStatus: runtResult.upstreamStatus ?? null,
+      upstreamCode: runtResult.upstreamCode ?? null,
+      path: "/api/garage/motorcycles/:id/verify-runt",
+    });
+    throw new ServiceUnavailableException(runtResult.message);
+  }
+  throw new BadRequestException(
+    `Error al consultar el RUNT oficial: ${runtResult.message}`,
+  );
+}
+
 export async function executeVerifyMotorcycleWithRunt(
   verifikService: VerifikService,
   user: UserDocumentSource,
@@ -281,6 +359,7 @@ export async function executeVerifyMotorcycleWithRunt(
   dto: VerifyRuntDto | undefined,
   userId: string,
   logger: Logger,
+  onUpstreamError?: RuntUpstreamErrorReporter,
 ) {
   const { documentType, documentNumber } = resolveUserDocumentForRunt(
     user,
@@ -289,50 +368,29 @@ export async function executeVerifyMotorcycleWithRunt(
   );
 
   if (!verifikService.isConfigured()) {
-    throw new BadRequestException(
-      "El servicio de verificación Verifik no está configurado en el servidor.",
+    throw new ServiceUnavailableException(
+      "El servicio de verificación RUNT no está disponible en este momento.",
     );
   }
 
-  let runtResult: VerifikRuntLookupResult;
   const canQueryOwnerBound =
     Boolean(documentNumber) && RUNT_VEHICLE_ALLOWED_DOC_TYPES.has(documentType);
-  if (canQueryOwnerBound) {
-    runtResult = await verifikService.verifyRuntVehicle(
-      documentType,
-      documentNumber,
-      moto.plate,
-    );
-  } else {
-    runtResult = await verifikService.verifyRuntVehicleByPlate(moto.plate);
-  }
-
-  // If primary document lookup failed with not_found/unavailable, attempt plate-only fallback
-  // without overwriting the primary error if plate-only is forbidden on the account plan.
-  if (
-    !runtResult.ok &&
-    !isVerifikAuthFailure(runtResult.reason) &&
-    runtResult.reason !== "invalid_input" &&
-    canQueryOwnerBound
-  ) {
-    const plateResult = await verifikService.verifyRuntVehicleByPlate(
-      moto.plate,
-    );
-    if (plateResult.ok) {
-      runtResult = plateResult;
-    }
-  }
+  const runtResult = await queryRuntForMotorcycle(
+    verifikService,
+    moto.plate,
+    documentType,
+    documentNumber,
+    canQueryOwnerBound,
+  );
 
   if (!runtResult.ok) {
-    const errorMessage =
-      !canQueryOwnerBound && runtResult.reason === "forbidden"
-        ? RUNT_OWNER_DOC_REQUIRED_MESSAGE
-        : runtResult.message;
-    logger.warn(
-      `Verifik RUNT lookup failed for moto ${sanitizeForLog(moto.plate)} (user ${userId}): ${sanitizeForLog(errorMessage)}`,
-    );
-    throw new BadRequestException(
-      `Error al consultar el RUNT oficial: ${errorMessage}`,
+    throwVerifyRuntFailure(
+      runtResult,
+      canQueryOwnerBound,
+      moto.plate,
+      userId,
+      logger,
+      onUpstreamError,
     );
   }
 
@@ -372,8 +430,18 @@ async function ensureMotorcycleRuntVerified(
   moto: GarageMotorcycleDocument,
   docType: string,
   docNum: string,
-): Promise<void> {
-  if (moto.isRuntVerified) return;
+  onUpstreamError?: RuntUpstreamErrorReporter,
+): Promise<{
+  record: VerifikRuntVehicleRecord;
+  ownershipVerified: boolean;
+} | null> {
+  if (moto.isRuntVerified) return null;
+
+  if (!verifikService.isConfigured()) {
+    throw new ServiceUnavailableException(
+      "El servicio de verificación RUNT no está disponible en este momento.",
+    );
+  }
 
   const canQueryOwnerBound =
     Boolean(docNum) && RUNT_VEHICLE_ALLOWED_DOC_TYPES.has(docType);
@@ -385,14 +453,26 @@ async function ensureMotorcycleRuntVerified(
     docNum,
     moto.plate,
   );
-  if (!runtCheck.ok || !runtCheck.ownershipVerified) {
+  if (!runtCheck.ok) {
+    if (isVerifikUpstreamFailure(runtCheck.reason)) {
+      onUpstreamError?.({
+        plate: moto.plate,
+        reason: runtCheck.reason,
+        upstreamStatus: runtCheck.upstreamStatus ?? null,
+        upstreamCode: runtCheck.upstreamCode ?? null,
+        path: "/api/garage/motorcycles/:id/sync",
+      });
+      throw new ServiceUnavailableException(runtCheck.message);
+    }
+    throw new BadRequestException(runtCheck.message);
+  }
+  if (!runtCheck.ownershipVerified) {
     throw new BadRequestException(
-      runtCheck.ok
-        ? "Debes confirmar la motocicleta en el RUNT con el documento del propietario antes de ejecutar el diagnóstico completo."
-        : runtCheck.message,
+      "Debes confirmar la motocicleta en el RUNT con el documento del propietario antes de ejecutar el diagnóstico completo.",
     );
   }
   applyRuntSync(moto, runtCheck.record, docNum, true, docType);
+  return { record: runtCheck.record, ownershipVerified: true };
 }
 
 function buildVerifikExistingFallback(
@@ -453,7 +533,14 @@ export async function executeSyncMotorcycleWithVerifik(
   dto: VerifyRuntDto | undefined,
   userId: string,
   logger: Logger,
+  onUpstreamError?: RuntUpstreamErrorReporter,
 ) {
+  if (!verifikService.isConfigured()) {
+    throw new ServiceUnavailableException(
+      "El servicio de verificación RUNT no está disponible en este momento.",
+    );
+  }
+
   let docType = "CC";
   let docNum = "";
   try {
@@ -464,8 +551,15 @@ export async function executeSyncMotorcycleWithVerifik(
     docNum = moto.runtDocumentHolder || "";
   }
 
-  // AUD-H06: Gate secondary paid Verifik diagnostic calls on verified RUNT match or existing isRuntVerified.
-  await ensureMotorcycleRuntVerified(verifikService, moto, docType, docNum);
+  // AUD-H06 + VFK-03: Gate secondary paid Verifik diagnostic calls on verified RUNT match
+  // and reuse the freshly fetched RUNT record to prevent duplicate RUNT billing on first sync.
+  const preverifiedVehicle = await ensureMotorcycleRuntVerified(
+    verifikService,
+    moto,
+    docType,
+    docNum,
+    onUpstreamError,
+  );
 
   const existingFallback = buildVerifikExistingFallback(moto);
   const authenticatedDriverDoc = resolveAuthenticatedDriverDocument(user);
@@ -474,6 +568,7 @@ export async function executeSyncMotorcycleWithVerifik(
     {
       plate: moto.plate,
       fallbackRecord: existingFallback,
+      preverifiedVehicle: preverifiedVehicle ?? undefined,
     },
     docNum || undefined,
     docType,
@@ -512,19 +607,31 @@ export async function executeSyncMotorcycleWithVerifik(
       unknown
     >;
   }
-  moto.finesCount = diagnostic.fines.totalFines;
-  moto.finesTotalAmount = diagnostic.fines.totalAmount;
-  moto.finesStatus = diagnostic.fines.status ?? null;
-  moto.finesLastCheckedAt = new Date(diagnostic.fines.lastCheckedAt);
-  moto.finesDetails = diagnostic.fines.fines as unknown as Record<
-    string,
-    unknown
-  >[];
-  moto.taxesStatus = diagnostic.taxes.status;
-  moto.taxesPendingYears = diagnostic.taxes.pendingYears;
-  moto.sinisterCount = diagnostic.sinister.sinisterCount;
-  moto.sinisterStatus = diagnostic.sinister.status;
-  moto.sinisterDetails = diagnostic.sinister.records;
+  if (diagnostic.fines.status !== "DESCONOCIDO") {
+    moto.finesCount = diagnostic.fines.totalFines;
+    moto.finesTotalAmount = diagnostic.fines.totalAmount;
+    moto.finesStatus = diagnostic.fines.status ?? null;
+    moto.finesLastCheckedAt = new Date(diagnostic.fines.lastCheckedAt);
+    moto.finesDetails = diagnostic.fines.fines as unknown as Record<
+      string,
+      unknown
+    >[];
+  } else if (!moto.finesStatus) {
+    moto.finesStatus = "DESCONOCIDO";
+  }
+  if (diagnostic.taxes.status !== "DESCONOCIDO") {
+    moto.taxesStatus = diagnostic.taxes.status;
+    moto.taxesPendingYears = diagnostic.taxes.pendingYears;
+  } else if (!moto.taxesStatus) {
+    moto.taxesStatus = "DESCONOCIDO";
+  }
+  if (diagnostic.sinister.status !== "DESCONOCIDO") {
+    moto.sinisterCount = diagnostic.sinister.sinisterCount;
+    moto.sinisterStatus = diagnostic.sinister.status;
+    moto.sinisterDetails = diagnostic.sinister.records;
+  } else if (!moto.sinisterStatus) {
+    moto.sinisterStatus = "DESCONOCIDO";
+  }
   applyDiagnosticLicenseExpiry(moto, diagnostic.license);
   moto.picoYPlacaRestrictedToday = diagnostic.picoYPlaca.hasRestrictionToday;
   moto.fullDiagnosticLastSyncedAt = new Date();

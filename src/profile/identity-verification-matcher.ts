@@ -204,6 +204,24 @@ export function parseOfficialNames(record: {
   primerApellido: string;
   segundoApellido: string;
 } {
+  const firstParts = (record.firstName ?? "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const lastParts = (record.lastName ?? "").trim().split(/\s+/).filter(Boolean);
+
+  // Prefer structured firstName/lastName returned by Verifik over arrayName heuristics:
+  // prevents compound given names (e.g. firstName="JUAN CARLOS", lastName="PEREZ") from
+  // misassigning "CARLOS" as primerApellido and breaking /v3/co/runt/conductor lookups.
+  if (firstParts.length > 0 && lastParts.length > 0) {
+    return {
+      primerNombre: firstParts[0],
+      segundoNombre: firstParts.slice(1).join(" "),
+      primerApellido: lastParts[0],
+      segundoApellido: lastParts.slice(1).join(" "),
+    };
+  }
+
   const cleanTokens = (record.arrayName ?? []).filter(
     (token): token is string =>
       typeof token === "string" && token.trim().length > 0,
@@ -235,12 +253,6 @@ export function parseOfficialNames(record: {
       segundoApellido: "",
     };
   }
-
-  const firstParts = (record.firstName ?? "")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  const lastParts = (record.lastName ?? "").trim().split(/\s+/).filter(Boolean);
 
   return {
     primerNombre: firstParts[0] || (cleanTokens[0] ?? ""),

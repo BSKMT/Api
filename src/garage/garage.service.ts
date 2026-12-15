@@ -2,11 +2,13 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ServiceUnavailableException,
   Logger,
   HttpException,
   HttpStatus,
   Optional,
 } from "@nestjs/common";
+import { createHash } from "node:crypto";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
 import {
@@ -56,14 +58,19 @@ import {
   executeRecordAlliedServiceOrder,
   type AlliedOrderAuditContext,
 } from "./garage-maintenance.helpers";
-import { SecurityAuditService } from "../common/audit/security-audit.service";
+import {
+  AuditSeverity,
+  SecurityAuditService,
+} from "../common/audit/security-audit.service";
 import {
   executeVerifyMotorcycleWithRunt,
   executeSyncMotorcycleWithVerifik,
   extractUserPrimerApellido,
+  isVerifikUpstreamFailure,
   matchesVerifiedKycDocument,
   resolveAuthenticatedDriverDocument,
   resolveUserDocumentForRunt,
+  type RuntUpstreamErrorReporter,
   type UserDocumentSource,
 } from "./garage-runt.helpers";
 import {
@@ -549,6 +556,29 @@ export class GarageService {
     }
   }
 
+  private buildRuntUpstreamReporter(userId: string): RuntUpstreamErrorReporter {
+    return ({ plate, reason, upstreamStatus, upstreamCode, path }) => {
+      this.securityAuditService
+        ?.recordEvent({
+          requestId: `runt-${Date.now()}`,
+          eventType: "RUNT_VERIFICATION_UPSTREAM_ERROR",
+          severity: AuditSeverity.ERROR,
+          clientIp: "server",
+          method: "POST",
+          path,
+          statusCode: HttpStatus.SERVICE_UNAVAILABLE,
+          userId,
+          details: {
+            plate: sanitizeForLog(plate),
+            reason,
+            upstreamStatus: upstreamStatus ?? null,
+            upstreamCode: upstreamCode ?? null,
+          },
+        })
+        .catch(() => {});
+    };
+  }
+
   async verifyMotorcycleWithRunt(
     userId: string,
     motorcycleId: string,
@@ -567,8 +597,15 @@ export class GarageService {
       throw new NotFoundException("Motocicleta no encontrada");
     }
 
+    if (!this.verifikService.isConfigured()) {
+      throw new ServiceUnavailableException(
+        "El servicio de verificación RUNT no está disponible en este momento.",
+      );
+    }
+
     await this.enforceRuntUserThrottle(userId);
     await this.acquireRuntInFlightLock(userId);
+    let shouldCountAttempt = true;
     try {
       return await executeVerifyMotorcycleWithRunt(
         this.verifikService,
@@ -577,11 +614,66 @@ export class GarageService {
         dto,
         userId,
         this.logger,
+        this.buildRuntUpstreamReporter(userId),
       );
+    } catch (err: unknown) {
+      if (err instanceof ServiceUnavailableException) {
+        shouldCountAttempt = false;
+      }
+      throw err;
     } finally {
-      await this.recordRuntUserAttempt(userId);
+      if (shouldCountAttempt) {
+        await this.recordRuntUserAttempt(userId);
+      }
       await this.releaseRuntInFlightLock(userId);
     }
+  }
+
+  private buildPlateLookupCacheKey(
+    userId: string,
+    cleanPlate: string,
+    cleanDocType: string,
+    cleanDocNumber: string,
+  ): string {
+    const docKey = cleanDocNumber
+      ? createHash("sha256").update(cleanDocNumber).digest("hex").slice(0, 12)
+      : "plate";
+    return `runt:plate:${userId}:${cleanPlate}:${cleanDocType}:${docKey}`;
+  }
+
+  private redactUnverifiedPlateRecord(
+    res: Extract<VerifikRuntLookupResult, { ok: true }>,
+  ): VerifikRuntVehicleRecord {
+    if (res.ownershipVerified) {
+      return res.record;
+    }
+    return {
+      ...res.record,
+      vinOrChassis: null,
+      engineNumber: null,
+      soat: res.record.soat ? { ...res.record.soat, policyNumber: null } : null,
+    };
+  }
+
+  private throwPlateLookupFailure(
+    userId: string,
+    cleanPlate: string,
+    res: Extract<VerifikRuntLookupResult, { ok: false }>,
+  ): never {
+    if (
+      isVerifikUpstreamFailure(res.reason) &&
+      res.message !== RUNT_OWNER_DOC_REQUIRED_MESSAGE
+    ) {
+      this.buildRuntUpstreamReporter(userId)({
+        plate: cleanPlate,
+        reason: res.reason,
+        upstreamStatus: res.upstreamStatus ?? null,
+        upstreamCode: res.upstreamCode ?? null,
+        path: "/api/garage/lookup-plate",
+      });
+      throw new ServiceUnavailableException(res.message);
+    }
+    throw new BadRequestException(res.message);
   }
 
   async lookupVehicleByPlate(
@@ -615,7 +707,12 @@ export class GarageService {
       );
     }
 
-    const cacheKey = `runt:plate:${userId}:${cleanPlate}:${cleanDocType}:${cleanDocNumber ? "doc" : "plate"}`;
+    const cacheKey = this.buildPlateLookupCacheKey(
+      userId,
+      cleanPlate,
+      cleanDocType,
+      cleanDocNumber,
+    );
     if (this.kvCache?.isAvailable()) {
       const cached = await this.kvCache
         .get<VerifikRuntVehicleRecord>(cacheKey, true)
@@ -632,19 +729,9 @@ export class GarageService {
       cleanDocType,
     );
     if (!res.ok) {
-      throw new BadRequestException(res.message);
+      this.throwPlateLookupFailure(userId, cleanPlate, res);
     }
-    // AUD-H07: Redact sensitive vehicle identifiers on unverified (plate-only) lookups.
-    const record: VerifikRuntVehicleRecord = res.ownershipVerified
-      ? res.record
-      : {
-          ...res.record,
-          vinOrChassis: null,
-          engineNumber: null,
-          soat: res.record.soat
-            ? { ...res.record.soat, policyNumber: null }
-            : null,
-        };
+    const record = this.redactUnverifiedPlateRecord(res);
     if (this.kvCache?.isAvailable()) {
       await this.kvCache.set(cacheKey, record, 600, true).catch(() => {});
     }
@@ -678,12 +765,19 @@ export class GarageService {
       }
     }
 
+    if (!this.verifikService.isConfigured()) {
+      throw new ServiceUnavailableException(
+        "El servicio de diagnóstico vehicular no está disponible en este momento.",
+      );
+    }
+
     await this.enforceRuntUserThrottle(userId);
     await this.acquireRuntInFlightLock(userId);
 
     const { documentType: docType, documentNumber: docHolder } =
       resolveUserDocumentForRunt(user, undefined, moto);
 
+    let shouldCountAttempt = false;
     try {
       const authenticatedDriverDoc = resolveAuthenticatedDriverDocument(user);
       const diagnostic = await this.verifikService.getFullVehicleDiagnostic(
@@ -705,12 +799,20 @@ export class GarageService {
         extractUserPrimerApellido(user),
         authenticatedDriverDoc,
       );
-      if (this.kvCache?.isAvailable()) {
+      shouldCountAttempt =
+        !diagnostic.runtUnavailable ||
+        diagnostic.fines.status !== "DESCONOCIDO" ||
+        diagnostic.taxes.status !== "DESCONOCIDO" ||
+        diagnostic.sinister.status !== "DESCONOCIDO" ||
+        diagnostic.valuation.status !== "DESCONOCIDO";
+      if (!diagnostic.runtUnavailable && this.kvCache?.isAvailable()) {
         await this.kvCache.set(cacheKey, diagnostic, 900, true).catch(() => {});
       }
       return diagnostic;
     } finally {
-      await this.recordRuntUserAttempt(userId);
+      if (shouldCountAttempt) {
+        await this.recordRuntUserAttempt(userId);
+      }
       await this.releaseRuntInFlightLock(userId);
     }
   }
@@ -729,8 +831,15 @@ export class GarageService {
     });
     if (!moto) throw new NotFoundException("Motocicleta no encontrada");
 
+    if (!this.verifikService.isConfigured()) {
+      throw new ServiceUnavailableException(
+        "El servicio de verificación RUNT no está disponible en este momento.",
+      );
+    }
+
     await this.enforceRuntUserThrottle(userId);
     await this.acquireRuntInFlightLock(userId);
+    let shouldCountAttempt = true;
     try {
       const result = await executeSyncMotorcycleWithVerifik(
         this.verifikService,
@@ -739,6 +848,7 @@ export class GarageService {
         dto,
         userId,
         this.logger,
+        this.buildRuntUpstreamReporter(userId),
       );
       if (this.kvCache?.isAvailable()) {
         await this.kvCache
@@ -746,8 +856,15 @@ export class GarageService {
           .catch(() => {});
       }
       return result;
+    } catch (err: unknown) {
+      if (err instanceof ServiceUnavailableException) {
+        shouldCountAttempt = false;
+      }
+      throw err;
     } finally {
-      await this.recordRuntUserAttempt(userId);
+      if (shouldCountAttempt) {
+        await this.recordRuntUserAttempt(userId);
+      }
       await this.releaseRuntInFlightLock(userId);
     }
   }
@@ -822,8 +939,22 @@ export class GarageService {
     cleanDocNumber: string,
     cleanDocType: string,
   ): Promise<VerifikRuntLookupResult> {
+    if (
+      typeof this.verifikService.isConfigured === "function" &&
+      !this.verifikService.isConfigured()
+    ) {
+      return {
+        ok: false,
+        reason: "unavailable",
+        message:
+          "El servicio de verificación RUNT no está disponible en este momento.",
+        upstreamCode: "not_configured",
+      };
+    }
+
     await this.enforceRuntUserThrottle(userId);
     await this.acquireRuntInFlightLock(userId);
+    let shouldCountAttempt = false;
     try {
       let primaryFailure: VerifikRuntLookupResult | null = null;
       const canQueryOwnerBound =
@@ -842,6 +973,10 @@ export class GarageService {
           docResult.reason === "invalid_input" ||
           docResult.reason === "not_found"
         ) {
+          shouldCountAttempt =
+            docResult.ok ||
+            docResult.reason === "not_found" ||
+            docResult.reason === "invalid_input";
           return docResult;
         }
         primaryFailure = docResult;
@@ -853,21 +988,31 @@ export class GarageService {
       const plateResult =
         await this.verifikService.verifyRuntVehicleByPlate(cleanPlate);
       if (plateResult.ok) {
+        shouldCountAttempt = true;
         return plateResult;
       }
       if (primaryFailure) {
+        shouldCountAttempt =
+          primaryFailure.reason === "not_found" ||
+          primaryFailure.reason === "invalid_input";
         return primaryFailure;
       }
       if (plateResult.reason === "forbidden") {
+        shouldCountAttempt = true;
         return {
           ok: false,
           reason: "forbidden",
           message: RUNT_OWNER_DOC_REQUIRED_MESSAGE,
         };
       }
+      shouldCountAttempt =
+        plateResult.reason === "not_found" ||
+        plateResult.reason === "invalid_input";
       return plateResult;
     } finally {
-      await this.recordRuntUserAttempt(userId);
+      if (shouldCountAttempt) {
+        await this.recordRuntUserAttempt(userId);
+      }
       await this.releaseRuntInFlightLock(userId);
     }
   }
@@ -1021,6 +1166,22 @@ export class GarageService {
     );
 
     if (!vehicleResult.ok) {
+      if (
+        isVerifikUpstreamFailure(vehicleResult.reason) &&
+        vehicleResult.message !== RUNT_OWNER_DOC_REQUIRED_MESSAGE
+      ) {
+        this.buildRuntUpstreamReporter(userId)({
+          plate: cleanPlate,
+          reason: vehicleResult.reason,
+          upstreamStatus: vehicleResult.upstreamStatus ?? null,
+          upstreamCode: vehicleResult.upstreamCode ?? null,
+          path: "/api/profile/motorcycle/verify",
+        });
+        throw new ServiceUnavailableException(
+          vehicleResult.message ||
+            "El servicio de verificación RUNT no está disponible en este momento.",
+        );
+      }
       throw new BadRequestException(
         vehicleResult.message ||
           "No se encontraron registros de la motocicleta en el RUNT oficial.",
