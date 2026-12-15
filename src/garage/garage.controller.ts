@@ -61,7 +61,6 @@ export class GarageController {
   }
 
   @Put("motorcycles/:id")
-  @Patch("motorcycles/:id")
   async updateMotorcycle(
     @Req() req: AuthenticatedRequest,
     @Param("id", ParseObjectIdPipe) id: string,
@@ -120,23 +119,6 @@ export class GarageController {
       req.user.userId,
       id,
       dto,
-    );
-  }
-
-  @Get("lookup-plate")
-  @UseGuards(IdentityVerifiedGuard)
-  @Throttle({ default: { ttl: 60000, limit: 3 } })
-  async lookupPlateGet(
-    @Req() req: AuthenticatedRequest,
-    @Query("plate") plate?: unknown,
-  ) {
-    const cleanPlate = ensureString(plate)?.trim();
-    if (!cleanPlate || !/^[A-Za-z0-9-]{4,12}$/.test(cleanPlate)) {
-      return { error: "La placa es requerida y debe tener un formato válido" };
-    }
-    return await this.garageService.lookupVehicleByPlate(
-      req.user.userId,
-      cleanPlate,
     );
   }
 
