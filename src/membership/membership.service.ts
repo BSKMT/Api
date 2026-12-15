@@ -188,7 +188,7 @@ export class MembershipService {
     );
   }
 
-  async reconcilePaymentsAndInvoicing(now: Date = new Date()) {
+  reconcilePaymentsAndInvoicing(now: Date = new Date()) {
     return reconcileMembershipPaymentsHelper(
       {
         transactionModel: this.transactionModel,

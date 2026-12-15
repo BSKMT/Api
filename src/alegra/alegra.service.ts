@@ -549,7 +549,7 @@ export class AlegraService {
     return Boolean(exists);
   }
 
-  async getInvoiceRecord(
+  getInvoiceRecord(
     transactionReference: string,
     purpose: string,
   ): Promise<AlegraInvoiceDocument | null> {
@@ -559,10 +559,10 @@ export class AlegraService {
       .exec();
   }
 
-  async getInvoiceRecordsByReferences(
+  getInvoiceRecordsByReferences(
     references: string[],
   ): Promise<AlegraInvoiceDocument[]> {
-    if (!references || references.length === 0) return [];
+    if (!references || references.length === 0) return Promise.resolve([]);
     return this.invoiceModel
       .find({ transactionReference: { $in: references } })
       .lean<AlegraInvoiceDocument[]>()
