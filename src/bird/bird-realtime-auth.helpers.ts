@@ -68,9 +68,12 @@ function isPersonalUserChannel(channelName: string): boolean {
   );
 }
 
+const CONVOY_CHANNEL_PATTERN = /^(?:presence|private)-convoy-[A-Z0-9-]{4,24}$/i;
+
 function isPublicPresenceChannel(channelName: string): boolean {
   return (
     channelName.startsWith("presence-event-") ||
+    CONVOY_CHANNEL_PATTERN.test(channelName) ||
     channelName === "presence-community" ||
     channelName === "presence-chat"
   );

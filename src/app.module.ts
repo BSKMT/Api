@@ -35,6 +35,7 @@ import { ObserveModule, isObserveEnabled } from "./observe";
 import { SecurityAuditModule } from "./common/audit/security-audit.module";
 import { TicketsModule } from "./tickets/tickets.module";
 import { MapboxModule } from "./mapbox/mapbox.module";
+import { TelemetryModule } from "./telemetry/telemetry.module";
 
 @Module({
   controllers: [AppController],
@@ -140,6 +141,7 @@ import { MapboxModule } from "./mapbox/mapbox.module";
     SecurityAuditModule,
     TicketsModule,
     MapboxModule,
+    TelemetryModule,
   ],
   providers: [
     {
