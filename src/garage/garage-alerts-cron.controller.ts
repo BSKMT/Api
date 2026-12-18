@@ -26,7 +26,7 @@ function constantTimeMatch(provided: string, expected: string): boolean {
 
 /**
  * Cron interno de alertas proactivas de vencimiento de documentos del Garaje
- * (SOAT, RTM, Licencia y Seguro Todo Riesgo) a 30 / 15 / 7 / 1 días.
+ * (SOAT, RTM, Licencia y Póliza Voluntaria Integral) a 30 / 15 / 7 / 1 días.
  *
  * REGLA DE COSTOS: Lee ÚNICAMENTE fechas ya guardadas en MongoDB Atlas.
  * NUNCA invoca Verifik ($0 USD en créditos externos).

@@ -564,7 +564,7 @@ export function findCityPicoYPlacaRule(
 
 function getColombiaTodayUtc(baseDate = new Date()): Date {
   // Shift to Colombia UTC-5 calendar date
-  const coMs = baseDate.getTime() - 5 * 3600_000;
+  const coMs = baseDate.getTime() - 5 * 3_600_000;
   const co = new Date(coMs);
   return new Date(
     Date.UTC(co.getUTCFullYear(), co.getUTCMonth(), co.getUTCDate()),
@@ -753,9 +753,9 @@ export function listPicoYPlacaDepartments(): Array<{
   return Array.from(byDept.entries())
     .map(([department, municipalities]) => ({
       department,
-      municipalities: municipalities.sort((a, b) =>
+      municipalities: municipalities.toSorted((a, b) =>
         a.municipality.localeCompare(b.municipality, "es"),
       ),
     }))
-    .sort((a, b) => a.department.localeCompare(b.department, "es"));
+    .toSorted((a, b) => a.department.localeCompare(b.department, "es"));
 }

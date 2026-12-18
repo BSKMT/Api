@@ -22,6 +22,7 @@ import {
 import {
   OdometerLog,
   OdometerLogDocument,
+  OdometerSource,
 } from "./schemas/odometer-log.schema";
 import {
   AlliedWorkshop,
@@ -64,7 +65,6 @@ import {
 import { evaluateTripReadiness } from "./garage-trip-check.helpers";
 import { calculatePredictiveHealth } from "./garage-health.helpers";
 import { calculateOdometerEstimation } from "./garage-telemetry.helpers";
-import { OdometerSource } from "./schemas/odometer-log.schema";
 import {
   RUNT_OWNER_DOC_REQUIRED_MESSAGE,
   VerifikService,
@@ -1166,12 +1166,7 @@ export class GarageService {
     });
   }
 
-  async runTripCheck(userId: string, motorcycleId: string, dto: TripCheckDto) {
-    const moto = await this.motorcycleModel
-      .findOne({ _id: motorcycleId, userId })
-      .lean();
-    if (!moto) throw new NotFoundException("Motocicleta no encontrada");
-
+  private parseTripDateRange(dto: TripCheckDto): { dep: Date; ret: Date } {
     const dep = new Date(dto.departureDate);
     const ret = new Date(dto.returnDate);
     if (Number.isNaN(dep.getTime()) || Number.isNaN(ret.getTime())) {
@@ -1182,29 +1177,65 @@ export class GarageService {
         "La fecha de regreso no puede ser anterior a la de salida.",
       );
     }
+    return { dep, ret };
+  }
 
+  private async resolveTripContextFromEvent(dto: TripCheckDto): Promise<{
+    eventTitle: string | null;
+    destinationMunicipality: string | null;
+    destinationDepartment: string | null;
+    distanceKm: number | null;
+  }> {
     let eventTitle: string | null = null;
     let destinationMunicipality = dto.destinationMunicipality?.trim() || null;
     const destinationDepartment = dto.destinationDepartment?.trim() || null;
     let distanceKm = dto.distanceKm ?? null;
 
-    if (dto.eventSlug?.trim()) {
-      const ev = await this.eventModel
-        .findOne({ slug: dto.eventSlug.trim() })
-        .lean();
-      if (ev) {
-        const evRecord = ev as unknown as Record<string, unknown>;
-        eventTitle = typeof evRecord.title === "string" ? evRecord.title : null;
-        if (!destinationMunicipality && typeof evRecord.location === "string") {
-          destinationMunicipality = evRecord.location;
-        }
-        if (!distanceKm && typeof evRecord.distanceKm === "number") {
-          distanceKm = evRecord.distanceKm;
-        }
-      }
+    const slug = dto.eventSlug?.trim();
+    if (!slug) {
+      return {
+        eventTitle,
+        destinationMunicipality,
+        destinationDepartment,
+        distanceKm,
+      };
     }
 
-    const [maintLogs, odoLogs] = await Promise.all([
+    const ev = await this.eventModel.findOne({ slug }).lean();
+    if (!ev) {
+      return {
+        eventTitle,
+        destinationMunicipality,
+        destinationDepartment,
+        distanceKm,
+      };
+    }
+
+    const evRecord = ev as unknown as Record<string, unknown>;
+    eventTitle = typeof evRecord.title === "string" ? evRecord.title : null;
+    if (!destinationMunicipality && typeof evRecord.location === "string") {
+      destinationMunicipality = evRecord.location;
+    }
+    if (!distanceKm && typeof evRecord.distanceKm === "number") {
+      distanceKm = evRecord.distanceKm;
+    }
+    return {
+      eventTitle,
+      destinationMunicipality,
+      destinationDepartment,
+      distanceKm,
+    };
+  }
+
+  async runTripCheck(userId: string, motorcycleId: string, dto: TripCheckDto) {
+    const moto = await this.motorcycleModel
+      .findOne({ _id: motorcycleId, userId })
+      .lean();
+    if (!moto) throw new NotFoundException("Motocicleta no encontrada");
+
+    const { dep, ret } = this.parseTripDateRange(dto);
+    const [tripCtx, maintLogs, odoLogs] = await Promise.all([
+      this.resolveTripContextFromEvent(dto),
       this.maintenanceModel
         .find({ motorcycleId })
         .sort({ date: -1 })
@@ -1231,11 +1262,79 @@ export class GarageService {
       oilRemainingKm: health.oilRemainingKm,
       departureDate: dep,
       returnDate: ret,
-      destinationDepartment,
-      destinationMunicipality,
-      distanceKm,
-      eventTitle,
+      destinationDepartment: tripCtx.destinationDepartment,
+      destinationMunicipality: tripCtx.destinationMunicipality,
+      distanceKm: tripCtx.distanceKm,
+      eventTitle: tripCtx.eventTitle,
     });
+  }
+
+  private async processMotorcycleDocumentAlerts(
+    moto: GarageMotorcycleDocument,
+    now: number,
+  ): Promise<number> {
+    if (!this.notificationsService) return 0;
+    const thresholds = new Set([30, 15, 7, 1, 0]);
+    const sentMap: Record<string, string> = { ...moto.lastAlertSentMap };
+    const checks: Array<{ key: string; label: string; date: Date | null }> = [
+      { key: "soat", label: "SOAT", date: moto.soatExpiryDate },
+      {
+        key: "rtm",
+        label: "Revisión Técnico-Mecánica (RTM)",
+        date: moto.rtmExpiryDate,
+      },
+      {
+        key: "license",
+        label: "Licencia de Conducción",
+        date: moto.licenseExpiryDate,
+      },
+      {
+        key: "allRisk",
+        label: "Seguro Todo Riesgo",
+        date: moto.allRiskExpiryDate,
+      },
+    ];
+
+    let sentForMoto = 0;
+    for (const item of checks) {
+      if (!item.date) continue;
+      const daysLeft = Math.ceil((item.date.getTime() - now) / 86_400_000);
+      if (!thresholds.has(daysLeft)) continue;
+
+      const expiryIso = item.date.toISOString().slice(0, 10);
+      const dedupeKey = `${item.key}:${daysLeft}d`;
+      if (sentMap[dedupeKey] === expiryIso) continue;
+
+      const urgencyText =
+        daysLeft === 0
+          ? `vence HOY (${expiryIso})`
+          : `vence en ${daysLeft} día(s) (${expiryIso})`;
+
+      await this.notificationsService.create({
+        userId: moto.userId,
+        type: "garage_document_alert",
+        title: `Alerta ${item.label} · ${moto.plate}`,
+        message: `Tu ${item.label} para ${moto.brand} ${moto.modelLine} (${moto.plate}) ${urgencyText}. Renuévalo a tiempo para rodar sin comparendos.`,
+        priority: daysLeft <= 7 ? "high" : "medium",
+        relatedReference: String(moto._id),
+        notifyCategory: "Garaje y Documentos",
+        metadata: {
+          motorcycleId: String(moto._id),
+          plate: moto.plate,
+          documentType: item.key,
+          daysLeft,
+          expiryDate: expiryIso,
+        },
+      });
+      sentMap[dedupeKey] = expiryIso;
+      sentForMoto += 1;
+    }
+
+    if (sentForMoto > 0) {
+      moto.lastAlertSentMap = sentMap;
+      await moto.save();
+    }
+    return sentForMoto;
   }
 
   /**
@@ -1264,74 +1363,9 @@ export class GarageService {
       })
       .limit(500);
 
-    const thresholds = [30, 15, 7, 1, 0];
     let alertsSent = 0;
-
     for (const moto of candidates) {
-      const sentMap: Record<string, string> = {
-        ...(moto.lastAlertSentMap ?? {}),
-      };
-      let dirty = false;
-
-      const checks: Array<{ key: string; label: string; date: Date | null }> = [
-        { key: "soat", label: "SOAT", date: moto.soatExpiryDate },
-        {
-          key: "rtm",
-          label: "Revisión Técnico-Mecánica (RTM)",
-          date: moto.rtmExpiryDate,
-        },
-        {
-          key: "license",
-          label: "Licencia de Conducción",
-          date: moto.licenseExpiryDate,
-        },
-        {
-          key: "allRisk",
-          label: "Seguro Todo Riesgo",
-          date: moto.allRiskExpiryDate,
-        },
-      ];
-
-      for (const item of checks) {
-        if (!item.date) continue;
-        const daysLeft = Math.ceil((item.date.getTime() - now) / 86_400_000);
-        const matched = thresholds.find((t) => daysLeft === t);
-        if (matched === undefined) continue;
-
-        const expiryIso = item.date.toISOString().slice(0, 10);
-        const dedupeKey = `${item.key}:${matched}d`;
-        if (sentMap[dedupeKey] === expiryIso) continue;
-
-        const urgencyText =
-          matched === 0
-            ? `vence HOY (${expiryIso})`
-            : `vence en ${matched} día(s) (${expiryIso})`;
-
-        await this.notificationsService.create({
-          userId: moto.userId,
-          type: "garage_document_alert",
-          title: `Alerta ${item.label} · ${moto.plate}`,
-          message: `Tu ${item.label} para ${moto.brand} ${moto.modelLine} (${moto.plate}) ${urgencyText}. Renuévalo a tiempo para rodar sin comparendos.`,
-          priority: matched <= 7 ? "high" : "medium",
-          relatedReference: String(moto._id),
-          notifyCategory: "Garaje y Documentos",
-          metadata: {
-            motorcycleId: String(moto._id),
-            plate: moto.plate,
-            documentType: item.key,
-            daysLeft: matched,
-            expiryDate: expiryIso,
-          },
-        });
-        sentMap[dedupeKey] = expiryIso;
-        dirty = true;
-        alertsSent += 1;
-      }
-
-      if (dirty) {
-        moto.lastAlertSentMap = sentMap;
-        await moto.save();
-      }
+      alertsSent += await this.processMotorcycleDocumentAlerts(moto, now);
     }
 
     return { scannedMotorcycles: candidates.length, alertsSent };

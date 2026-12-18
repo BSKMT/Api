@@ -5,6 +5,9 @@ import {
   RidingCondition,
 } from "./schemas/fuel-log.schema";
 
+type NullableDateValue = Date | string | null;
+type OptionalDateValue = NullableDateValue | undefined;
+
 export interface FuelLogLike {
   _id?: unknown;
   date: Date | string;
@@ -351,7 +354,7 @@ function buildStationRanking(
   }
 
   return rows
-    .sort((a, b) => (b.avgKmPerGal ?? -1) - (a.avgKmPerGal ?? -1))
+    .toSorted((a, b) => (b.avgKmPerGal ?? -1) - (a.avgKmPerGal ?? -1))
     .slice(0, 6);
 }
 
@@ -416,13 +419,7 @@ function getIsoWeekKey(date: Date): number {
   return Math.floor((utc / 86_400_000 + 3) / 7);
 }
 
-function computeWeeklyStreak(
-  fuelLogs: FuelLogLike[],
-  odometerLastUpdatedAt: Date | string | null | undefined,
-  finesLastCheckedAt: Date | string | null | undefined,
-  now: Date,
-): WeeklyStreakSummary {
-  const currentWeek = getIsoWeekKey(now);
+function collectActiveWeeks(fuelLogs: FuelLogLike[]): Set<number> {
   const activeWeeks = new Set<number>();
   for (const log of fuelLogs) {
     const d = new Date(log.date);
@@ -430,13 +427,13 @@ function computeWeeklyStreak(
       activeWeeks.add(getIsoWeekKey(d));
     }
   }
+  return activeWeeks;
+}
 
-  const last8Weeks: boolean[] = [];
-  for (let i = 7; i >= 0; i--) {
-    last8Weeks.push(activeWeeks.has(currentWeek - i));
-  }
-
-  // Streak continues as long as you don't miss 2 consecutive weeks
+function countConsecutiveStreak(
+  activeWeeks: Set<number>,
+  currentWeek: number,
+): number {
   let currentStreak = 0;
   let misses = 0;
   for (let w = currentWeek; w >= currentWeek - 52; w--) {
@@ -448,29 +445,49 @@ function computeWeeklyStreak(
       if (misses >= 2) break;
     }
   }
+  return currentStreak;
+}
+
+function isWithinWindow(
+  value: OptionalDateValue,
+  minTimestampMs: number,
+): boolean {
+  if (!value) return false;
+  return new Date(value).getTime() >= minTimestampMs;
+}
+
+function computeWeeklyStreak(
+  fuelLogs: FuelLogLike[],
+  odometerLastUpdatedAt: OptionalDateValue,
+  finesLastCheckedAt: OptionalDateValue,
+  now: Date,
+): WeeklyStreakSummary {
+  const currentWeek = getIsoWeekKey(now);
+  const activeWeeks = collectActiveWeeks(fuelLogs);
+  const last8Weeks = Array.from({ length: 8 }, (_, idx) =>
+    activeWeeks.has(currentWeek - (7 - idx)),
+  );
+  const currentStreak = countConsecutiveStreak(activeWeeks, currentWeek);
 
   const loggedFuelThisWeek = activeWeeks.has(currentWeek);
   const thirtyDaysAgoMs = now.getTime() - 30 * 86_400_000;
-  const odoTime = odometerLastUpdatedAt
-    ? new Date(odometerLastUpdatedAt).getTime()
-    : 0;
-  const simitTime = finesLastCheckedAt
-    ? new Date(finesLastCheckedAt).getTime()
-    : 0;
-  const updatedOdometerThisMonth = odoTime >= thirtyDaysAgoMs;
-  const checkedSimitThisMonth = simitTime >= thirtyDaysAgoMs;
+  const updatedOdometerThisMonth = isWithinWindow(
+    odometerLastUpdatedAt,
+    thirtyDaysAgoMs,
+  );
+  const checkedSimitThisMonth = isWithinWindow(
+    finesLastCheckedAt,
+    thirtyDaysAgoMs,
+  );
 
   const weeklyTasksDone =
-    (loggedFuelThisWeek ? 1 : 0) +
-    (updatedOdometerThisMonth ? 1 : 0) +
-    (checkedSimitThisMonth ? 1 : 0);
+    Number(loggedFuelThisWeek) +
+    Number(updatedOdometerThisMonth) +
+    Number(checkedSimitThisMonth);
 
   return {
     currentStreakWeeks: currentStreak,
-    bestStreakWeeks: Math.max(
-      currentStreak,
-      activeWeeks.size > 0 ? currentStreak : 0,
-    ),
+    bestStreakWeeks: activeWeeks.size > 0 ? currentStreak : 0,
     last8Weeks,
     loggedFuelThisWeek,
     updatedOdometerThisMonth,
@@ -480,11 +497,10 @@ function computeWeeklyStreak(
   };
 }
 
-function estimateDefaultTankGallons(displacementCc?: number | null): number {
-  const cc = displacementCc ?? 200;
-  if (cc <= 160) return 3.0;
-  if (cc <= 300) return 3.5;
-  if (cc <= 650) return 4.2;
+function estimateDefaultTankGallons(displacementCc = 200): number {
+  if (displacementCc <= 160) return 3.0;
+  if (displacementCc <= 300) return 3.5;
+  if (displacementCc <= 650) return 4.2;
   return 5.0;
 }
 
@@ -495,12 +511,12 @@ export function computeFuelAndTcoAnalytics(
     displacementCc?: number | null;
     tankCapacityGallons?: number | null;
     currentOdometerKm?: number | null;
-    odometerLastUpdatedAt?: Date | string | null;
-    finesLastCheckedAt?: Date | string | null;
+    odometerLastUpdatedAt?: NullableDateValue;
+    finesLastCheckedAt?: NullableDateValue;
   },
   now = new Date(),
 ): FuelAnalyticsSummary {
-  const sortedAsc = [...fuelLogs].sort((a, b) => {
+  const sortedAsc = fuelLogs.toSorted((a, b) => {
     if (a.odometerKm !== b.odometerKm) return a.odometerKm - b.odometerKm;
     return new Date(a.date).getTime() - new Date(b.date).getTime();
   });
@@ -548,7 +564,7 @@ export function computeFuelAndTcoAnalytics(
   const tankGal =
     moto.tankCapacityGallons && moto.tankCapacityGallons > 0
       ? moto.tankCapacityGallons
-      : estimateDefaultTankGallons(moto.displacementCc);
+      : estimateDefaultTankGallons(moto.displacementCc ?? undefined);
   const estimatedTankRangeKm = avgKmPerGal
     ? Math.round(avgKmPerGal * tankGal)
     : null;
@@ -604,7 +620,7 @@ export function computeFuelAndTcoAnalytics(
 function evaluateDatePillar(
   id: "soat" | "rtm" | "license",
   title: string,
-  expiry: Date | string | null | undefined,
+  expiry: OptionalDateValue,
   actionKey: string,
   nowMs: number,
 ): BikeHealthPillar {
@@ -662,12 +678,12 @@ function evaluateDatePillar(
 }
 
 export function computeSixPillarBikeHealth(params: {
-  soatExpiryDate?: Date | string | null;
-  rtmExpiryDate?: Date | string | null;
-  licenseExpiryDate?: Date | string | null;
+  soatExpiryDate?: NullableDateValue;
+  rtmExpiryDate?: NullableDateValue;
+  licenseExpiryDate?: NullableDateValue;
   finesCount?: number | null;
   finesStatus?: string | null;
-  finesLastCheckedAt?: Date | string | null;
+  finesLastCheckedAt?: NullableDateValue;
   currentOdometerKm?: number | null;
   oilLifePercent?: number;
   hasOilLog: boolean;

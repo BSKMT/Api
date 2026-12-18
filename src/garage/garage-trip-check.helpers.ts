@@ -1,6 +1,21 @@
 import { evaluatePicoYPlacaForCity } from "./pico-y-placa-colombia.helpers";
 
 export type TripCheckSeverity = "ok" | "warning" | "blocker";
+type NullableDateValue = Date | string | null;
+type OptionalDateValue = NullableDateValue | undefined;
+
+interface TripCheckMotoInput {
+  brand: string;
+  modelLine: string;
+  plate: string;
+  soatExpiryDate?: NullableDateValue;
+  rtmExpiryDate?: NullableDateValue;
+  licenseExpiryDate?: NullableDateValue;
+  finesCount?: number | null;
+  finesTotalAmount?: number | null;
+  finesLastCheckedAt?: NullableDateValue;
+  finesStatus?: string | null;
+}
 
 export interface TripCheckItem {
   id: string;
@@ -28,7 +43,7 @@ export interface TripCheckReport {
 function checkDocumentCoversReturnDate(
   id: string,
   title: string,
-  expiry: Date | string | null | undefined,
+  expiry: OptionalDateValue,
   returnDate: Date,
 ): TripCheckItem {
   if (!expiry) {
@@ -65,19 +80,297 @@ function checkDocumentCoversReturnDate(
   };
 }
 
-export function evaluateTripReadiness(params: {
-  moto: {
-    brand: string;
-    modelLine: string;
-    plate: string;
-    soatExpiryDate?: Date | string | null;
-    rtmExpiryDate?: Date | string | null;
-    licenseExpiryDate?: Date | string | null;
-    finesCount?: number | null;
-    finesTotalAmount?: number | null;
-    finesLastCheckedAt?: Date | string | null;
-    finesStatus?: string | null;
+function evaluateSimitTripCheck(moto: TripCheckMotoInput): TripCheckItem {
+  const hasSimit =
+    Boolean(moto.finesLastCheckedAt) && moto.finesStatus !== "DESCONOCIDO";
+  if (!hasSimit) {
+    return {
+      id: "simit",
+      title: "Multas SIMIT (caché)",
+      severity: "warning",
+      detail:
+        "Aún no has consultado SIMIT en tu Garaje. No se generaron cobros automáticos.",
+    };
+  }
+  if ((moto.finesCount ?? 0) > 0) {
+    const amount = (moto.finesTotalAmount ?? 0).toLocaleString("es-CO");
+    return {
+      id: "simit",
+      title: "Multas SIMIT",
+      severity: "warning",
+      detail: `Tienes ${moto.finesCount} comparendo(s) por $ ${amount} COP en tu última consulta.`,
+    };
+  }
+  return {
+    id: "simit",
+    title: "Multas SIMIT",
+    severity: "ok",
+    detail: "Sin multas registradas en tu última consulta oficial.",
   };
+}
+
+function evaluateOilTripCheck(
+  oilRemainingKm: number | null | undefined,
+  distanceKm: number | null | undefined,
+): TripCheckItem | null {
+  if (!distanceKm || distanceKm <= 0 || typeof oilRemainingKm !== "number") {
+    return null;
+  }
+  if (oilRemainingKm < distanceKm) {
+    return {
+      id: "oil_interval",
+      title: "Cambio de aceite vs. distancia",
+      severity: "warning",
+      detail: `Te quedan ~${oilRemainingKm} km de aceite y el viaje es de ${distanceKm} km. Conviene cambiarlo antes de salir.`,
+    };
+  }
+  return {
+    id: "oil_interval",
+    title: "Cambio de aceite vs. distancia",
+    severity: "ok",
+    detail: `Tu aceite soporta la ruta (~${oilRemainingKm} km disponibles para ${distanceKm} km).`,
+  };
+}
+
+function evaluateDestinationPicoYPlaca(
+  plate: string,
+  destCity: string,
+  destDept: string | null,
+  departureDate: Date,
+  returnDate: Date,
+): {
+  check: TripCheckItem;
+  restrictedDates: Array<{ date: string; hours: string | null }>;
+} {
+  const spanDays = Math.min(
+    30,
+    Math.max(
+      1,
+      Math.ceil((returnDate.getTime() - departureDate.getTime()) / 86_400_000) +
+        1,
+    ),
+  );
+  const pyp = evaluatePicoYPlacaForCity({
+    plate,
+    municipality: destCity,
+    department: destDept,
+    referenceDate: departureDate,
+    daysAhead: spanDays,
+  });
+
+  const restrictedDates = pyp.weekCalendar
+    .filter((day) => day.restricted)
+    .map((day) => ({ date: day.date, hours: day.hours }));
+
+  if (!pyp.isVerifiedCity) {
+    return {
+      restrictedDates,
+      check: {
+        id: "pico_y_placa",
+        title: `Pico y Placa en ${destCity}`,
+        severity: "warning",
+        detail: pyp.detailMessage,
+      },
+    };
+  }
+  if (restrictedDates.length > 0) {
+    const datesList = restrictedDates.map((d) => d.date).join(", ");
+    return {
+      restrictedDates,
+      check: {
+        id: "pico_y_placa",
+        title: `Pico y Placa en ${pyp.municipality}`,
+        severity: "warning",
+        detail: `Tu placa ${plate} tiene restricción el ${datesList} (${restrictedDates[0]?.hours ?? "horario oficial"}).`,
+      },
+    };
+  }
+  return {
+    restrictedDates,
+    check: {
+      id: "pico_y_placa",
+      title: `Pico y Placa en ${pyp.municipality}`,
+      severity: "ok",
+      detail: pyp.appliesToMotorcycles
+        ? `Sin restricción para tu placa ${plate} durante las fechas del viaje.`
+        : `Las motocicletas están exentas en ${pyp.municipality}.`,
+    },
+  };
+}
+
+function resolveOverallTripStatus(checks: TripCheckItem[]): {
+  ready: boolean;
+  overallStatus: TripCheckSeverity;
+  headline: string;
+} {
+  if (checks.some((c) => c.severity === "blocker")) {
+    return {
+      ready: false,
+      overallStatus: "blocker",
+      headline: "Atención: revisa tus documentos antes de salir",
+    };
+  }
+  if (checks.some((c) => c.severity === "warning")) {
+    return {
+      ready: true,
+      overallStatus: "warning",
+      headline: "Casi listo: revisa las alertas recomendadas",
+    };
+  }
+  return {
+    ready: true,
+    overallStatus: "ok",
+    headline: "¡Todo listo para rodar!",
+  };
+}
+
+function evaluateSimitTripCheck(moto: TripCheckMotoInput): TripCheckItem {
+  const hasSimit =
+    Boolean(moto.finesLastCheckedAt) && moto.finesStatus !== "DESCONOCIDO";
+  if (!hasSimit) {
+    return {
+      id: "simit",
+      title: "Multas SIMIT (caché)",
+      severity: "warning",
+      detail:
+        "Aún no has consultado SIMIT en tu Garaje. No se generaron cobros automáticos.",
+    };
+  }
+  if ((moto.finesCount ?? 0) > 0) {
+    const amount = (moto.finesTotalAmount ?? 0).toLocaleString("es-CO");
+    return {
+      id: "simit",
+      title: "Multas SIMIT",
+      severity: "warning",
+      detail: `Tienes ${moto.finesCount} comparendo(s) por $ ${amount} COP en tu última consulta.`,
+    };
+  }
+  return {
+    id: "simit",
+    title: "Multas SIMIT",
+    severity: "ok",
+    detail: "Sin multas registradas en tu última consulta oficial.",
+  };
+}
+
+function evaluateOilTripCheck(
+  oilRemainingKm: number | null | undefined,
+  distanceKm: number | null | undefined,
+): TripCheckItem | null {
+  if (!distanceKm || distanceKm <= 0 || typeof oilRemainingKm !== "number") {
+    return null;
+  }
+  if (oilRemainingKm < distanceKm) {
+    return {
+      id: "oil_interval",
+      title: "Cambio de aceite vs. distancia",
+      severity: "warning",
+      detail: `Te quedan ~${oilRemainingKm} km de aceite y el viaje es de ${distanceKm} km. Conviene cambiarlo antes de salir.`,
+    };
+  }
+  return {
+    id: "oil_interval",
+    title: "Cambio de aceite vs. distancia",
+    severity: "ok",
+    detail: `Tu aceite soporta la ruta (~${oilRemainingKm} km disponibles para ${distanceKm} km).`,
+  };
+}
+
+function evaluateDestinationPicoYPlaca(
+  plate: string,
+  destCity: string,
+  destDept: string | null,
+  departureDate: Date,
+  returnDate: Date,
+): {
+  check: TripCheckItem;
+  restrictedDates: Array<{ date: string; hours: string | null }>;
+} {
+  const spanDays = Math.min(
+    30,
+    Math.max(
+      1,
+      Math.ceil(
+        (returnDate.getTime() - departureDate.getTime()) / 86_400_000,
+      ) + 1,
+    ),
+  );
+  const pyp = evaluatePicoYPlacaForCity({
+    plate,
+    municipality: destCity,
+    department: destDept,
+    referenceDate: departureDate,
+    daysAhead: spanDays,
+  });
+
+  const restrictedDates = pyp.weekCalendar
+    .filter((day) => day.restricted)
+    .map((day) => ({ date: day.date, hours: day.hours }));
+
+  if (!pyp.isVerifiedCity) {
+    return {
+      restrictedDates,
+      check: {
+        id: "pico_y_placa",
+        title: `Pico y Placa en ${destCity}`,
+        severity: "warning",
+        detail: pyp.detailMessage,
+      },
+    };
+  }
+  if (restrictedDates.length > 0) {
+    const datesList = restrictedDates.map((d) => d.date).join(", ");
+    return {
+      restrictedDates,
+      check: {
+        id: "pico_y_placa",
+        title: `Pico y Placa en ${pyp.municipality}`,
+        severity: "warning",
+        detail: `Tu placa ${plate} tiene restricción el ${datesList} (${restrictedDates[0]?.hours ?? "horario oficial"}).`,
+      },
+    };
+  }
+  return {
+    restrictedDates,
+    check: {
+      id: "pico_y_placa",
+      title: `Pico y Placa en ${pyp.municipality}`,
+      severity: "ok",
+      detail: pyp.appliesToMotorcycles
+        ? `Sin restricción para tu placa ${plate} durante las fechas del viaje.`
+        : `Las motocicletas están exentas en ${pyp.municipality}.`,
+    },
+  };
+}
+
+function resolveOverallTripStatus(checks: TripCheckItem[]): {
+  ready: boolean;
+  overallStatus: TripCheckSeverity;
+  headline: string;
+} {
+  if (checks.some((c) => c.severity === "blocker")) {
+    return {
+      ready: false,
+      overallStatus: "blocker",
+      headline: "Atención: revisa tus documentos antes de salir",
+    };
+  }
+  if (checks.some((c) => c.severity === "warning")) {
+    return {
+      ready: true,
+      overallStatus: "warning",
+      headline: "Casi listo: revisa las alertas recomendadas",
+    };
+  }
+  return {
+    ready: true,
+    overallStatus: "ok",
+    headline: "¡Todo listo para rodar!",
+  };
+}
+
+export function evaluateTripReadiness(params: {
+  moto: TripCheckMotoInput;
   oilRemainingKm?: number | null;
   departureDate: Date;
   returnDate: Date;
@@ -106,133 +399,38 @@ export function evaluateTripReadiness(params: {
       moto.licenseExpiryDate,
       returnDate,
     ),
+    evaluateSimitTripCheck(moto),
   ];
 
-  // SIMIT from MongoDB cache ($0 Verifik cost!)
-  const hasSimit =
-    Boolean(moto.finesLastCheckedAt) && moto.finesStatus !== "DESCONOCIDO";
-  if (!hasSimit) {
-    checks.push({
-      id: "simit",
-      title: "Multas SIMIT (caché)",
-      severity: "warning",
-      detail:
-        "Aún no has consultado SIMIT en tu Garaje. No se generaron cobros automáticos.",
-    });
-  } else if ((moto.finesCount ?? 0) > 0) {
-    const amount = (moto.finesTotalAmount ?? 0).toLocaleString("es-CO");
-    checks.push({
-      id: "simit",
-      title: "Multas SIMIT",
-      severity: "warning",
-      detail: `Tienes ${moto.finesCount} comparendo(s) por $ ${amount} COP en tu última consulta.`,
-    });
-  } else {
-    checks.push({
-      id: "simit",
-      title: "Multas SIMIT",
-      severity: "ok",
-      detail: "Sin multas registradas en tu última consulta oficial.",
-    });
-  }
+  const oilCheck = evaluateOilTripCheck(
+    params.oilRemainingKm,
+    params.distanceKm,
+  );
+  if (oilCheck) checks.push(oilCheck);
 
-  // Maintenance / Oil vs trip distance
-  if (
-    params.distanceKm &&
-    params.distanceKm > 0 &&
-    typeof params.oilRemainingKm === "number"
-  ) {
-    if (params.oilRemainingKm < params.distanceKm) {
-      checks.push({
-        id: "oil_interval",
-        title: "Cambio de aceite vs. distancia",
-        severity: "warning",
-        detail: `Te quedan ~${params.oilRemainingKm} km de aceite y el viaje es de ${params.distanceKm} km. Conviene cambiarlo antes de salir.`,
-      });
-    } else {
-      checks.push({
-        id: "oil_interval",
-        title: "Cambio de aceite vs. distancia",
-        severity: "ok",
-        detail: `Tu aceite soporta la ruta (~${params.oilRemainingKm} km disponibles para ${params.distanceKm} km).`,
-      });
-    }
-  }
-
-  // Pico y Placa across all trip dates in destination municipality
-  const restrictedTripDates: Array<{ date: string; hours: string | null }> = [];
+  let restrictedTripDates: Array<{ date: string; hours: string | null }> = [];
   const destCity = params.destinationMunicipality?.trim() || null;
   const destDept = params.destinationDepartment?.trim() || null;
 
   if (destCity) {
-    const spanDays = Math.min(
-      30,
-      Math.max(
-        1,
-        Math.ceil(
-          (returnDate.getTime() - departureDate.getTime()) / 86_400_000,
-        ) + 1,
-      ),
+    const pypResult = evaluateDestinationPicoYPlaca(
+      moto.plate,
+      destCity,
+      destDept,
+      departureDate,
+      returnDate,
     );
-    const pyp = evaluatePicoYPlacaForCity({
-      plate: moto.plate,
-      municipality: destCity,
-      department: destDept,
-      referenceDate: departureDate,
-      daysAhead: spanDays,
-    });
-
-    for (const day of pyp.weekCalendar) {
-      if (day.restricted) {
-        restrictedTripDates.push({ date: day.date, hours: day.hours });
-      }
-    }
-
-    if (!pyp.isVerifiedCity) {
-      checks.push({
-        id: "pico_y_placa",
-        title: `Pico y Placa en ${destCity}`,
-        severity: "warning",
-        detail: pyp.detailMessage,
-      });
-    } else if (restrictedTripDates.length > 0) {
-      const datesList = restrictedTripDates.map((d) => d.date).join(", ");
-      checks.push({
-        id: "pico_y_placa",
-        title: `Pico y Placa en ${pyp.municipality}`,
-        severity: "warning",
-        detail: `Tu placa ${moto.plate} tiene restricción el ${datesList} (${restrictedTripDates[0]?.hours ?? "horario oficial"}).`,
-      });
-    } else {
-      checks.push({
-        id: "pico_y_placa",
-        title: `Pico y Placa en ${pyp.municipality}`,
-        severity: "ok",
-        detail: pyp.appliesToMotorcycles
-          ? `Sin restricción para tu placa ${moto.plate} durante las fechas del viaje.`
-          : `Las motocicletas están exentas en ${pyp.municipality}.`,
-      });
-    }
+    checks.push(pypResult.check);
+    restrictedTripDates = pypResult.restrictedDates;
   }
 
-  const hasBlocker = checks.some((c) => c.severity === "blocker");
-  const hasWarning = checks.some((c) => c.severity === "warning");
-  let overallStatus: TripCheckSeverity = "ok";
-  let headline = "¡Todo listo para rodar!";
-  if (hasBlocker) {
-    overallStatus = "blocker";
-    headline = "Atención: revisa tus documentos antes de salir";
-  } else if (hasWarning) {
-    overallStatus = "warning";
-    headline = "Casi listo: revisa las alertas recomendadas";
-  }
-
+  const summary = resolveOverallTripStatus(checks);
   const destLabel = [destCity, destDept].filter(Boolean).join(", ") || null;
 
   return {
-    ready: !hasBlocker,
-    overallStatus,
-    headline,
+    ready: summary.ready,
+    overallStatus: summary.overallStatus,
+    headline: summary.headline,
     motorcycleLabel: `${moto.brand} ${moto.modelLine}`.trim(),
     plate: moto.plate,
     departureDate: departureDate.toISOString().slice(0, 10),
