@@ -85,7 +85,7 @@ export async function createBetterAuthAccount(
     segundoApellido,
   } = params;
   const auth = await getAuth();
-  let betterAuthId = "";
+  let betterAuthId: string;
 
   try {
     const authRes = await runWithStaffEmailProvisioning(() =>

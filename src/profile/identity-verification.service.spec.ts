@@ -1056,10 +1056,7 @@ describe("IdentityVerificationService & KYC Security Controls", () => {
       });
       expect(
         getCertifiedOptionalPersonalFields(
-          premUser.identityVerification as {
-            dateOfBirth?: string | null;
-            gender?: string | null;
-          },
+          premUser.identityVerification,
           premUser.profile["datos-personales"],
         ),
       ).toEqual(["fechaNacimiento", "genero"]);

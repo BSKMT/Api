@@ -142,7 +142,7 @@ export class ChannelVerificationService {
       );
     }
 
-    let birdVerificationId: string | null = null;
+    let birdVerificationId: string | null;
     try {
       const birdRes = await this.birdVerifyService.createEmailVerification(
         normalizedEmail,

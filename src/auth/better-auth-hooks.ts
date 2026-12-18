@@ -193,7 +193,7 @@ export function createBetterAuthHooks(
             if (APIErrorCtor) {
               throw new APIErrorCtor("INTERNAL_SERVER_ERROR", { message });
             }
-            throw new Error(message);
+            throw new Error(message, { cause: err });
           }
         },
       },

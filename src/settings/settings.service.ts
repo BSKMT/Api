@@ -129,7 +129,7 @@ export class SettingsService {
       );
     }
 
-    let passwordValid = false;
+    let passwordValid: boolean;
     try {
       passwordValid = await verifyUserPasswordWithBetterAuth(
         user.betterAuthId,

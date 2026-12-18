@@ -1,98 +1,65 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# BSK Motorcycle Team — API Backend
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+Backend principal del ecosistema **BSK Motorcycle Team** (`https://api.bskmt.com`), construido con **NestJS 12**, **Express 5**, **Rspack 2** y **MongoDB Atlas / Mongoose 9**, desplegado en **Vercel (Node.js 24.x)** detrás de Cloudflare.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+## Stack Técnico
 
-## Description
+| Capa | Tecnología | Versión |
+| --- | --- | --- |
+| Runtime | Node.js ESM (`"type": "module"`) | `24.x` |
+| Framework & HTTP | `@nestjs/*`, `express` | `12.7.x`, `5.3.x` |
+| Bundler | `@nestjs/cli` + `@rspack/core` | `12.0.x`, `2.3.x` |
+| Autenticación | `better-auth` + `@better-auth/passkey` + 2FA (TOTP/Backup) | `1.7.31` |
+| Base de datos | `mongodb` + `mongoose` + `@nestjs/mongoose` | `7.10.x`, `9.13.x`, `12.0.x` |
+| Integraciones | Bird (`@messagebird/sdk`), Cloudinary, Alegra, Verifik, Bold, Mapbox, Cloudflare KV / Edge Gateway | Actualizadas y auditadas (`0` vulnerabilidades) |
+| Calidad y Tests | TypeScript `6.0.x`, ESLint `10.17.x`, Jest `30.5.x`, Prettier `3.10.x` | — |
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+## Seguridad y Arquitectura
 
-## Project setup
+- **Cabeceras de seguridad:** configuradas de forma nativa mediante `app.useSecurityHeaders(...)` de NestJS 12 en `src/bootstrap/security.ts` (CSP estricta, COOP/COEP/CORP, HSTS, `X-Frame-Options: DENY`).
+- **Aislamiento de origen:** verificación en tiempo constante de `x-bskmt-origin-secret` / `x-cf-origin-secret` y normalización de IP verificada (`x-bskmt-client-ip`) antes de Better Auth y rate limiting (`CloudflareThrottlerGuard`).
+- **Autenticación y sesiones:** Better Auth montado antes de los body parsers de Express en `/api/auth/*`, con cookies cross-subdomain (`.bskmt.com`), Passkeys/WebAuthn, 2FA TOTP cifrado y `SessionGuard` global fail-closed (rutas públicas marcadas explícitamente con `@Public()`).
+- **CSRF y CORS:** doble validación CSRF (`x-csrf-token` + cookie firmada) y lista blanca estricta de orígenes HTTPS en producción.
+- **Observabilidad y redacción PII:** `@nestjs/observe` con redacción automática de documentos, teléfonos, correos, placas y secretos de proveedores.
+- **Respuesta a incidentes:** consultar [SECURITY.md](./SECURITY.md).
 
-```bash
-$ npm install
-```
+## Módulos Principales
 
-## Compile and run the project
+`Auth`, `Users`, `Profile`, `Panel`, `B2B`, `Events`, `Payments`, `Membership` (+ expiración), `Notifications`, `ARPHA`, `Shop`, `Admin`, `Settings`, `Bird`, `Contact`, `Alegra`, `Inventory`, `Garage`, `Gestion`, `Cloudinary`, `Tickets`, `Mapbox`, `Telemetry`, `KV` y `SecurityAudit`.
 
-```bash
-# development
-$ npm run start
+## Configuración Local
 
-# watch mode
-$ npm run start:dev
-
-# production mode
-$ npm run start:prod
-```
-
-## Run tests
+1. Copiar `.env.example` a `.env` y completar las credenciales requeridas (nunca commitear `.env`).
+2. Instalar dependencias:
 
 ```bash
-# unit tests
-$ npm run test
-
-# e2e tests
-$ npm run test:e2e
-
-# test coverage
-$ npm run test:cov
+npm install
 ```
 
-## Deployment
-
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
-
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+3. Comandos principales:
 
 ```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
+# Desarrollo con recarga automática
+npm run start:dev
+
+# Compilación de producción (Rspack -> dist/)
+npm run build
+
+# Lint (ESLint 10 + TypeScript-ESLint type-checked)
+npm run lint
+
+# Pruebas unitarias (Jest 30 ESM)
+npm test
+
+# Auditoría de seguridad (objetivo: 0 vulnerabilidades)
+npm audit --audit-level=low
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+## Despliegue en Producción (Vercel)
 
-## Resources
+El proyecto se despliega en Vercel (`api.bskmt.com`) mediante `vercel.json` y el entrypoint `api/index.js` que carga el bundle compilado `dist/main.js` (`functions["api/index.js"].includeFiles = "dist/**"`). Los crons programados de membresías, eventos, tienda, facturación Alegra e inventario están declarados en `vercel.json` y autenticados con `CRON_SECRET`.
 
-Check out a few resources that may come in handy when working with NestJS:
+## Notas de Compatibilidad de Dependencias
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
-
-## Support
-
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
-
-## Stay in touch
-
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
-
-## License
-
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+- **TypeScript `6.0.3`**: retenido frente a TypeScript 7.x por compatibilidad con `typescript-eslint@8.x` y `ts-loader@9.x`.
+- **`@types/node` `24.x`**: alineado con `"engines": { "node": "24.x" }` y el runtime de producción en Vercel.

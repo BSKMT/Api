@@ -21,7 +21,7 @@ export async function resolveInboundCustomer(
 }> {
   const { channel, from, senderName, emailAuthenticated } = params;
   let customerName = senderName || "Cliente";
-  let customerEmail = "";
+  let customerEmail: string;
   let customerPhone: string | null = null;
   let userId: string | null = null;
 

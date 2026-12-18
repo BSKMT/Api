@@ -71,7 +71,7 @@ export async function executeInitiatePhoneVerification(
     );
   }
 
-  let birdVerificationId: string | null = null;
+  let birdVerificationId: string | null;
   try {
     const birdRes = await birdVerifyService.createPhoneVerification(
       normalizedPhone,

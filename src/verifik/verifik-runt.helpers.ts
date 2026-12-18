@@ -132,7 +132,7 @@ function extractStatusString(obj: unknown): string {
 }
 
 export function extractSoat(raw: unknown): VerifikSoatRecord | null {
-  let item: Record<string, unknown> | null = null;
+  let item: Record<string, unknown> | null;
   if (Array.isArray(raw) && raw.length > 0) {
     const list: unknown[] = raw;
     const active = list.find((x) => {
@@ -186,7 +186,7 @@ export function extractSoat(raw: unknown): VerifikSoatRecord | null {
 }
 
 export function extractRtm(raw: unknown): VerifikRtmRecord | null {
-  let item: Record<string, unknown> | null = null;
+  let item: Record<string, unknown> | null;
   if (Array.isArray(raw) && raw.length > 0) {
     const list: unknown[] = raw;
     const active = list.find((x) => {

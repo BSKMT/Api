@@ -323,7 +323,7 @@ export async function executeCreatePayment(
     bankAccountId,
     paymentMethod,
   );
-  let payment: AlegraPaymentResponse | null = null;
+  let payment: AlegraPaymentResponse | null;
   if (makeDetailedRequest) {
     const detailed = await makeDetailedRequest<AlegraPaymentResponse>(
       "POST",

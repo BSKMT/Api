@@ -542,7 +542,7 @@ export async function executeSyncMotorcycleWithVerifik(
   }
 
   let docType = "CC";
-  let docNum = "";
+  let docNum: string;
   try {
     const res = resolveUserDocumentForRunt(user, dto, moto);
     docType = res.documentType;
