@@ -196,8 +196,7 @@ export async function reapplyRevertedCreditIfNeeded(
   const credit = user?.partialPaymentCredit;
   const available = credit ? credit.amount - credit.usedAmount : 0;
   if (
-    !credit ||
-    credit.type !== CreditType.MEMBERSHIP ||
+    credit?.type !== CreditType.MEMBERSHIP ||
     available < transaction.creditUsedAmount
   ) {
     deps.logger.error(

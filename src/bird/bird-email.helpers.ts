@@ -1,6 +1,6 @@
 import { Logger } from "@nestjs/common";
 
-const SIMPLE_EMAIL_PATTERN = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+const SIMPLE_EMAIL_PATTERN = /^[^\s@<>]+@[^\s@<>.]+(?:\.[^\s@<>.]+)+$/;
 const SYNTHETIC_INBOUND_DOMAIN = "@inbound.bskmt.com";
 
 export function redactBirdSecrets(text: string): string {
@@ -16,6 +16,26 @@ export function isValidEmailRecipient(email?: string | null): boolean {
     return false;
   }
   return SIMPLE_EMAIL_PATTERN.test(trimmed);
+}
+
+export function stripHtmlTags(html: string, replacement = ""): string {
+  let result = "";
+  let cursor = 0;
+  while (cursor < html.length) {
+    const open = html.indexOf("<", cursor);
+    if (open === -1) {
+      result += html.slice(cursor);
+      break;
+    }
+    const close = html.indexOf(">", open + 1);
+    if (close === -1) {
+      result += html.slice(cursor);
+      break;
+    }
+    result += html.slice(cursor, open) + replacement;
+    cursor = close + 1;
+  }
+  return result;
 }
 
 export function isSyntheticInboundEmail(email?: string | null): boolean {

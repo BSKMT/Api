@@ -50,7 +50,7 @@ function hasSensitiveOperationalData(
   return Boolean(
     op.scope === "admin" &&
     op.data &&
-    Object.prototype.hasOwnProperty.call(op.data, "saludArphaBasica"),
+    Object.hasOwn(op.data, "saludArphaBasica"),
   );
 }
 

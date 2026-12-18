@@ -4,13 +4,20 @@ import type { BranchDocument } from "./schemas/branch.schema";
 import type { AlegraItem } from "../alegra/alegra.interfaces";
 
 export function slugifyBranchName(input: string): string {
-  return input
+  const slug = input
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 80);
+    .replace(/[^a-z0-9]+/g, "-");
+  let start = 0;
+  while (start < slug.length && slug[start] === "-") {
+    start += 1;
+  }
+  let end = slug.length;
+  while (end > start && slug[end - 1] === "-") {
+    end -= 1;
+  }
+  return slug.slice(start, end).slice(0, 80);
 }
 
 export function buildAlegraReference(

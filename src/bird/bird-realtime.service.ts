@@ -6,6 +6,7 @@ import {
 } from "./bird.service";
 import type { BirdWebhookEvent } from "./bird-realtime.interfaces";
 import { sanitizeForLog } from "../common/utils/log-redact.util";
+import { stripHtmlTags } from "./bird-email.helpers";
 
 /**
  * BirdRealtimeService — Server-side publishing, member events, and
@@ -284,8 +285,7 @@ export class BirdRealtimeService {
           : "";
       if (text) return text.slice(0, 4000);
       if (typeof bodyRes?.html === "string" && bodyRes.html.trim()) {
-        return bodyRes.html
-          .replace(/<[^>]+>/g, " ")
+        return stripHtmlTags(bodyRes.html, " ")
           .replace(/\s+/g, " ")
           .trim()
           .slice(0, 4000);

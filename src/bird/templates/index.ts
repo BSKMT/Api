@@ -14,6 +14,7 @@ import {
   type ContactInternalEmailProps,
 } from "./contact-internal";
 import { TicketNotificationEmail } from "./ticket-notification";
+import { stripHtmlTags } from "../bird-email.helpers";
 
 export { EmailLayout, type EmailLayoutProps } from "./email-layout";
 export {
@@ -39,22 +40,78 @@ export interface RenderedEmailResult {
   text: string;
 }
 
+function extractHref(attrs: string): string | null {
+  const lower = attrs.toLowerCase();
+  let pos = 0;
+  while (pos < lower.length) {
+    const idx = lower.indexOf("href=", pos);
+    if (idx === -1) return null;
+    const prev = idx > 0 ? lower[idx - 1] : " ";
+    if (/\s/.test(prev)) {
+      const quote = attrs[idx + 5];
+      if (quote === '"' || quote === "'") {
+        const end = attrs.indexOf(quote, idx + 6);
+        if (end !== -1) return attrs.slice(idx + 6, end);
+      }
+    }
+    pos = idx + 5;
+  }
+  return null;
+}
+
+function replaceAnchorTags(html: string): string {
+  const lower = html.toLowerCase();
+  let result = "";
+  let cursor = 0;
+  while (cursor < html.length) {
+    const open = lower.indexOf("<a", cursor);
+    if (open === -1) {
+      result += html.slice(cursor);
+      break;
+    }
+    const afterTag = open + 2;
+    if (afterTag >= html.length || !/\s/.test(html[afterTag])) {
+      result += html.slice(cursor, afterTag);
+      cursor = afterTag;
+      continue;
+    }
+    const tagEnd = html.indexOf(">", afterTag);
+    if (tagEnd === -1) {
+      result += html.slice(cursor);
+      break;
+    }
+    const close = lower.indexOf("</a>", tagEnd + 1);
+    if (close === -1) {
+      result += html.slice(cursor);
+      break;
+    }
+    const attrs = html.slice(afterTag, tagEnd);
+    const href = extractHref(attrs);
+    if (href === null) {
+      result += html.slice(cursor, close + 4);
+    } else {
+      const label = html.slice(tagEnd + 1, close);
+      result += `${html.slice(cursor, open)}${label} (${href})`;
+    }
+    cursor = close + 4;
+  }
+  return result;
+}
+
 /**
  * Convierte un marcado HTML en una versión de texto plano legible para
  * clientes de correo que no soportan HTML o para accesibilidad.
  */
 function htmlToPlainText(html: string): string {
-  return html
-    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
-    .replace(/<head[^>]*>[\s\S]*?<\/head>/gi, "")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>/gi, "\n\n")
-    .replace(/<\/h[1-6]>/gi, "\n\n")
-    .replace(
-      /<a\s+[^>]*href=["']([^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi,
-      "$2 ($1)",
-    )
-    .replace(/<[^>]+>/g, "")
+  const withLinks = replaceAnchorTags(
+    html
+      .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
+      .replace(/<head[^>]*>[\s\S]*?<\/head>/gi, "")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<\/p>/gi, "\n\n")
+      .replace(/<\/h[1-6]>/gi, "\n\n"),
+  );
+  return stripHtmlTags(withLinks)
     .replaceAll("&nbsp;", " ")
     .replaceAll("&bull;", "•")
     .replaceAll("&copy;", "©")

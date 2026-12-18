@@ -68,15 +68,23 @@ export function getAlegraTimeoutMs(
   );
 }
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === "/") {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
 export function getAlegraBaseUrl(
   configService: ConfigService<EnvironmentConfig>,
 ): string {
-  const raw = (
-    configService.get<string>("ALEGRA_API_URL", { infer: true }) ??
-    ALEGRA_DEFAULT_API_URL
-  )
-    .trim()
-    .replace(/\/+$/, "");
+  const raw = stripTrailingSlashes(
+    (
+      configService.get<string>("ALEGRA_API_URL", { infer: true }) ??
+      ALEGRA_DEFAULT_API_URL
+    ).trim(),
+  );
 
   const isProd =
     configService.get<string>("NODE_ENV", { infer: true }) === "production";
@@ -91,14 +99,14 @@ export function getAlegraBaseUrl(
       if (parsed.protocol !== "https:" || !ALEGRA_ALLOWED_API_HOSTS.has(host)) {
         return ALEGRA_DEFAULT_API_URL;
       }
-      return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
+      return stripTrailingSlashes(`${parsed.origin}${parsed.pathname}`);
     }
     const isAllowedDev =
       parsed.protocol === "https:" ||
       (parsed.protocol === "http:" &&
         (host === "localhost" || host === "127.0.0.1"));
     return isAllowedDev
-      ? `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "")
+      ? stripTrailingSlashes(`${parsed.origin}${parsed.pathname}`)
       : ALEGRA_DEFAULT_API_URL;
   } catch {
     return ALEGRA_DEFAULT_API_URL;

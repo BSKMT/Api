@@ -9,7 +9,7 @@ import type {
 } from "../bird/bird.service";
 
 const E164_PATTERN = /^\+[1-9]\d{5,14}$/;
-const EMAIL_PATTERN = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+const EMAIL_PATTERN = /^[^\s@<>]+@[^\s@<>.]+(?:\.[^\s@<>.]+)+$/;
 const OTP_CODE_PATTERN = /^\d{4,10}$/;
 const ALLOWED_VERIFY_CHANNELS = new Set(["whatsapp", "sms", "email", "voice"]);
 
