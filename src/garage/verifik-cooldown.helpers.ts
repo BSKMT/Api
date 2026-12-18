@@ -1,4 +1,10 @@
 import type { GarageMotorcycle } from "./schemas/garage-motorcycle.schema";
+import type {
+  VerifikFinesRecord,
+  VerifikFullDiagnosticRecord,
+  VerifikSinisterRecord,
+  VerifikTaxesRecord,
+} from "../verifik/verifik.interfaces";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -16,20 +22,49 @@ export interface VerifikCooldownDecision {
   message: string;
 }
 
+function parseValidDate(value: Date | string | null | undefined): Date | null {
+  if (!value) return null;
+  const parsed = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+/**
+ * Returns the most recent valid timestamp between the persisted motorcycle field
+ * and any external per-(user, plate) KV cooldown record, defeating plate-swap resets.
+ */
+export function pickLatestCooldownDate(
+  primary: Date | string | null | undefined,
+  secondary?: Date | string | null,
+): Date | null {
+  const a = parseValidDate(primary);
+  const b = parseValidDate(secondary);
+  if (a && b) return a.getTime() >= b.getTime() ? a : b;
+  return a ?? b;
+}
+
 function daysUntilDate(
   date: Date | string | null | undefined,
   nowMs: number,
 ): number | null {
-  if (!date) return null;
-  const ms = new Date(date).getTime();
-  if (Number.isNaN(ms)) return null;
-  return Math.ceil((ms - nowMs) / DAY_MS);
+  const parsed = parseValidDate(date);
+  if (!parsed) return null;
+  return Math.ceil((parsed.getTime() - nowMs) / DAY_MS);
 }
 
+/**
+ * Renewal bypass is ONLY honored for RUNT-verified dates (`isRuntVerified === true`).
+ * Manual PATCH edits clear `isRuntVerified`, preventing users from forging near-expiry
+ * dates to bypass the 30-day Verifik credit cooldown.
+ */
 function isDocumentDueForRenewal(
-  moto: Pick<GarageMotorcycle, "soatExpiryDate" | "rtmExpiryDate">,
+  moto: Pick<GarageMotorcycle, "soatExpiryDate" | "rtmExpiryDate"> & {
+    isRuntVerified?: boolean;
+  },
   nowMs: number,
 ): boolean {
+  if (moto.isRuntVerified !== true) {
+    return false;
+  }
   const soatDays = daysUntilDate(moto.soatExpiryDate, nowMs);
   const rtmDays = daysUntilDate(moto.rtmExpiryDate, nowMs);
   const soatDue =
@@ -40,25 +75,28 @@ function isDocumentDueForRenewal(
 }
 
 /**
- * Evaluates whether a paid full Verifik diagnostic sync (`POST /garage/motorcycles/:id/sync`)
- * should hit Verifik APIs or return the MongoDB cached snapshot at $0 cost.
+ * Evaluates whether a paid full Verifik diagnostic sync (`POST /garage/motorcycles/:id/sync`
+ * or `GET /garage/motorcycles/:id/diagnostic`) should hit Verifik APIs or return the
+ * MongoDB cached snapshot at $0 cost.
  *
  * Rules:
- * - First sync (never synced) -> allowed.
- * - SOAT or RTM expired or expiring within 15 days -> allowed (renewal bypass, 24h anti-spam floor).
+ * - First sync (never synced, including per-plate KV check) -> allowed.
+ * - RUNT-verified SOAT or RTM expired or expiring within 15 days -> allowed (renewal bypass, 24h anti-spam floor).
  * - Otherwise -> 30-day cooldown protects Verifik credit budget.
  */
 export function evaluateFullVerifikCooldown(
   moto: Pick<
     GarageMotorcycle,
     "fullDiagnosticLastSyncedAt" | "soatExpiryDate" | "rtmExpiryDate"
-  >,
+  > & { isRuntVerified?: boolean },
   nowMs = Date.now(),
+  externalLastSyncedAt?: Date | string | null,
 ): VerifikCooldownDecision {
-  const lastSync = moto.fullDiagnosticLastSyncedAt
-    ? new Date(moto.fullDiagnosticLastSyncedAt)
-    : null;
-  if (!lastSync || Number.isNaN(lastSync.getTime())) {
+  const lastSync = pickLatestCooldownDate(
+    moto.fullDiagnosticLastSyncedAt,
+    externalLastSyncedAt,
+  );
+  if (!lastSync) {
     return {
       allowed: true,
       servedFromCache: false,
@@ -117,23 +155,21 @@ export function evaluateFullVerifikCooldown(
 export function evaluateSimitCooldown(
   moto: Pick<GarageMotorcycle, "finesLastCheckedAt" | "finesStatus">,
   nowMs = Date.now(),
+  externalLastCheckedAt?: Date | string | null,
 ): VerifikCooldownDecision {
-  const lastCheck = moto.finesLastCheckedAt
-    ? new Date(moto.finesLastCheckedAt)
-    : null;
-  if (
-    !lastCheck ||
-    Number.isNaN(lastCheck.getTime()) ||
-    moto.finesStatus === "DESCONOCIDO"
-  ) {
+  const externalDate = parseValidDate(externalLastCheckedAt);
+  const lastCheck = pickLatestCooldownDate(
+    moto.finesLastCheckedAt,
+    externalDate,
+  );
+  const hasKnownStatus =
+    moto.finesStatus !== "DESCONOCIDO" || Boolean(externalDate);
+  if (!lastCheck || !hasKnownStatus) {
     return {
       allowed: true,
       servedFromCache: false,
       bypassedForRenewal: false,
-      lastSyncedAt:
-        lastCheck && !Number.isNaN(lastCheck.getTime())
-          ? lastCheck.toISOString()
-          : null,
+      lastSyncedAt: lastCheck ? lastCheck.toISOString() : null,
       nextAllowedAt: null,
       remainingDays: 0,
       message: "Consulta SIMIT habilitada.",
@@ -173,5 +209,141 @@ export function evaluateSimitCooldown(
     nextAllowedAt,
     remainingDays,
     message: `Mostrando resultado SIMIT verificado ${agoLabel}. Próxima consulta disponible en ${remainingDays} día(s).`,
+  };
+}
+
+/**
+ * Builds a $0-cost `VerifikFullDiagnosticRecord` directly from MongoDB persisted
+ * motorcycle fields when `GET /garage/motorcycles/:id/diagnostic` hits the 30-day
+ * Verifik cooldown (prevents bypassing the cooldown via the diagnostic endpoint).
+ */
+export function buildCachedFullDiagnosticFromMoto(
+  moto: Pick<
+    GarageMotorcycle,
+    | "plate"
+    | "brand"
+    | "modelLine"
+    | "year"
+    | "displacementCc"
+    | "color"
+    | "vinOrEngineNumber"
+    | "isRuntVerified"
+    | "soatExpiryDate"
+    | "insuranceCompany"
+    | "policyNumber"
+    | "runtSoatStatus"
+    | "rtmExpiryDate"
+    | "runtCdaName"
+    | "runtRtmStatus"
+    | "finesCount"
+    | "finesTotalAmount"
+    | "finesStatus"
+    | "finesLastCheckedAt"
+    | "finesDetails"
+    | "taxesStatus"
+    | "taxesPendingYears"
+    | "fasecoldaCode"
+    | "fasecoldaValue"
+    | "sibgaValuation"
+    | "valuationDetails"
+    | "sinisterCount"
+    | "sinisterStatus"
+    | "sinisterDetails"
+    | "picoYPlacaCity"
+    | "fullDiagnosticLastSyncedAt"
+  >,
+  cooldown: VerifikCooldownDecision,
+): VerifikFullDiagnosticRecord {
+  const syncedAt =
+    cooldown.lastSyncedAt ??
+    (moto.fullDiagnosticLastSyncedAt
+      ? new Date(moto.fullDiagnosticLastSyncedAt).toISOString()
+      : new Date().toISOString());
+  const finesStatus = (moto.finesStatus ??
+    "DESCONOCIDO") as VerifikFinesRecord["status"];
+  const taxesStatus = (moto.taxesStatus ??
+    "DESCONOCIDO") as VerifikTaxesRecord["status"];
+  const sinisterStatus = (moto.sinisterStatus ??
+    "DESCONOCIDO") as VerifikSinisterRecord["status"];
+
+  return {
+    vehicle: {
+      plate: moto.plate,
+      brand: moto.brand,
+      modelLine: moto.modelLine,
+      year: moto.year,
+      displacementCc: moto.displacementCc,
+      color: moto.color,
+      serviceType: null,
+      classType: null,
+      engineNumber: null,
+      vinOrChassis: moto.vinOrEngineNumber ?? null,
+      soat: moto.soatExpiryDate
+        ? {
+            expiryDate: new Date(moto.soatExpiryDate).toISOString(),
+            startDate: null,
+            insuranceCompany: moto.insuranceCompany ?? null,
+            policyNumber: moto.policyNumber ?? null,
+            status: moto.runtSoatStatus ?? null,
+          }
+        : null,
+      rtm: moto.rtmExpiryDate
+        ? {
+            expiryDate: new Date(moto.rtmExpiryDate).toISOString(),
+            certificateNumber: null,
+            expeditionDate: null,
+            cdaName: moto.runtCdaName ?? null,
+            status: moto.runtRtmStatus ?? null,
+          }
+        : null,
+      verifikId: null,
+    },
+    fines: {
+      hasFines: (moto.finesCount ?? 0) > 0,
+      totalFines: moto.finesCount ?? 0,
+      totalAmount: moto.finesTotalAmount ?? 0,
+      fines: (moto.finesDetails ??
+        []) as unknown as VerifikFinesRecord["fines"],
+      lastCheckedAt: moto.finesLastCheckedAt
+        ? new Date(moto.finesLastCheckedAt).toISOString()
+        : syncedAt,
+      status: finesStatus,
+    },
+    taxes: {
+      plate: moto.plate,
+      pendingYears: moto.taxesPendingYears ?? [],
+      totalAmount: 0,
+      status: taxesStatus,
+    },
+    valuation: {
+      plate: moto.plate,
+      fasecoldaCode: moto.fasecoldaCode ?? null,
+      fasecoldaValue: moto.fasecoldaValue ?? null,
+      sibgaValuation: moto.sibgaValuation ?? null,
+      currency: "COP",
+      status:
+        moto.fasecoldaValue || moto.sibgaValuation
+          ? "VERIFICADO"
+          : "DESCONOCIDO",
+      details: moto.valuationDetails ?? null,
+    },
+    sinister: {
+      plate: moto.plate,
+      hasSinister: (moto.sinisterCount ?? 0) > 0,
+      sinisterCount: moto.sinisterCount ?? 0,
+      records: moto.sinisterDetails ?? [],
+      status: sinisterStatus,
+    },
+    picoYPlaca: {
+      plate: moto.plate,
+      hasRestrictionToday: false,
+      city: moto.picoYPlacaCity || "Bogotá",
+      message: cooldown.message,
+    },
+    syncedAt,
+    source: "VERIFIK_OFFICIAL",
+    ownershipVerified: Boolean(moto.isRuntVerified),
+    runtUnavailable: false,
+    runtMessage: cooldown.message,
   };
 }

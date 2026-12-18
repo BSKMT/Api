@@ -1,6 +1,10 @@
 import { Global, Module } from "@nestjs/common";
 import { MongooseModule } from "@nestjs/mongoose";
 import { User, UserSchema } from "../users/schemas/user.schema";
+import {
+  ConvoyGroup,
+  ConvoyGroupSchema,
+} from "../telemetry/schemas/convoy-group.schema";
 import { BirdService } from "./bird.service";
 import { BirdEmailService } from "./bird-email.service";
 import { BirdSmsService } from "./bird-sms.service";
@@ -27,7 +31,10 @@ import { BirdContactService } from "./bird-contact.service";
 @Global()
 @Module({
   imports: [
-    MongooseModule.forFeature([{ name: User.name, schema: UserSchema }]),
+    MongooseModule.forFeature([
+      { name: User.name, schema: UserSchema },
+      { name: ConvoyGroup.name, schema: ConvoyGroupSchema },
+    ]),
   ],
   controllers: [BirdRealtimeController],
   providers: [

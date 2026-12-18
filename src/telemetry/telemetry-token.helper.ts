@@ -6,10 +6,24 @@ export interface ConvoyEdgeTokenPayload {
   name: string;
   role: "leader" | "sweeper" | "rider";
   moto: string;
+  anon?: boolean;
+  iat: number;
   exp: number;
 }
 
-const DEFAULT_TOKEN_TTL_SECONDS = 60 * 60; // 1 hour (re-mintable while riding)
+/** SEC-04: 15-minute short-lived convoy token (re-mintable while riding). */
+export const DEFAULT_CONVOY_TOKEN_TTL_SECONDS = 15 * 60;
+export const MAX_CONVOY_TOKEN_TTL_SECONDS = 30 * 60;
+const MIN_CONVOY_SECRET_LENGTH = 32;
+const CONVOY_TOKEN_KEY_DOMAIN = "bskmt:convoy-ws-token:v1";
+
+function deriveConvoySigningKey(secret: string): Buffer {
+  const trimmed = secret.trim();
+  if (trimmed.length < MIN_CONVOY_SECRET_LENGTH) {
+    throw new Error("INTERNAL_EDGE_SECRET must be at least 32 characters");
+  }
+  return createHmac("sha256", trimmed).update(CONVOY_TOKEN_KEY_DOMAIN).digest();
+}
 
 function base64UrlEncode(input: string): string {
   return Buffer.from(input, "utf8").toString("base64url");
@@ -20,15 +34,21 @@ function base64UrlDecode(input: string): string {
 }
 
 /**
- * Mints an HMAC-SHA256 signed compact token (`<base64url(payload)>.<hexSig>`)
+ * Mints a domain-separated HMAC-SHA256 signed compact token (`<base64url(payload)>.<hexSig>`)
  * verified at Cloudflare Edge (`edge.bskmt.com/convoy/:code/ws`) by `ConvoyRoomDO`.
  */
 export function signConvoyEdgeToken(
-  payload: Omit<ConvoyEdgeTokenPayload, "exp">,
+  payload: Omit<ConvoyEdgeTokenPayload, "exp" | "iat">,
   secret: string,
-  ttlSeconds = DEFAULT_TOKEN_TTL_SECONDS,
+  ttlSeconds = DEFAULT_CONVOY_TOKEN_TTL_SECONDS,
 ): { token: string; expiresAt: number } {
-  const expiresAt = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const boundedTtl = Math.min(
+    Math.max(60, Math.floor(ttlSeconds)),
+    MAX_CONVOY_TOKEN_TTL_SECONDS,
+  );
+  const signingKey = deriveConvoySigningKey(secret);
+  const issuedAt = Math.floor(Date.now() / 1000);
+  const expiresAt = issuedAt + boundedTtl;
   const fullPayload: ConvoyEdgeTokenPayload = {
     ...payload,
     code: payload.code.toUpperCase().trim(),
@@ -42,10 +62,14 @@ export function signConvoyEdgeToken(
         .replace(/[\r\n\t]+/g, " ")
         .trim()
         .slice(0, 80) || "Motocicleta BSK",
+    anon: Boolean(payload.anon),
+    iat: issuedAt,
     exp: expiresAt,
   };
   const encodedPayload = base64UrlEncode(JSON.stringify(fullPayload));
-  const sig = createHmac("sha256", secret).update(encodedPayload).digest("hex");
+  const sig = createHmac("sha256", signingKey)
+    .update(encodedPayload)
+    .digest("hex");
   return {
     token: `${encodedPayload}.${sig}`,
     expiresAt: expiresAt * 1000,
@@ -56,13 +80,18 @@ export function verifyConvoyEdgeToken(
   token: string,
   secret: string,
   nowSec = Math.floor(Date.now() / 1000),
+  expectedCode?: string,
 ): ConvoyEdgeTokenPayload | null {
+  const trimmedSecret = secret.trim();
+  if (trimmedSecret.length < MIN_CONVOY_SECRET_LENGTH) return null;
+
   const parts = token.split(".");
   if (parts.length !== 2) return null;
   const [encodedPayload, providedSig] = parts;
   if (!encodedPayload || !/^[0-9a-f]{64}$/i.test(providedSig)) return null;
 
-  const expectedSig = createHmac("sha256", secret)
+  const signingKey = deriveConvoySigningKey(trimmedSecret);
+  const expectedSig = createHmac("sha256", signingKey)
     .update(encodedPayload)
     .digest("hex");
 
@@ -80,8 +109,17 @@ export function verifyConvoyEdgeToken(
       !parsed ||
       typeof parsed.code !== "string" ||
       typeof parsed.uid !== "string" ||
+      !parsed.uid.trim() ||
       typeof parsed.exp !== "number" ||
-      parsed.exp < nowSec
+      !Number.isFinite(parsed.exp) ||
+      parsed.exp < nowSec ||
+      parsed.exp > nowSec + MAX_CONVOY_TOKEN_TTL_SECONDS
+    ) {
+      return null;
+    }
+    if (
+      expectedCode &&
+      parsed.code.toUpperCase() !== expectedCode.trim().toUpperCase()
     ) {
       return null;
     }

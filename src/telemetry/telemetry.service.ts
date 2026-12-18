@@ -1,6 +1,8 @@
 import {
   BadRequestException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
   Injectable,
   Logger,
   NotFoundException,
@@ -24,6 +26,7 @@ import {
   ConvoyGroup,
   type ConvoyGroupDocument,
   type ConvoyLivePosition,
+  type ConvoyMemberEntry,
 } from "./schemas/convoy-group.schema";
 import type {
   ConvoySosDto,
@@ -43,15 +46,95 @@ import {
   signConvoyEdgeToken,
 } from "./telemetry-token.helper";
 import { BirdRealtimeService } from "../bird/bird-realtime.service";
+import { KvCacheService } from "../kv/kv-cache.service";
 import type { EnvironmentConfig } from "../config/config.interface";
 
 const LIVE_POSITION_TTL_MS = 5 * 60 * 1000; // 5 min freshness window
+const CONVOY_INACTIVITY_TTL_MS = 24 * 60 * 60 * 1000; // 24 h inactivity expiration
+const MAX_CONVOY_MEMBERS = 120;
+const MAX_TRIPS_PER_USER = 2_000;
+const MAX_PLACES_PER_USER = 200;
+const MAX_ACTIVE_CONVOYS_PER_USER = 20;
+const MAX_FAILED_JOIN_ATTEMPTS = 5;
+const FAILED_JOIN_WINDOW_SEC = 300;
+const MIN_EDGE_SECRET_LENGTH = 32;
 const CONVOY_CODE_PATTERN = /^[A-Z0-9-]{4,24}$/;
+const CONVOY_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 export interface TelemetryActor {
   userId: string;
   betterAuthId: string;
   displayName: string;
+}
+
+export interface PublicConvoyMember {
+  userId: string;
+  displayName: string;
+  role: ConvoyMemberEntry["role"];
+  motorcycleName: string;
+  plate: string | null;
+  joinedAt: Date;
+  pinned: boolean;
+  isAnonymous: boolean;
+}
+
+/**
+ * SEC-06: Generates a 40-bit entropy convoy join code (`BSK-XXXX-XXXX`).
+ */
+export function generateHighEntropyConvoyCode(): string {
+  const bytes = randomBytes(8);
+  let partA = "";
+  let partB = "";
+  for (let i = 0; i < 4; i++) {
+    partA += CONVOY_CODE_ALPHABET[bytes[i] % CONVOY_CODE_ALPHABET.length];
+    partB += CONVOY_CODE_ALPHABET[bytes[i + 4] % CONVOY_CODE_ALPHABET.length];
+  }
+  return `BSK-${partA}-${partB}`;
+}
+
+/**
+ * SEC-07: Strips internal `betterAuthId` and peer-only PII (`plate`, `pinned`,
+ * and anonymous name/bike) before returning convoy members over REST.
+ */
+export function toPublicConvoyMember(
+  member: ConvoyMemberEntry,
+  viewerUserId: string,
+): PublicConvoyMember {
+  const isSelf = member.userId === viewerUserId;
+  const hideIdentity = Boolean(member.isAnonymous) && !isSelf;
+  return {
+    userId: member.userId,
+    displayName: hideIdentity ? "Piloto Anónimo" : member.displayName,
+    role: member.role,
+    motorcycleName: hideIdentity ? "Motocicleta" : member.motorcycleName,
+    plate: isSelf ? (member.plate ?? null) : null,
+    joinedAt: member.joinedAt,
+    pinned: isSelf ? Boolean(member.pinned) : false,
+    isAnonymous: Boolean(member.isAnonymous),
+  };
+}
+
+/**
+ * SEC-07: Enforces anonymous mode server-side by redacting identity, bike model,
+ * and GPS telemetry whenever `isAnonymous === true`.
+ */
+export function toPublicConvoyPosition(
+  pos: ConvoyLivePosition,
+): ConvoyLivePosition {
+  if (!pos.isAnonymous) {
+    return pos;
+  }
+  return {
+    ...pos,
+    displayName: "Piloto Anónimo",
+    motorcycleName: "Motocicleta",
+    lat: 0,
+    lng: 0,
+    speedKmh: 0,
+    bearing: 0,
+    leanAngleDeg: 0,
+    isAnonymous: true,
+  };
 }
 
 @Injectable()
@@ -67,6 +150,7 @@ export class TelemetryService {
     private readonly convoyModel: Model<ConvoyGroupDocument>,
     private readonly configService: ConfigService<EnvironmentConfig>,
     @Optional() private readonly birdRealtime?: BirdRealtimeService,
+    @Optional() private readonly kvCache?: KvCacheService,
   ) {}
 
   // ── Trips (MongoDB Atlas Local-First Sync) ──────────────────────────
@@ -80,10 +164,25 @@ export class TelemetryService {
     gamification: RiderGamificationSummary;
   }> {
     const syncedIds: string[] = [];
+    let currentTripCount = await this.tripModel.countDocuments({
+      userId,
+      deletedAt: null,
+    });
 
     for (const dto of trips) {
       const cleanClientId = dto.clientRideId.trim();
       if (!cleanClientId) continue;
+
+      const existingTrip = await this.tripModel.exists({
+        userId,
+        clientRideId: cleanClientId,
+        deletedAt: null,
+      });
+      if (!existingTrip && currentTripCount >= MAX_TRIPS_PER_USER) {
+        throw new BadRequestException(
+          `Has alcanzado el límite de ${MAX_TRIPS_PER_USER} recorridos guardados.`,
+        );
+      }
 
       const decodedCoords = dto.encodedPolyline
         ? decodePolylineToLngLat(dto.encodedPolyline, 400)
@@ -162,6 +261,9 @@ export class TelemetryService {
         { $set: updateDoc },
         { upsert: true, new: true, setDefaultsOnInsert: true },
       );
+      if (!existingTrip) {
+        currentTripCount += 1;
+      }
       syncedIds.push(cleanClientId);
     }
 
@@ -195,8 +297,11 @@ export class TelemetryService {
       filter.motorcycleId = opts.motorcycleId;
     }
 
-    const limit = Math.min(Math.max(opts?.limit ?? 200, 1), 500);
-    const projection = opts?.includePoints ? undefined : { pointsSample: 0 };
+    const limit = Math.min(Math.max(opts?.limit ?? 150, 1), 250);
+    // SEC-09: Exclude heavy arrays (`pointsSample` and `geojsonRoute`) on list queries.
+    const projection = opts?.includePoints
+      ? undefined
+      : { pointsSample: 0, geojsonRoute: 0 };
 
     return this.tripModel
       .find(filter, projection)
@@ -231,7 +336,7 @@ export class TelemetryService {
       .findOneAndUpdate(
         { userId, clientRideId: clientRideId.trim(), deletedAt: null },
         { $set: patch },
-        { new: true, projection: { pointsSample: 0 } },
+        { new: true, projection: { pointsSample: 0, geojsonRoute: 0 } },
       )
       .lean();
     if (!updated) {
@@ -260,12 +365,25 @@ export class TelemetryService {
     return this.placeModel
       .find({ userId })
       .sort({ visitCount: -1, lastVisitedAt: -1 })
-      .limit(200)
+      .limit(MAX_PLACES_PER_USER)
       .lean();
   }
 
   async upsertSavedPlace(userId: string, dto: UpsertSavedPlaceDto) {
     const cleanClientId = dto.clientId.trim();
+    const existing = await this.placeModel.exists({
+      userId,
+      clientId: cleanClientId,
+    });
+    if (!existing) {
+      const placeCount = await this.placeModel.countDocuments({ userId });
+      if (placeCount >= MAX_PLACES_PER_USER) {
+        throw new BadRequestException(
+          `Has alcanzado el límite de ${MAX_PLACES_PER_USER} lugares guardados.`,
+        );
+      }
+    }
+
     return this.placeModel
       .findOneAndUpdate(
         { userId, clientId: cleanClientId },
@@ -320,10 +438,14 @@ export class TelemetryService {
             posterUrl: 1,
           },
         )
+        .sort({ startTimeMillis: -1 })
+        .limit(MAX_TRIPS_PER_USER)
         .lean(),
       this.placeModel.countDocuments({ userId }),
       this.convoyModel
         .find({ "members.userId": userId }, { leaderUserId: 1 })
+        .sort({ lastActivityAt: -1 })
+        .limit(200)
         .lean(),
     ]);
 
@@ -341,14 +463,14 @@ export class TelemetryService {
   }
 
   async getBootstrap(userId: string) {
-    const [trips, places, gamification, convoys] = await Promise.all([
-      this.listTrips(userId, { limit: 300, includePoints: false }),
+    const [rawTrips, places, gamification, convoys] = await Promise.all([
+      this.listTrips(userId, { limit: 150, includePoints: false }),
       this.listSavedPlaces(userId),
       this.getGamification(userId),
       this.listConvoyGroups(userId),
     ]);
 
-    const roamPolylines = trips
+    const roamPolylines = rawTrips
       .filter((t) => Boolean(t.encodedPolyline))
       .map((t) => ({
         clientRideId: t.clientRideId,
@@ -358,6 +480,12 @@ export class TelemetryService {
         maxSpeedKmh: t.maxSpeedKmh,
         startTimeMillis: t.startTimeMillis,
       }));
+
+    // SEC-09: Avoid duplicating large `encodedPolyline` strings in both `trips` and `roamPolylines`.
+    const trips = rawTrips.map((t) => ({
+      ...t,
+      encodedPolyline: "",
+    }));
 
     return {
       trips,
@@ -370,20 +498,12 @@ export class TelemetryService {
 
   // ── Convoy Groups & Real-Time Intercom Signaling ────────────────────
 
-  private generateConvoyCode(): string {
-    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    const bytes = randomBytes(4);
-    let suffix = "";
-    for (let i = 0; i < 4; i++) {
-      suffix += alphabet[bytes[i] % alphabet.length];
-    }
-    return `BSK-${suffix}`;
-  }
-
   private normalizeConvoyCode(raw: string): string {
     const clean = raw.trim().toUpperCase();
     if (!CONVOY_CODE_PATTERN.test(clean)) {
-      throw new BadRequestException("Código de convoy inválido (ej. BSK-7K9P)");
+      throw new BadRequestException(
+        "Código de convoy inválido (ej. BSK-7K9P-M4R2)",
+      );
     }
     return clean;
   }
@@ -392,19 +512,106 @@ export class TelemetryService {
     positions: ConvoyLivePosition[],
     nowMs = Date.now(),
   ): ConvoyLivePosition[] {
-    return (positions ?? []).filter(
-      (p) => nowMs - new Date(p.updatedAt).getTime() <= LIVE_POSITION_TTL_MS,
+    return (positions ?? [])
+      .filter(
+        (p) => nowMs - new Date(p.updatedAt).getTime() <= LIVE_POSITION_TTL_MS,
+      )
+      .map(toPublicConvoyPosition);
+  }
+
+  private isGroupExpired(
+    lastActivityAt: Date | null | undefined,
+    nowMs: number,
+  ): boolean {
+    if (!lastActivityAt) return false;
+    return (
+      nowMs - new Date(lastActivityAt).getTime() > CONVOY_INACTIVITY_TTL_MS
     );
   }
 
+  private async enforceFailedJoinBackoff(userId: string): Promise<void> {
+    if (!this.kvCache?.isAvailable()) return;
+    const key = `convoy:join_fail:${userId}`;
+    const state = await this.kvCache
+      .get<{ count?: number }>(key, true)
+      .catch(() => null);
+    if ((state?.count ?? 0) >= MAX_FAILED_JOIN_ATTEMPTS) {
+      throw new HttpException(
+        "Demasiados intentos fallidos de unión a caravanas. Intenta nuevamente en unos minutos.",
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+  }
+
+  private async recordFailedJoinAttempt(userId: string): Promise<void> {
+    if (!this.kvCache?.isAvailable()) return;
+    const key = `convoy:join_fail:${userId}`;
+    const state = await this.kvCache
+      .get<{ count?: number }>(key, true)
+      .catch(() => null);
+    const nextCount = (state?.count ?? 0) + 1;
+    await this.kvCache
+      .set(key, { count: nextCount }, FAILED_JOIN_WINDOW_SEC, true)
+      .catch(() => {});
+  }
+
+  private resolveInternalEdgeSecret(): string {
+    const edgeSecret =
+      this.configService
+        .get<string>("INTERNAL_EDGE_SECRET", { infer: true })
+        ?.trim() ?? "";
+    if (edgeSecret.length < MIN_EDGE_SECRET_LENGTH) {
+      throw new BadRequestException(
+        "Secreto de firma Edge no configurado correctamente en el servidor",
+      );
+    }
+    return edgeSecret;
+  }
+
+  private async evictRiderFromEdge(
+    code: string,
+    userId: string,
+  ): Promise<void> {
+    const edgeSecret =
+      this.configService
+        .get<string>("INTERNAL_EDGE_SECRET", { infer: true })
+        ?.trim() ?? "";
+    if (edgeSecret.length < MIN_EDGE_SECRET_LENGTH) return;
+    try {
+      const res = await fetch(
+        `https://edge.bskmt.com/convoy/${encodeURIComponent(code)}/evict`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-edge-secret": edgeSecret,
+          },
+          body: JSON.stringify({ userId }),
+          redirect: "manual",
+          signal: AbortSignal.timeout(3000),
+        },
+      );
+      await res.body?.cancel().catch(() => {});
+    } catch (err: unknown) {
+      this.logger.warn(
+        `Edge convoy eviction failed (best-effort) for code=${code}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   async listConvoyGroups(userId: string) {
+    const nowMs = Date.now();
+    const minActiveDate = new Date(nowMs - CONVOY_INACTIVITY_TTL_MS);
     const groups = await this.convoyModel
-      .find({ "members.userId": userId, isActive: true })
+      .find({
+        "members.userId": userId,
+        isActive: true,
+        lastActivityAt: { $gte: minActiveDate },
+      })
       .sort({ lastActivityAt: -1 })
       .limit(50)
       .lean();
 
-    const nowMs = Date.now();
     return groups.map((g) => {
       const myMember = g.members.find((m) => m.userId === userId);
       const freshPositions = this.filterFreshPositions(g.livePositions, nowMs);
@@ -418,7 +625,7 @@ export class TelemetryService {
         isPinned: myMember?.pinned ?? false,
         memberCount: g.members.length,
         activeRidersCount: freshPositions.length,
-        members: g.members,
+        members: g.members.map((m) => toPublicConvoyMember(m, userId)),
         livePositions: freshPositions,
         lastActivityAt: g.lastActivityAt,
       };
@@ -426,11 +633,21 @@ export class TelemetryService {
   }
 
   async createConvoyGroup(actor: TelemetryActor, dto: CreateConvoyGroupDto) {
-    let code = this.generateConvoyCode();
+    const activeOwnedCount = await this.convoyModel.countDocuments({
+      leaderUserId: actor.userId,
+      isActive: true,
+    });
+    if (activeOwnedCount >= MAX_ACTIVE_CONVOYS_PER_USER) {
+      throw new BadRequestException(
+        `Has alcanzado el máximo de ${MAX_ACTIVE_CONVOYS_PER_USER} caravanas activas.`,
+      );
+    }
+
+    let code = generateHighEntropyConvoyCode();
     for (let attempt = 0; attempt < 5; attempt++) {
       const exists = await this.convoyModel.exists({ code });
       if (!exists) break;
-      code = this.generateConvoyCode();
+      code = generateHighEntropyConvoyCode();
     }
 
     const now = new Date();
@@ -452,7 +669,7 @@ export class TelemetryService {
           plate: dto.plate?.trim().toUpperCase() || null,
           joinedAt: now,
           pinned: true,
-          isAnonymous: false,
+          isAnonymous: Boolean(dto.isAnonymous),
         },
       ],
       livePositions: [],
@@ -467,16 +684,25 @@ export class TelemetryService {
       isLeader: true,
       isPinned: true,
       memberCount: 1,
-      members: created.members,
+      members: created.members.map((m) =>
+        toPublicConvoyMember(m, actor.userId),
+      ),
       livePositions: [],
       realtimeChannel: `presence-convoy-${created.code}`,
     };
   }
 
   async joinConvoyGroup(actor: TelemetryActor, dto: JoinConvoyGroupDto) {
+    await this.enforceFailedJoinBackoff(actor.userId);
     const code = this.normalizeConvoyCode(dto.code);
     const group = await this.convoyModel.findOne({ code, isActive: true });
-    if (!group) {
+    const nowMs = Date.now();
+    if (!group || this.isGroupExpired(group.lastActivityAt, nowMs)) {
+      if (group) {
+        group.isActive = false;
+        await group.save();
+      }
+      await this.recordFailedJoinAttempt(actor.userId);
       throw new NotFoundException(
         `No se encontró una caravana activa con el código ${code}`,
       );
@@ -484,6 +710,11 @@ export class TelemetryService {
 
     const existing = group.members.find((m) => m.userId === actor.userId);
     if (!existing) {
+      if (group.members.length >= MAX_CONVOY_MEMBERS) {
+        throw new BadRequestException(
+          `Esta caravana alcanzó el límite máximo de ${MAX_CONVOY_MEMBERS} pilotos.`,
+        );
+      }
       group.members.push({
         userId: actor.userId,
         betterAuthId: actor.betterAuthId,
@@ -491,25 +722,36 @@ export class TelemetryService {
         role: "rider",
         motorcycleName: dto.motorcycleName?.trim() || "Motocicleta BSK",
         plate: dto.plate?.trim().toUpperCase() || null,
-        joinedAt: new Date(),
+        joinedAt: new Date(nowMs),
         pinned: false,
-        isAnonymous: false,
+        isAnonymous: Boolean(dto.isAnonymous),
       });
+    } else if (dto.isAnonymous !== undefined) {
+      existing.isAnonymous = Boolean(dto.isAnonymous);
+      group.markModified("members");
     }
-    group.lastActivityAt = new Date();
+    group.lastActivityAt = new Date(nowMs);
     await group.save();
 
+    const isAnonymous = existing
+      ? Boolean(existing.isAnonymous)
+      : Boolean(dto.isAnonymous);
     void this.birdRealtime?.publishToChannel(
       `presence-convoy-${code}`,
       "rider.joined",
       {
         userId: actor.userId,
-        displayName: actor.displayName,
-        motorcycleName: dto.motorcycleName?.trim() || "Motocicleta BSK",
+        displayName: isAnonymous ? "Piloto Anónimo" : actor.displayName,
+        motorcycleName: isAnonymous
+          ? "Motocicleta"
+          : dto.motorcycleName?.trim() || "Motocicleta BSK",
       },
     );
 
-    const freshPositions = this.filterFreshPositions(group.livePositions);
+    const freshPositions = this.filterFreshPositions(
+      group.livePositions,
+      nowMs,
+    );
     return {
       code: group.code,
       name: group.name,
@@ -519,7 +761,7 @@ export class TelemetryService {
       isLeader: group.leaderUserId === actor.userId,
       isPinned: existing?.pinned ?? false,
       memberCount: group.members.length,
-      members: group.members,
+      members: group.members.map((m) => toPublicConvoyMember(m, actor.userId)),
       livePositions: freshPositions,
       realtimeChannel: `presence-convoy-${group.code}`,
     };
@@ -527,7 +769,12 @@ export class TelemetryService {
 
   async leaveConvoyGroup(userId: string, rawCode: string) {
     const code = this.normalizeConvoyCode(rawCode);
-    const group = await this.convoyModel.findOne({ code });
+    // SEC-06: Only active members can leave, mutate lastActivityAt, or trigger rider.left broadcasts.
+    const group = await this.convoyModel.findOne({
+      code,
+      isActive: true,
+      "members.userId": userId,
+    });
     if (!group) return { left: true };
 
     group.members = group.members.filter((m) => m.userId !== userId);
@@ -548,6 +795,7 @@ export class TelemetryService {
       "rider.left",
       { userId },
     );
+    void this.evictRiderFromEdge(code, userId);
     return { left: true };
   }
 
@@ -584,10 +832,16 @@ export class TelemetryService {
     }
 
     const member = group.members.find((m) => m.userId === actor.userId)!;
+    const isAnonymous = Boolean(dto.isAnonymous);
+    if (member.isAnonymous !== isAnonymous) {
+      member.isAnonymous = isAnonymous;
+      group.markModified("members");
+    }
+
     const now = new Date();
-    const posEntry: ConvoyLivePosition = {
+    const posEntry = toPublicConvoyPosition({
       userId: actor.userId,
-      displayName: dto.isAnonymous ? "Piloto Anónimo" : member.displayName,
+      displayName: member.displayName,
       role: member.role,
       motorcycleName: member.motorcycleName,
       lat: dto.lat,
@@ -597,9 +851,9 @@ export class TelemetryService {
       leanAngleDeg: dto.leanAngleDeg ?? 0,
       isTalking: Boolean(dto.isTalking),
       isSos: false,
-      isAnonymous: Boolean(dto.isAnonymous),
+      isAnonymous,
       updatedAt: now,
-    };
+    });
 
     const freshOthers = this.filterFreshPositions(
       group.livePositions.filter((p) => p.userId !== actor.userId),
@@ -618,7 +872,7 @@ export class TelemetryService {
 
     return {
       code,
-      livePositions: group.livePositions,
+      livePositions: group.livePositions.map(toPublicConvoyPosition),
       memberCount: group.members.length,
     };
   }
@@ -640,11 +894,17 @@ export class TelemetryService {
 
     const member = group.members.find((m) => m.userId === actor.userId)!;
     const now = new Date();
+    const displayName = member.isAnonymous
+      ? "Piloto Anónimo"
+      : member.displayName;
+    const motorcycleName = member.isAnonymous
+      ? "Motocicleta"
+      : member.motorcycleName;
     const sosPayload = {
       code,
       userId: actor.userId,
-      displayName: member.displayName,
-      motorcycleName: member.motorcycleName,
+      displayName,
+      motorcycleName,
       lat: dto.lat,
       lng: dto.lng,
       message:
@@ -662,9 +922,9 @@ export class TelemetryService {
       ...freshOthers,
       {
         userId: actor.userId,
-        displayName: member.displayName,
+        displayName,
         role: member.role,
-        motorcycleName: member.motorcycleName,
+        motorcycleName,
         lat: dto.lat,
         lng: dto.lng,
         speedKmh: 0,
@@ -697,22 +957,15 @@ export class TelemetryService {
     const group = await this.convoyModel
       .findOne({ code, isActive: true, "members.userId": actor.userId })
       .lean();
-    if (!group) {
+    if (!group || this.isGroupExpired(group.lastActivityAt, Date.now())) {
       throw new ForbiddenException(
-        "Debes unirte al convoy antes de conectar al intercomunicador",
+        "Debes unirte a un convoy activo antes de conectar al intercomunicador",
       );
     }
 
     const member = group.members.find((m) => m.userId === actor.userId)!;
-    const edgeSecret =
-      this.configService.get<string>("INTERNAL_EDGE_SECRET", { infer: true }) ||
-      this.configService.get<string>("BETTER_AUTH_SECRET", { infer: true }) ||
-      "";
-    if (!edgeSecret) {
-      throw new BadRequestException(
-        "Secreto de firma Edge no configurado en el servidor",
-      );
-    }
+    // SEC-11: Strictly use dedicated INTERNAL_EDGE_SECRET (never fall back to BETTER_AUTH_SECRET).
+    const edgeSecret = this.resolveInternalEdgeSecret();
 
     const { token, expiresAt } = signConvoyEdgeToken(
       {
@@ -721,6 +974,7 @@ export class TelemetryService {
         name: member.displayName,
         role: member.role,
         moto: member.motorcycleName,
+        anon: Boolean(member.isAnonymous),
       },
       edgeSecret,
     );

@@ -16,9 +16,15 @@ import {
   forwardRef,
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
+import { InjectModel } from "@nestjs/mongoose";
+import type { Model } from "mongoose";
 import type { Request } from "express";
 import { SessionGuard } from "../auth/session.guard";
 import { getMongoDb } from "../auth/better-auth";
+import {
+  ConvoyGroup,
+  type ConvoyGroupDocument,
+} from "../telemetry/schemas/convoy-group.schema";
 import { BirdRealtimeService } from "./bird-realtime.service";
 import { BirdService } from "./bird.service";
 import { TicketsService } from "../tickets/tickets.service";
@@ -35,6 +41,7 @@ import {
   signChannelAuth,
   processBirdWebhookEvent,
   assertChannelAuthorized,
+  extractConvoyChannelCode,
 } from "./bird-realtime.helpers";
 
 export { AuthMemberDto, AuthChannelDto };
@@ -68,6 +75,9 @@ export class BirdRealtimeController {
     private readonly kvCache?: KvCacheService,
     @Optional()
     private readonly securityAuditService?: SecurityAuditService,
+    @Optional()
+    @InjectModel(ConvoyGroup.name)
+    private readonly convoyModel?: Model<ConvoyGroupDocument>,
   ) {}
 
   private extractWebhookId(req: Request): string | null {
@@ -280,7 +290,7 @@ export class BirdRealtimeController {
   })
   @Post("bird/auth/channel")
   @HttpCode(HttpStatus.OK)
-  authChannel(
+  async authChannel(
     @Req()
     req: Request & {
       user?: {
@@ -291,7 +301,7 @@ export class BirdRealtimeController {
       };
     },
     @Body() body: AuthChannelDto,
-  ): { auth: string; member_data?: string } {
+  ): Promise<{ auth: string; member_data?: string }> {
     const betterAuthId = req.user?.betterAuthId;
     if (!betterAuthId) {
       throw new ForbiddenException("No authenticated user");
@@ -330,15 +340,35 @@ export class BirdRealtimeController {
     const adminPermissions = typedUser?.adminPermissions ?? [];
     const authPortal = typedUser?.authPortal ?? "standard";
 
-    // F-12 / M-12: Channel-level authorization enforcement with strict whitelist, adminPermissions & authPortal
-    assertChannelAuthorized(
-      channelName,
-      betterAuthId,
-      userId,
-      role,
-      adminPermissions,
-      authPortal,
-    );
+    // SEC-03: Convoy channels require verified active membership in MongoDB convoy_groups
+    const convoyCode = extractConvoyChannelCode(channelName);
+    if (convoyCode) {
+      if (!userId || !this.convoyModel) {
+        throw new ForbiddenException(
+          "No tienes autorización para unirte a este canal de convoy",
+        );
+      }
+      const isMember = await this.convoyModel.exists({
+        code: convoyCode,
+        isActive: true,
+        "members.userId": userId,
+      });
+      if (!isMember) {
+        throw new ForbiddenException(
+          "Debes ser miembro activo del convoy para suscribirte a su canal",
+        );
+      }
+    } else {
+      // F-12 / M-12: Channel-level authorization enforcement with strict whitelist, adminPermissions & authPortal
+      assertChannelAuthorized(
+        channelName,
+        betterAuthId,
+        userId,
+        role,
+        adminPermissions,
+        authPortal,
+      );
+    }
 
     return signChannelAuth(
       key,

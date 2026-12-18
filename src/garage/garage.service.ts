@@ -10,7 +10,7 @@ import {
 } from "@nestjs/common";
 import { createHash } from "node:crypto";
 import { InjectModel } from "@nestjs/mongoose";
-import { Model } from "mongoose";
+import { Model, Types } from "mongoose";
 import {
   GarageMotorcycle,
   GarageMotorcycleDocument,
@@ -39,7 +39,11 @@ import {
   EventRegistration,
   EventRegistrationDocument,
 } from "../events/schemas/event-registration.schema";
-import { Event, EventDocument } from "../events/schemas/event.schema";
+import {
+  Event,
+  EventDocument,
+  EventStatus,
+} from "../events/schemas/event.schema";
 import { Order, OrderDocument } from "../shop/schemas/order.schema";
 import { UsersService } from "../users/users.service";
 import { NotificationsService } from "../notifications/notifications.service";
@@ -55,6 +59,7 @@ import {
   resolveFuelAmounts,
 } from "./garage-fuel.helpers";
 import {
+  buildCachedFullDiagnosticFromMoto,
   evaluateFullVerifikCooldown,
   evaluateSimitCooldown,
 } from "./verifik-cooldown.helpers";
@@ -772,6 +777,98 @@ export class GarageService {
     return record;
   }
 
+  private static readonly MAX_FUEL_LOGS_PER_MOTO = 1_000;
+  private static readonly FULL_COOLDOWN_KV_TTL_SEC = 30 * 24 * 60 * 60;
+  private static readonly SIMIT_COOLDOWN_KV_TTL_SEC = 15 * 24 * 60 * 60;
+
+  private buildPlateCooldownKey(
+    kind: "full" | "simit",
+    userId: string,
+    plate: string,
+  ): string {
+    return `verifik:cd:${kind}:${userId}:${plate.trim().toUpperCase()}`;
+  }
+
+  private async getPlateCooldownTimestamp(
+    kind: "full" | "simit",
+    userId: string,
+    plate: string,
+  ): Promise<string | null> {
+    if (!this.kvCache?.isAvailable()) return null;
+    const raw = await this.kvCache
+      .get<{ syncedAt?: string }>(
+        this.buildPlateCooldownKey(kind, userId, plate),
+        true,
+      )
+      .catch(() => null);
+    return typeof raw?.syncedAt === "string" ? raw.syncedAt : null;
+  }
+
+  private async recordPlateCooldownTimestamp(
+    kind: "full" | "simit",
+    userId: string,
+    plate: string,
+    at: Date,
+  ): Promise<void> {
+    if (!this.kvCache?.isAvailable()) return;
+    const ttl =
+      kind === "full"
+        ? GarageService.FULL_COOLDOWN_KV_TTL_SEC
+        : GarageService.SIMIT_COOLDOWN_KV_TTL_SEC;
+    await this.kvCache
+      .set(
+        this.buildPlateCooldownKey(kind, userId, plate),
+        { syncedAt: at.toISOString() },
+        ttl,
+        true,
+      )
+      .catch(() => {});
+  }
+
+  private async evaluateLockedFullCooldown(
+    userId: string,
+    motorcycleId: string,
+  ) {
+    const freshMoto = await this.motorcycleModel.findOne({
+      _id: motorcycleId,
+      userId,
+    });
+    if (!freshMoto) throw new NotFoundException("Motocicleta no encontrada");
+    const lockedPlateTs = await this.getPlateCooldownTimestamp(
+      "full",
+      userId,
+      freshMoto.plate,
+    );
+    return {
+      freshMoto,
+      cooldown: evaluateFullVerifikCooldown(
+        freshMoto,
+        Date.now(),
+        lockedPlateTs,
+      ),
+    };
+  }
+
+  private async evaluateLockedSimitCooldown(
+    userId: string,
+    motorcycleId: string,
+  ) {
+    const freshMoto = await this.motorcycleModel.findOne({
+      _id: motorcycleId,
+      userId,
+    });
+    if (!freshMoto) throw new NotFoundException("Motocicleta no encontrada");
+    const lockedPlateTs = await this.getPlateCooldownTimestamp(
+      "simit",
+      userId,
+      freshMoto.plate,
+    );
+    return {
+      freshMoto,
+      cooldown: evaluateSimitCooldown(freshMoto, Date.now(), lockedPlateTs),
+    };
+  }
+
   async getMotorcycleDiagnostic(userId: string, motorcycleId: string) {
     const user = await this.usersService.findById(userId);
     if (!user) throw new NotFoundException("Usuario no encontrado");
@@ -799,6 +896,21 @@ export class GarageService {
       }
     }
 
+    // SEC-01: Enforce 30-day Verifik cooldown (with per-plate KV fallback) on GET /diagnostic too.
+    const plateCooldownTs = await this.getPlateCooldownTimestamp(
+      "full",
+      userId,
+      moto.plate,
+    );
+    const preCooldown = evaluateFullVerifikCooldown(
+      moto,
+      Date.now(),
+      plateCooldownTs,
+    );
+    if (!preCooldown.allowed) {
+      return buildCachedFullDiagnosticFromMoto(moto, preCooldown);
+    }
+
     if (!this.verifikService.isConfigured()) {
       throw new ServiceUnavailableException(
         "El servicio de diagnóstico vehicular no está disponible en este momento.",
@@ -808,23 +920,28 @@ export class GarageService {
     await this.enforceRuntUserThrottle(userId);
     await this.acquireRuntInFlightLock(userId);
 
-    const { documentType: docType, documentNumber: docHolder } =
-      resolveUserDocumentForRunt(user, undefined, moto);
-
     let shouldCountAttempt = false;
     try {
+      const { freshMoto, cooldown: lockedCooldown } =
+        await this.evaluateLockedFullCooldown(userId, motorcycleId);
+      if (!lockedCooldown.allowed) {
+        return buildCachedFullDiagnosticFromMoto(freshMoto, lockedCooldown);
+      }
+
+      const { documentType: docType, documentNumber: docHolder } =
+        resolveUserDocumentForRunt(user, undefined, freshMoto);
       const authenticatedDriverDoc = resolveAuthenticatedDriverDocument(user);
       const diagnostic = await this.verifikService.getFullVehicleDiagnostic(
         {
-          plate: moto.plate,
+          plate: freshMoto.plate,
           fallbackRecord: {
-            plate: moto.plate,
-            brand: moto.brand,
-            modelLine: moto.modelLine,
-            year: moto.year,
-            displacementCc: moto.displacementCc,
-            color: moto.color,
-            vinOrChassis: moto.vinOrEngineNumber ?? undefined,
+            plate: freshMoto.plate,
+            brand: freshMoto.brand,
+            modelLine: freshMoto.modelLine,
+            year: freshMoto.year,
+            displacementCc: freshMoto.displacementCc,
+            color: freshMoto.color,
+            vinOrChassis: freshMoto.vinOrEngineNumber ?? undefined,
           },
         },
         docHolder || undefined,
@@ -839,6 +956,17 @@ export class GarageService {
         diagnostic.taxes.status !== "DESCONOCIDO" ||
         diagnostic.sinister.status !== "DESCONOCIDO" ||
         diagnostic.valuation.status !== "DESCONOCIDO";
+      if (shouldCountAttempt) {
+        const syncedNow = new Date();
+        freshMoto.fullDiagnosticLastSyncedAt = syncedNow;
+        await freshMoto.save();
+        await this.recordPlateCooldownTimestamp(
+          "full",
+          userId,
+          freshMoto.plate,
+          syncedNow,
+        );
+      }
       if (!diagnostic.runtUnavailable && this.kvCache?.isAvailable()) {
         await this.kvCache.set(cacheKey, diagnostic, 900, true).catch(() => {});
       }
@@ -865,8 +993,17 @@ export class GarageService {
     });
     if (!moto) throw new NotFoundException("Motocicleta no encontrada");
 
-    // Zero-Waste Verifik Guardrail: 30-day cooldown (bypassed automatically if SOAT/RTM expires in <= 15 days).
-    const cooldown = evaluateFullVerifikCooldown(moto);
+    // SEC-01: 30-day cooldown + per-plate KV check prevents plate-swap resets and manual-date bypass.
+    const plateCooldownTs = await this.getPlateCooldownTimestamp(
+      "full",
+      userId,
+      moto.plate,
+    );
+    const cooldown = evaluateFullVerifikCooldown(
+      moto,
+      Date.now(),
+      plateCooldownTs,
+    );
     if (!cooldown.allowed) {
       return {
         success: true,
@@ -888,24 +1025,46 @@ export class GarageService {
     await this.acquireRuntInFlightLock(userId);
     let shouldCountAttempt = true;
     try {
+      const { freshMoto, cooldown: lockedCooldown } =
+        await this.evaluateLockedFullCooldown(userId, motorcycleId);
+      if (!lockedCooldown.allowed) {
+        shouldCountAttempt = false;
+        return {
+          success: true,
+          servedFromCache: true,
+          cooldown: lockedCooldown,
+          motorcycle: freshMoto,
+          runtUnavailable: false,
+          runtMessage: lockedCooldown.message,
+        };
+      }
+
       const result = await executeSyncMotorcycleWithVerifik(
         this.verifikService,
         user,
-        moto,
+        freshMoto,
         dto,
         userId,
         this.logger,
         this.buildRuntUpstreamReporter(userId),
       );
+      if (freshMoto.fullDiagnosticLastSyncedAt) {
+        await this.recordPlateCooldownTimestamp(
+          "full",
+          userId,
+          freshMoto.plate,
+          new Date(freshMoto.fullDiagnosticLastSyncedAt),
+        );
+      }
       if (this.kvCache?.isAvailable()) {
         await this.kvCache
-          .delete(`diag:verifik:${userId}:${moto.plate}`, true)
+          .delete(`diag:verifik:${userId}:${freshMoto.plate}`, true)
           .catch(() => {});
       }
       return {
         ...result,
         servedFromCache: false,
-        cooldown: evaluateFullVerifikCooldown(moto),
+        cooldown: evaluateFullVerifikCooldown(freshMoto),
       };
     } catch (err: unknown) {
       if (err instanceof ServiceUnavailableException) {
@@ -921,7 +1080,7 @@ export class GarageService {
   }
 
   /**
-   * Dedicated single-endpoint SIMIT check protected by a strict 15-day MongoDB cooldown.
+   * Dedicated single-endpoint SIMIT check protected by a strict 15-day MongoDB + KV cooldown.
    * Never invokes full RUNT/valuation/sinister endpoints, saving >80% in Verifik credits.
    */
   async checkMotorcycleSimit(userId: string, motorcycleId: string) {
@@ -931,7 +1090,12 @@ export class GarageService {
     });
     if (!moto) throw new NotFoundException("Motocicleta no encontrada");
 
-    const cooldown = evaluateSimitCooldown(moto);
+    const plateCooldownTs = await this.getPlateCooldownTimestamp(
+      "simit",
+      userId,
+      moto.plate,
+    );
+    const cooldown = evaluateSimitCooldown(moto, Date.now(), plateCooldownTs);
     if (!cooldown.allowed) {
       return {
         success: true,
@@ -955,25 +1119,51 @@ export class GarageService {
     await this.enforceRuntUserThrottle(userId);
     await this.acquireRuntInFlightLock(userId);
     try {
-      const fines = await this.verifikService.getVehicleFines(moto.plate);
+      const { freshMoto, cooldown: lockedCooldown } =
+        await this.evaluateLockedSimitCooldown(userId, motorcycleId);
+      if (!lockedCooldown.allowed) {
+        return {
+          success: true,
+          servedFromCache: true,
+          cooldown: lockedCooldown,
+          finesCount: freshMoto.finesCount ?? 0,
+          finesTotalAmount: freshMoto.finesTotalAmount ?? 0,
+          finesStatus: freshMoto.finesStatus ?? "DESCONOCIDO",
+          finesLastCheckedAt: freshMoto.finesLastCheckedAt,
+          finesDetails: freshMoto.finesDetails ?? [],
+          message: lockedCooldown.message,
+        };
+      }
+
+      const fines = await this.verifikService.getVehicleFines(freshMoto.plate);
       if (fines.status !== "DESCONOCIDO") {
-        moto.finesCount = fines.totalFines;
-        moto.finesTotalAmount = fines.totalAmount;
-        moto.finesStatus = fines.status ?? "VERIFICADO";
-        moto.finesLastCheckedAt = new Date(fines.lastCheckedAt);
-        moto.finesDetails = fines.fines as unknown as Record<string, unknown>[];
-        await moto.save();
+        const checkedAt = new Date(fines.lastCheckedAt);
+        freshMoto.finesCount = fines.totalFines;
+        freshMoto.finesTotalAmount = fines.totalAmount;
+        freshMoto.finesStatus = fines.status ?? "VERIFICADO";
+        freshMoto.finesLastCheckedAt = checkedAt;
+        freshMoto.finesDetails = fines.fines as unknown as Record<
+          string,
+          unknown
+        >[];
+        await freshMoto.save();
+        await this.recordPlateCooldownTimestamp(
+          "simit",
+          userId,
+          freshMoto.plate,
+          checkedAt,
+        );
         await this.recordRuntUserAttempt(userId);
       }
       return {
         success: true,
         servedFromCache: false,
-        cooldown: evaluateSimitCooldown(moto),
-        finesCount: moto.finesCount ?? 0,
-        finesTotalAmount: moto.finesTotalAmount ?? 0,
-        finesStatus: moto.finesStatus ?? "DESCONOCIDO",
-        finesLastCheckedAt: moto.finesLastCheckedAt,
-        finesDetails: moto.finesDetails ?? [],
+        cooldown: evaluateSimitCooldown(freshMoto),
+        finesCount: freshMoto.finesCount ?? 0,
+        finesTotalAmount: freshMoto.finesTotalAmount ?? 0,
+        finesStatus: freshMoto.finesStatus ?? "DESCONOCIDO",
+        finesLastCheckedAt: freshMoto.finesLastCheckedAt,
+        finesDetails: freshMoto.finesDetails ?? [],
         message:
           fines.totalFines > 0
             ? `Se encontraron ${fines.totalFines} comparendo(s) en SIMIT/Movilidad.`
@@ -1001,6 +1191,16 @@ export class GarageService {
       userId,
     });
     if (!moto) throw new NotFoundException("Motocicleta no encontrada");
+
+    const existingFuelCount = await this.fuelLogModel.countDocuments({
+      userId,
+      motorcycleId,
+    });
+    if (existingFuelCount >= GarageService.MAX_FUEL_LOGS_PER_MOTO) {
+      throw new BadRequestException(
+        `Has alcanzado el límite de ${GarageService.MAX_FUEL_LOGS_PER_MOTO} tanqueos registrados para esta motocicleta.`,
+      );
+    }
 
     const { gallons, pricePerGallonCop, totalCostCop } = resolveFuelAmounts({
       gallons: dto.gallons,
@@ -1144,6 +1344,9 @@ export class GarageService {
     let department = params.department?.trim() ?? "";
 
     if (!plate) {
+      if (params.motorcycleId && !Types.ObjectId.isValid(params.motorcycleId)) {
+        throw new BadRequestException("ID de motocicleta inválido.");
+      }
       const moto = params.motorcycleId
         ? await this.motorcycleModel
             .findOne({ _id: params.motorcycleId, userId })
@@ -1201,7 +1404,13 @@ export class GarageService {
       };
     }
 
-    const ev = await this.eventModel.findOne({ slug }).lean();
+    // SEC-02: Only expose published/completed public events in pre-trip lookup (never drafts/cancelled).
+    const ev = await this.eventModel
+      .findOne({
+        slug,
+        status: { $in: [EventStatus.PUBLISHED, EventStatus.COMPLETED] },
+      })
+      .lean();
     if (!ev) {
       return {
         eventTitle,

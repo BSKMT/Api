@@ -1,5 +1,6 @@
 export {
   assertChannelAuthorized,
+  extractConvoyChannelCode,
   resolveSafeRealtimeDisplayName,
   signMemberAuth,
   signChannelAuth,

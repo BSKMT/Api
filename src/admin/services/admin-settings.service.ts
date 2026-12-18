@@ -252,6 +252,49 @@ export class AdminSettingsService {
       await db.collection("garage_motorcycles").deleteMany(userIdFilter);
       await db.collection("garage_maintenance_logs").deleteMany(userIdFilter);
       await db.collection("garage_odometer_logs").deleteMany(userIdFilter);
+      await db.collection("garage_fuel_logs").deleteMany(userIdFilter);
+      await db.collection("rider_trips").deleteMany(userIdFilter);
+      await db.collection("rider_saved_places").deleteMany(userIdFilter);
+
+      // SEC-08: Purge deleted user from active/historical convoys and promote/deactivate groups cleanly
+      const userConvoys = await db
+        .collection("convoy_groups")
+        .find({
+          $or: [
+            { "members.userId": userId },
+            { "livePositions.userId": userId },
+          ],
+        })
+        .toArray();
+      for (const convoy of userConvoys) {
+        const remainingMembers = (
+          (convoy.members as Array<{ userId?: string; role?: string }>) ?? []
+        ).filter((m) => m.userId !== userId);
+        const remainingPositions = (
+          (convoy.livePositions as Array<{ userId?: string }>) ?? []
+        ).filter((p) => p.userId !== userId);
+        const currentLeader =
+          typeof convoy.leaderUserId === "string" ? convoy.leaderUserId : "";
+        const nextLeader =
+          remainingMembers.length > 0 && currentLeader === userId
+            ? (remainingMembers[0].userId ?? "")
+            : currentLeader;
+        if (remainingMembers.length > 0 && currentLeader === userId) {
+          remainingMembers[0] = { ...remainingMembers[0], role: "leader" };
+        }
+        await db.collection("convoy_groups").updateOne(
+          { _id: convoy._id },
+          {
+            $set: {
+              members: remainingMembers,
+              livePositions: remainingPositions,
+              leaderUserId: nextLeader,
+              isActive:
+                remainingMembers.length > 0 ? Boolean(convoy.isActive) : false,
+            },
+          },
+        );
+      }
       await db.collection("savingsplans").updateMany(userIdFilter, {
         $unset: { "extensionRequest.reason": "" },
       });

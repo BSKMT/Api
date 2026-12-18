@@ -143,6 +143,7 @@ const VERCEL_INTERNAL_PATHS = new Set([
   "/api/membership/internal/cron/sweep-pending",
   "/api/events/internal/cron/sweep-stale-registrations",
   "/api/shop/internal/cron/expire-pending",
+  "/api/garage/internal/cron/document-alerts",
 ]);
 
 function isVercelInternalCronOrHealthPath(rawPath = ""): boolean {

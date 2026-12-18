@@ -221,6 +221,7 @@ export class GarageController {
   }
 
   @Get("pico-y-placa")
+  @Throttle({ default: { ttl: 60000, limit: 60 } })
   async evaluatePicoYPlaca(
     @Req() req: AuthenticatedRequest,
     @Query("motorcycleId") motorcycleId?: unknown,
@@ -238,6 +239,7 @@ export class GarageController {
 
   @Public()
   @Get("pico-y-placa/catalog")
+  @Throttle({ default: { ttl: 60000, limit: 30 } })
   getPicoYPlacaCatalog() {
     return this.garageService.getPicoYPlacaCatalog();
   }

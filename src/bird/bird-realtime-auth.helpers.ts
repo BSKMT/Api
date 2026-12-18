@@ -68,12 +68,21 @@ function isPersonalUserChannel(channelName: string): boolean {
   );
 }
 
-const CONVOY_CHANNEL_PATTERN = /^(?:presence|private)-convoy-[A-Z0-9-]{4,24}$/i;
+const CONVOY_CHANNEL_PATTERN = /^presence-convoy-([A-Z0-9-]{4,24})$/;
+
+/**
+ * Extracts the canonical uppercase convoy code when subscribing to a convoy
+ * Bird Realtime channel. Convoy channels MUST NOT be authorized publicly —
+ * callers must verify active MongoDB convoy membership before signing.
+ */
+export function extractConvoyChannelCode(channelName: string): string | null {
+  const match = CONVOY_CHANNEL_PATTERN.exec(channelName);
+  return match ? match[1] : null;
+}
 
 function isPublicPresenceChannel(channelName: string): boolean {
   return (
     channelName.startsWith("presence-event-") ||
-    CONVOY_CHANNEL_PATTERN.test(channelName) ||
     channelName === "presence-community" ||
     channelName === "presence-chat"
   );

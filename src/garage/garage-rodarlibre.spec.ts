@@ -4,6 +4,7 @@ import {
   resolveFuelAmounts,
 } from "./garage-fuel.helpers";
 import {
+  buildCachedFullDiagnosticFromMoto,
   evaluateFullVerifikCooldown,
   evaluateSimitCooldown,
 } from "./verifik-cooldown.helpers";
@@ -92,7 +93,7 @@ describe("Colombian Fuel Analytics, Verifik Cooldown, Pico y Placa & Trip Check"
     expect(analytics.monthlyCosts6m).toHaveLength(6);
   });
 
-  it("enforces 30-day full Verifik cooldown and 15-day SIMIT cooldown with renewal bypass", () => {
+  it("enforces 30-day full Verifik cooldown, blocks manual-date forgery & plate-swap resets, and builds cached diagnostic", () => {
     const now = new Date("2026-12-17T12:00:00Z").getTime();
 
     const blockedFull = evaluateFullVerifikCooldown(
@@ -100,6 +101,7 @@ describe("Colombian Fuel Analytics, Verifik Cooldown, Pico y Placa & Trip Check"
         fullDiagnosticLastSyncedAt: new Date("2026-12-10T12:00:00Z"),
         soatExpiryDate: new Date("2027-06-01T00:00:00Z"),
         rtmExpiryDate: new Date("2027-07-01T00:00:00Z"),
+        isRuntVerified: true,
       },
       now,
     );
@@ -107,16 +109,45 @@ describe("Colombian Fuel Analytics, Verifik Cooldown, Pico y Placa & Trip Check"
     expect(blockedFull.servedFromCache).toBe(true);
     expect(blockedFull.remainingDays).toBe(23);
 
+    // SEC-01: Forged manual expiry date (isRuntVerified = false) MUST NOT grant renewal bypass
+    const forgedBypass = evaluateFullVerifikCooldown(
+      {
+        fullDiagnosticLastSyncedAt: new Date("2026-12-10T12:00:00Z"),
+        soatExpiryDate: new Date("2026-12-18T00:00:00Z"),
+        rtmExpiryDate: new Date("2027-07-01T00:00:00Z"),
+        isRuntVerified: false,
+      },
+      now,
+    );
+    expect(forgedBypass.allowed).toBe(false);
+    expect(forgedBypass.bypassedForRenewal).toBe(false);
+
+    // Legitimate RUNT-verified renewal bypass when SOAT expires within 15 days
     const renewalBypass = evaluateFullVerifikCooldown(
       {
         fullDiagnosticLastSyncedAt: new Date("2026-12-10T12:00:00Z"),
         soatExpiryDate: new Date("2026-12-25T00:00:00Z"), // expires in 8 days!
         rtmExpiryDate: new Date("2027-07-01T00:00:00Z"),
+        isRuntVerified: true,
       },
       now,
     );
     expect(renewalBypass.allowed).toBe(true);
     expect(renewalBypass.bypassedForRenewal).toBe(true);
+
+    // SEC-01: External per-plate KV timestamp defeats plate-swap cooldown wipe
+    const plateSwapBlocked = evaluateFullVerifikCooldown(
+      {
+        fullDiagnosticLastSyncedAt: null,
+        soatExpiryDate: new Date("2027-06-01T00:00:00Z"),
+        rtmExpiryDate: new Date("2027-07-01T00:00:00Z"),
+        isRuntVerified: false,
+      },
+      now,
+      "2026-12-15T12:00:00Z",
+    );
+    expect(plateSwapBlocked.allowed).toBe(false);
+    expect(plateSwapBlocked.remainingDays).toBe(28);
 
     const blockedSimit = evaluateSimitCooldown(
       {
@@ -127,6 +158,57 @@ describe("Colombian Fuel Analytics, Verifik Cooldown, Pico y Placa & Trip Check"
     );
     expect(blockedSimit.allowed).toBe(false);
     expect(blockedSimit.remainingDays).toBe(10);
+
+    // External KV timestamp also blocks SIMIT after plate swap
+    const simitPlateSwapBlocked = evaluateSimitCooldown(
+      {
+        finesLastCheckedAt: null,
+        finesStatus: null,
+      },
+      now,
+      "2026-12-14T12:00:00Z",
+    );
+    expect(simitPlateSwapBlocked.allowed).toBe(false);
+    expect(simitPlateSwapBlocked.remainingDays).toBe(12);
+
+    const cachedDiag = buildCachedFullDiagnosticFromMoto(
+      {
+        plate: "SBQ88F",
+        brand: "Honda",
+        modelLine: "CB 160F",
+        year: 2024,
+        displacementCc: 162,
+        color: "Negro",
+        vinOrEngineNumber: null,
+        isRuntVerified: true,
+        soatExpiryDate: new Date("2027-06-01T00:00:00Z"),
+        insuranceCompany: "SURA",
+        policyNumber: "POL123",
+        runtSoatStatus: "VIGENTE",
+        rtmExpiryDate: new Date("2027-07-01T00:00:00Z"),
+        runtCdaName: "CDA Norte",
+        runtRtmStatus: "VIGENTE",
+        finesCount: 0,
+        finesTotalAmount: 0,
+        finesStatus: "VERIFICADO",
+        finesLastCheckedAt: new Date("2026-12-12T12:00:00Z"),
+        finesDetails: [],
+        taxesStatus: "AL_DIA",
+        taxesPendingYears: [],
+        fasecoldaCode: "012345",
+        fasecoldaValue: 11000000,
+        sibgaValuation: null,
+        valuationDetails: null,
+        sinisterCount: 0,
+        sinisterStatus: "LIMPIO",
+        sinisterDetails: [],
+        picoYPlacaCity: "Bogotá",
+        fullDiagnosticLastSyncedAt: new Date("2026-12-10T12:00:00Z"),
+      },
+      blockedFull,
+    );
+    expect(cachedDiag.vehicle.plate).toBe("SBQ88F");
+    expect(cachedDiag.runtMessage).toBe(blockedFull.message);
   });
 
   it("evaluates multi-city Colombian Pico y Placa with motorcycle digit rules and holidays", () => {

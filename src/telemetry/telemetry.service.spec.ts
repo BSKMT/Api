@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import {
   computeRiderGamification,
   computeWeeklyStreaks,
@@ -7,8 +8,16 @@ import {
   signConvoyEdgeToken,
   verifyConvoyEdgeToken,
 } from "./telemetry-token.helper";
+import {
+  generateHighEntropyConvoyCode,
+  toPublicConvoyMember,
+  toPublicConvoyPosition,
+} from "./telemetry.service";
 import { TripTransportMode } from "./schemas/rider-trip.schema";
-import { assertChannelAuthorized } from "../bird/bird-realtime-auth.helpers";
+import {
+  assertChannelAuthorized,
+  extractConvoyChannelCode,
+} from "../bird/bird-realtime-auth.helpers";
 
 describe("Telemetry Gamification, Polyline & Convoy Edge Token", () => {
   it("computes XP, levels, streaks, and 16 tiered badges only from MOTORCYCLE trips", () => {
@@ -100,27 +109,69 @@ describe("Telemetry Gamification, Polyline & Convoy Edge Token", () => {
     expect(streaks.currentStreakWeeks).toBe(0);
   });
 
-  it("signs and verifies HMAC-SHA256 Convoy Edge tokens and rejects tampered or expired tokens", () => {
+  it("signs and verifies domain-separated Convoy Edge tokens and fails closed on mismatch/tamper", () => {
     const secret = "test-edge-secret-32-chars-minimum";
     const { token } = signConvoyEdgeToken(
       {
-        code: "bsk-7k9p",
+        code: "bsk-7k9p-m4r2",
         uid: "65f1a2b3c4d5e6f708090a0b",
         name: "Carlos BSK",
         role: "leader",
         moto: "Yamaha MT-09",
+        anon: true,
       },
       secret,
       300,
     );
 
-    const verified = verifyConvoyEdgeToken(token, secret);
+    const verified = verifyConvoyEdgeToken(
+      token,
+      secret,
+      Math.floor(Date.now() / 1000),
+      "BSK-7K9P-M4R2",
+    );
     expect(verified).not.toBeNull();
-    expect(verified?.code).toBe("BSK-7K9P");
+    expect(verified?.code).toBe("BSK-7K9P-M4R2");
     expect(verified?.role).toBe("leader");
+    expect(verified?.anon).toBe(true);
+
+    // SEC-11: Mismatched expectedCode fails closed
+    expect(
+      verifyConvoyEdgeToken(
+        token,
+        secret,
+        Math.floor(Date.now() / 1000),
+        "BSK-OTHER-CODE",
+      ),
+    ).toBeNull();
+
+    // SEC-11: Raw undomain-separated signature with the same secret MUST NOT verify
+    const [encodedPayload] = token.split(".");
+    const rawSig = createHmac("sha256", secret)
+      .update(encodedPayload)
+      .digest("hex");
+    expect(
+      verifyConvoyEdgeToken(`${encodedPayload}.${rawSig}`, secret),
+    ).toBeNull();
+
+    // Short secret fails closed
+    expect(() =>
+      signConvoyEdgeToken(
+        {
+          code: "BSK-7K9P-M4R2",
+          uid: "uid",
+          name: "A",
+          role: "rider",
+          moto: "Moto",
+        },
+        "short-secret",
+      ),
+    ).toThrow();
 
     // Wrong secret fails closed
-    expect(verifyConvoyEdgeToken(token, "wrong-secret")).toBeNull();
+    expect(
+      verifyConvoyEdgeToken(token, "another-wrong-secret-32-chars-min"),
+    ).toBeNull();
 
     // Expired timestamp fails closed
     expect(
@@ -138,15 +189,76 @@ describe("Telemetry Gamification, Polyline & Convoy Edge Token", () => {
     expect(coords[2][0]).toBeCloseTo(-126.453, 3);
   });
 
-  it("authorizes Bird Realtime presence-convoy channels and rejects arbitrary channels", () => {
+  it("SEC-03: rejects convoy Bird channels from public assertChannelAuthorized and extracts canonical convoy codes", () => {
     expect(() =>
-      assertChannelAuthorized("presence-convoy-BSK-7K9P", "ba_user_1"),
-    ).not.toThrow();
+      assertChannelAuthorized("presence-convoy-BSK-7K9P-M4R2", "ba_user_1"),
+    ).toThrow();
     expect(() =>
-      assertChannelAuthorized("private-convoy-BSK-7K9P", "ba_user_1"),
-    ).not.toThrow();
+      assertChannelAuthorized("private-convoy-BSK-7K9P-M4R2", "ba_user_1"),
+    ).toThrow();
     expect(() =>
       assertChannelAuthorized("private-unknown-channel", "ba_user_1"),
     ).toThrow();
+
+    expect(extractConvoyChannelCode("presence-convoy-BSK-7K9P-M4R2")).toBe(
+      "BSK-7K9P-M4R2",
+    );
+    expect(extractConvoyChannelCode("private-convoy-BSK-7K9P-M4R2")).toBeNull();
+    expect(extractConvoyChannelCode("presence-convoy-lowercase")).toBeNull();
+  });
+
+  it("SEC-06 & SEC-07: generates 40-bit convoy codes, strips peer PII, and redacts anonymous GPS", () => {
+    const code = generateHighEntropyConvoyCode();
+    expect(code).toMatch(/^BSK-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+
+    const member = {
+      userId: "user_a",
+      betterAuthId: "ba_secret_internal_id",
+      displayName: "Ana Rider",
+      role: "leader" as const,
+      motorcycleName: "BMW R1250GS",
+      plate: "SBQ88F",
+      joinedAt: new Date("2026-12-18T12:00:00Z"),
+      pinned: true,
+      isAnonymous: false,
+    };
+
+    const peerView = toPublicConvoyMember(member, "user_b");
+    expect("betterAuthId" in peerView).toBe(false);
+    expect(peerView.plate).toBeNull();
+    expect(peerView.pinned).toBe(false);
+    expect(peerView.displayName).toBe("Ana Rider");
+
+    const selfView = toPublicConvoyMember(member, "user_a");
+    expect(selfView.plate).toBe("SBQ88F");
+    expect(selfView.pinned).toBe(true);
+
+    const anonPeerView = toPublicConvoyMember(
+      { ...member, isAnonymous: true },
+      "user_b",
+    );
+    expect(anonPeerView.displayName).toBe("Piloto Anónimo");
+    expect(anonPeerView.motorcycleName).toBe("Motocicleta");
+
+    const redactedPos = toPublicConvoyPosition({
+      userId: "user_a",
+      displayName: "Ana Rider",
+      role: "leader",
+      motorcycleName: "BMW R1250GS",
+      lat: 4.711,
+      lng: -74.0721,
+      speedKmh: 92,
+      bearing: 180,
+      leanAngleDeg: 25,
+      isTalking: false,
+      isSos: false,
+      isAnonymous: true,
+      updatedAt: new Date(),
+    });
+    expect(redactedPos.displayName).toBe("Piloto Anónimo");
+    expect(redactedPos.motorcycleName).toBe("Motocicleta");
+    expect(redactedPos.lat).toBe(0);
+    expect(redactedPos.lng).toBe(0);
+    expect(redactedPos.speedKmh).toBe(0);
   });
 });

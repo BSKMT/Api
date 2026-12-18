@@ -193,7 +193,7 @@ export class SyncTripDto {
 
   @IsOptional()
   @IsString()
-  @MaxLength(40_000)
+  @MaxLength(12_000)
   encodedPolyline?: string;
 
   @IsOptional()
@@ -323,6 +323,10 @@ export class CreateConvoyGroupDto {
   @IsString()
   @MaxLength(20)
   plate?: string | null;
+
+  @IsOptional()
+  @IsBoolean()
+  isAnonymous?: boolean;
 }
 
 export class JoinConvoyGroupDto {
@@ -340,6 +344,10 @@ export class JoinConvoyGroupDto {
   @IsString()
   @MaxLength(20)
   plate?: string | null;
+
+  @IsOptional()
+  @IsBoolean()
+  isAnonymous?: boolean;
 }
 
 export class PinConvoyGroupDto {

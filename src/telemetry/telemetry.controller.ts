@@ -43,10 +43,10 @@ interface AuthenticatedTelemetryRequest extends Request {
 }
 
 function toActor(req: AuthenticatedTelemetryRequest): TelemetryActor {
+  const rawName = req.user.name?.replace(/[\r\n\t]+/g, " ").trim() ?? "";
+  // SEC-07: Never fall back to email local-part (prevents leaking personal email PII in convoys).
   const displayName =
-    req.user.name?.trim() ||
-    req.user.email?.split("@")[0]?.trim() ||
-    "Piloto BSK";
+    rawName && !rawName.includes("@") ? rawName.slice(0, 60) : "Piloto BSK";
   return {
     userId: req.user.userId,
     betterAuthId: req.user.betterAuthId,
@@ -91,7 +91,7 @@ export class TelemetryController {
 
   @Post("trips/sync")
   @HttpCode(HttpStatus.OK)
-  @Throttle({ default: { ttl: 60000, limit: 30 } })
+  @Throttle({ default: { ttl: 60000, limit: 10 } })
   async batchSyncTrips(
     @Req() req: AuthenticatedTelemetryRequest,
     @Body() dto: BatchSyncTripsDto,
@@ -192,7 +192,7 @@ export class TelemetryController {
 
   @Post("convoy/groups/join")
   @HttpCode(HttpStatus.OK)
-  @Throttle({ default: { ttl: 60000, limit: 20 } })
+  @Throttle({ default: { ttl: 60000, limit: 10 } })
   async joinConvoyGroup(
     @Req() req: AuthenticatedTelemetryRequest,
     @Body() dto: JoinConvoyGroupDto,
@@ -250,7 +250,7 @@ export class TelemetryController {
 
   @Post("convoy/groups/:code/intercom/token")
   @HttpCode(HttpStatus.OK)
-  @Throttle({ default: { ttl: 60000, limit: 20 } })
+  @Throttle({ default: { ttl: 60000, limit: 12 } })
   async mintIntercomToken(
     @Req() req: AuthenticatedTelemetryRequest,
     @Param("code") code: string,
