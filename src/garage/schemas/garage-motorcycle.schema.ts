@@ -139,6 +139,30 @@ export class GarageMotorcycle {
   @Prop({ type: Boolean, default: false })
   picoYPlacaRestrictedToday!: boolean;
 
+  @Prop({ type: String, default: null, trim: true })
+  picoYPlacaDepartment!: string | null;
+
+  @Prop({ type: String, default: null, trim: true })
+  picoYPlacaCity!: string | null;
+
+  @Prop({ type: String, default: null, trim: true })
+  allRiskInsurer!: string | null;
+
+  @Prop({ type: String, default: null, trim: true })
+  allRiskPolicyNumber!: string | null;
+
+  @Prop({ type: Date, default: null })
+  allRiskExpiryDate!: Date | null;
+
+  @Prop({ type: String, default: null, trim: true })
+  allRiskAssistancePhone!: string | null;
+
+  @Prop({ type: Number, default: null })
+  tankCapacityGallons!: number | null;
+
+  @Prop({ type: Object, default: {} })
+  lastAlertSentMap!: Record<string, string>;
+
   @Prop({ type: Date, default: null })
   fullDiagnosticLastSyncedAt!: Date | null;
 }

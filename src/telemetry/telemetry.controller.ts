@@ -27,6 +27,11 @@ import {
   UpsertSavedPlaceDto,
 } from "./dto/telemetry.dto";
 import { TelemetryService, type TelemetryActor } from "./telemetry.service";
+import {
+  COLOMBIA_SPEED_CAMERAS,
+  SPEED_CAMERAS_SOURCE,
+  SPEED_CAMERAS_VERSION,
+} from "./speed-cameras-colombia.data";
 
 interface AuthenticatedTelemetryRequest extends Request {
   user: {
@@ -136,6 +141,36 @@ export class TelemetryController {
   @Get("gamification")
   async getGamification(@Req() req: AuthenticatedTelemetryRequest) {
     return this.telemetryService.getGamification(req.user.userId);
+  }
+
+  /**
+   * Public/authenticated dataset of official Colombian ANSV SAST speed cameras
+   * ("Cámaras Salvavidas"). Served from local server catalog at $0 external API cost
+   * so Android caches it offline for passive Cockpit proximity warnings.
+   */
+  @Get("speed-cameras")
+  @Throttle({ default: { ttl: 60000, limit: 30 } })
+  getSpeedCameras(
+    @Query("department") department?: unknown,
+    @Query("city") city?: unknown,
+  ) {
+    const deptFilter = ensureString(department)?.trim().toLowerCase() ?? "";
+    const cityFilter = ensureString(city)?.trim().toLowerCase() ?? "";
+    const cameras = COLOMBIA_SPEED_CAMERAS.filter((cam) => {
+      if (deptFilter && !cam.department.toLowerCase().includes(deptFilter)) {
+        return false;
+      }
+      if (cityFilter && !cam.city.toLowerCase().includes(cityFilter)) {
+        return false;
+      }
+      return true;
+    });
+    return {
+      version: SPEED_CAMERAS_VERSION,
+      source: SPEED_CAMERAS_SOURCE,
+      count: cameras.length,
+      cameras,
+    };
   }
 
   // ── Convoy & Intercom Endpoints ─────────────────────────────────────

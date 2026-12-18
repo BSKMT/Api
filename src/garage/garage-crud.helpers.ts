@@ -210,6 +210,27 @@ export function applyDocumentDateUpdates(
   if (dto.licenseExpiryDate !== undefined) {
     moto.licenseExpiryDate = parseDateOrNull(dto.licenseExpiryDate);
   }
+  if (dto.allRiskExpiryDate !== undefined) {
+    moto.allRiskExpiryDate = parseDateOrNull(dto.allRiskExpiryDate);
+  }
+  if (dto.allRiskInsurer !== undefined) {
+    moto.allRiskInsurer = dto.allRiskInsurer?.trim() || null;
+  }
+  if (dto.allRiskPolicyNumber !== undefined) {
+    moto.allRiskPolicyNumber = dto.allRiskPolicyNumber?.trim() || null;
+  }
+  if (dto.allRiskAssistancePhone !== undefined) {
+    moto.allRiskAssistancePhone = dto.allRiskAssistancePhone?.trim() || null;
+  }
+  if (dto.picoYPlacaDepartment !== undefined) {
+    moto.picoYPlacaDepartment = dto.picoYPlacaDepartment?.trim() || null;
+  }
+  if (dto.picoYPlacaCity !== undefined) {
+    moto.picoYPlacaCity = dto.picoYPlacaCity?.trim() || null;
+  }
+  if (dto.tankCapacityGallons !== undefined) {
+    moto.tankCapacityGallons = dto.tankCapacityGallons;
+  }
 }
 
 export async function executeCreateMotorcycle(

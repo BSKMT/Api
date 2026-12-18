@@ -13,6 +13,7 @@ import {
   AlliedWorkshop,
   AlliedWorkshopSchema,
 } from "./schemas/allied-workshop.schema";
+import { FuelLog, FuelLogSchema } from "./schemas/fuel-log.schema";
 import {
   EventRegistration,
   EventRegistrationSchema,
@@ -21,8 +22,10 @@ import { Event, EventSchema } from "../events/schemas/event.schema";
 import { Order, OrderSchema } from "../shop/schemas/order.schema";
 import { UsersModule } from "../users/users.module";
 import { VerifikModule } from "../verifik/verifik.module";
+import { NotificationsModule } from "../notifications/notifications.module";
 import { GarageService } from "./garage.service";
 import { GarageController } from "./garage.controller";
+import { GarageAlertsCronController } from "./garage-alerts-cron.controller";
 
 @Module({
   imports: [
@@ -30,6 +33,7 @@ import { GarageController } from "./garage.controller";
       { name: GarageMotorcycle.name, schema: GarageMotorcycleSchema },
       { name: MaintenanceLog.name, schema: MaintenanceLogSchema },
       { name: OdometerLog.name, schema: OdometerLogSchema },
+      { name: FuelLog.name, schema: FuelLogSchema },
       { name: AlliedWorkshop.name, schema: AlliedWorkshopSchema },
       { name: EventRegistration.name, schema: EventRegistrationSchema },
       { name: Event.name, schema: EventSchema },
@@ -37,8 +41,9 @@ import { GarageController } from "./garage.controller";
     ]),
     UsersModule,
     VerifikModule,
+    NotificationsModule,
   ],
-  controllers: [GarageController],
+  controllers: [GarageController, GarageAlertsCronController],
   providers: [GarageService],
   exports: [GarageService],
 })

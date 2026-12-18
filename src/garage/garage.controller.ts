@@ -30,6 +30,7 @@ import { CreateMaintenanceDto } from "./dto/create-maintenance.dto";
 import { AlliedServiceOrderDto } from "./dto/allied-service-order.dto";
 import { VerifyRuntDto } from "./dto/verify-runt.dto";
 import { LookupPlateDto } from "./dto/lookup-plate.dto";
+import { CreateFuelLogDto, TripCheckDto } from "./dto/fuel-log.dto";
 import { ensureString } from "../common/utils/sanitize-query.util";
 import { ParseObjectIdPipe } from "../common/pipes/parse-object-id.pipe";
 
@@ -167,6 +168,78 @@ export class GarageController {
       id,
       dto,
     );
+  }
+
+  @Post("motorcycles/:id/simit-check")
+  @UseGuards(IdentityVerifiedGuard)
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { ttl: 60000, limit: 3 } })
+  async checkMotorcycleSimit(
+    @Req() req: AuthenticatedRequest,
+    @Param("id", ParseObjectIdPipe) id: string,
+  ) {
+    return await this.garageService.checkMotorcycleSimit(req.user.userId, id);
+  }
+
+  @Get("motorcycles/:id/fuel")
+  async listFuelLogs(
+    @Req() req: AuthenticatedRequest,
+    @Param("id", ParseObjectIdPipe) id: string,
+  ) {
+    return await this.garageService.listFuelLogs(req.user.userId, id);
+  }
+
+  @Post("motorcycles/:id/fuel")
+  @HttpCode(HttpStatus.CREATED)
+  @Throttle({ default: { ttl: 60000, limit: 20 } })
+  async createFuelLog(
+    @Req() req: AuthenticatedRequest,
+    @Param("id", ParseObjectIdPipe) id: string,
+    @Body() dto: CreateFuelLogDto,
+  ) {
+    return await this.garageService.createFuelLog(req.user.userId, id, dto);
+  }
+
+  @Delete("motorcycles/:id/fuel/:fuelId")
+  async deleteFuelLog(
+    @Req() req: AuthenticatedRequest,
+    @Param("id", ParseObjectIdPipe) id: string,
+    @Param("fuelId", ParseObjectIdPipe) fuelId: string,
+  ) {
+    return await this.garageService.deleteFuelLog(req.user.userId, id, fuelId);
+  }
+
+  @Post("motorcycles/:id/trip-check")
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { ttl: 60000, limit: 20 } })
+  async runTripCheck(
+    @Req() req: AuthenticatedRequest,
+    @Param("id", ParseObjectIdPipe) id: string,
+    @Body() dto: TripCheckDto,
+  ) {
+    return await this.garageService.runTripCheck(req.user.userId, id, dto);
+  }
+
+  @Get("pico-y-placa")
+  async evaluatePicoYPlaca(
+    @Req() req: AuthenticatedRequest,
+    @Query("motorcycleId") motorcycleId?: unknown,
+    @Query("plate") plate?: unknown,
+    @Query("municipality") municipality?: unknown,
+    @Query("department") department?: unknown,
+  ) {
+    return await this.garageService.evaluatePicoYPlacaForUser(req.user.userId, {
+      motorcycleId: ensureString(motorcycleId),
+      plate: ensureString(plate),
+      municipality: ensureString(municipality),
+      department: ensureString(department),
+    });
+  }
+
+  @Public()
+  @Get("pico-y-placa/catalog")
+  getPicoYPlacaCatalog() {
+    return this.garageService.getPicoYPlacaCatalog();
   }
 
   @Post("sync-from-profile")

@@ -28,18 +28,43 @@ import {
   AlliedWorkshopDocument,
 } from "./schemas/allied-workshop.schema";
 import {
+  FuelLog,
+  FuelLogDocument,
+  FuelType,
+  RiderLoadType,
+  RidingCondition,
+} from "./schemas/fuel-log.schema";
+import {
   EventRegistration,
   EventRegistrationDocument,
 } from "../events/schemas/event-registration.schema";
 import { Event, EventDocument } from "../events/schemas/event.schema";
 import { Order, OrderDocument } from "../shop/schemas/order.schema";
 import { UsersService } from "../users/users.service";
+import { NotificationsService } from "../notifications/notifications.service";
 import { CreateMotorcycleDto } from "./dto/create-motorcycle.dto";
 import { UpdateMotorcycleDto } from "./dto/update-motorcycle.dto";
 import { UpdateOdometerDto } from "./dto/update-odometer.dto";
 import { CreateMaintenanceDto } from "./dto/create-maintenance.dto";
 import { AlliedServiceOrderDto } from "./dto/allied-service-order.dto";
 import { VerifyRuntDto } from "./dto/verify-runt.dto";
+import { CreateFuelLogDto, TripCheckDto } from "./dto/fuel-log.dto";
+import {
+  computeFuelAndTcoAnalytics,
+  resolveFuelAmounts,
+} from "./garage-fuel.helpers";
+import {
+  evaluateFullVerifikCooldown,
+  evaluateSimitCooldown,
+} from "./verifik-cooldown.helpers";
+import {
+  evaluatePicoYPlacaForCity,
+  listPicoYPlacaDepartments,
+} from "./pico-y-placa-colombia.helpers";
+import { evaluateTripReadiness } from "./garage-trip-check.helpers";
+import { calculatePredictiveHealth } from "./garage-health.helpers";
+import { calculateOdometerEstimation } from "./garage-telemetry.helpers";
+import { OdometerSource } from "./schemas/odometer-log.schema";
 import {
   RUNT_OWNER_DOC_REQUIRED_MESSAGE,
   VerifikService,
@@ -318,6 +343,11 @@ export class GarageService {
     private readonly kvCache: KvCacheService,
     @Optional()
     private readonly securityAuditService?: SecurityAuditService,
+    @Optional()
+    @InjectModel(FuelLog.name)
+    private readonly fuelLogModel?: Model<FuelLogDocument>,
+    @Optional()
+    private readonly notificationsService?: NotificationsService,
   ) {}
 
   private async enforceRuntUserThrottle(userId: string): Promise<void> {
@@ -409,6 +439,7 @@ export class GarageService {
         eventModel: this.eventModel,
         orderModel: this.orderModel,
         alliedWorkshopModel: this.alliedWorkshopModel,
+        fuelLogModel: this.fuelLogModel,
       },
       this.usersService,
       userId,
@@ -458,6 +489,9 @@ export class GarageService {
     await this.motorcycleModel.deleteOne({ _id: motorcycleId });
     await this.maintenanceModel.deleteMany({ motorcycleId });
     await this.odometerModel.deleteMany({ motorcycleId });
+    if (this.fuelLogModel) {
+      await this.fuelLogModel.deleteMany({ motorcycleId });
+    }
 
     return { success: true, message: "Motocicleta eliminada del garaje" };
   }
@@ -831,6 +865,19 @@ export class GarageService {
     });
     if (!moto) throw new NotFoundException("Motocicleta no encontrada");
 
+    // Zero-Waste Verifik Guardrail: 30-day cooldown (bypassed automatically if SOAT/RTM expires in <= 15 days).
+    const cooldown = evaluateFullVerifikCooldown(moto);
+    if (!cooldown.allowed) {
+      return {
+        success: true,
+        servedFromCache: true,
+        cooldown,
+        motorcycle: moto,
+        runtUnavailable: false,
+        runtMessage: cooldown.message,
+      };
+    }
+
     if (!this.verifikService.isConfigured()) {
       throw new ServiceUnavailableException(
         "El servicio de verificación RUNT no está disponible en este momento.",
@@ -855,7 +902,11 @@ export class GarageService {
           .delete(`diag:verifik:${userId}:${moto.plate}`, true)
           .catch(() => {});
       }
-      return result;
+      return {
+        ...result,
+        servedFromCache: false,
+        cooldown: evaluateFullVerifikCooldown(moto),
+      };
     } catch (err: unknown) {
       if (err instanceof ServiceUnavailableException) {
         shouldCountAttempt = false;
@@ -867,6 +918,423 @@ export class GarageService {
       }
       await this.releaseRuntInFlightLock(userId);
     }
+  }
+
+  /**
+   * Dedicated single-endpoint SIMIT check protected by a strict 15-day MongoDB cooldown.
+   * Never invokes full RUNT/valuation/sinister endpoints, saving >80% in Verifik credits.
+   */
+  async checkMotorcycleSimit(userId: string, motorcycleId: string) {
+    const moto = await this.motorcycleModel.findOne({
+      _id: motorcycleId,
+      userId,
+    });
+    if (!moto) throw new NotFoundException("Motocicleta no encontrada");
+
+    const cooldown = evaluateSimitCooldown(moto);
+    if (!cooldown.allowed) {
+      return {
+        success: true,
+        servedFromCache: true,
+        cooldown,
+        finesCount: moto.finesCount ?? 0,
+        finesTotalAmount: moto.finesTotalAmount ?? 0,
+        finesStatus: moto.finesStatus ?? "DESCONOCIDO",
+        finesLastCheckedAt: moto.finesLastCheckedAt,
+        finesDetails: moto.finesDetails ?? [],
+        message: cooldown.message,
+      };
+    }
+
+    if (!this.verifikService.isConfigured()) {
+      throw new ServiceUnavailableException(
+        "El servicio SIMIT no está disponible en este momento.",
+      );
+    }
+
+    await this.enforceRuntUserThrottle(userId);
+    await this.acquireRuntInFlightLock(userId);
+    try {
+      const fines = await this.verifikService.getVehicleFines(moto.plate);
+      if (fines.status !== "DESCONOCIDO") {
+        moto.finesCount = fines.totalFines;
+        moto.finesTotalAmount = fines.totalAmount;
+        moto.finesStatus = fines.status ?? "VERIFICADO";
+        moto.finesLastCheckedAt = new Date(fines.lastCheckedAt);
+        moto.finesDetails = fines.fines as unknown as Record<string, unknown>[];
+        await moto.save();
+        await this.recordRuntUserAttempt(userId);
+      }
+      return {
+        success: true,
+        servedFromCache: false,
+        cooldown: evaluateSimitCooldown(moto),
+        finesCount: moto.finesCount ?? 0,
+        finesTotalAmount: moto.finesTotalAmount ?? 0,
+        finesStatus: moto.finesStatus ?? "DESCONOCIDO",
+        finesLastCheckedAt: moto.finesLastCheckedAt,
+        finesDetails: moto.finesDetails ?? [],
+        message:
+          fines.totalFines > 0
+            ? `Se encontraron ${fines.totalFines} comparendo(s) en SIMIT/Movilidad.`
+            : "Consulta oficial completada: sin multas registradas.",
+      };
+    } finally {
+      await this.releaseRuntInFlightLock(userId);
+    }
+  }
+
+  // ── Colombian Methodical Fuel Log & Analytics ─────────────────────────
+
+  async createFuelLog(
+    userId: string,
+    motorcycleId: string,
+    dto: CreateFuelLogDto,
+  ) {
+    if (!this.fuelLogModel) {
+      throw new ServiceUnavailableException(
+        "Módulo de tanqueos no disponible en este entorno.",
+      );
+    }
+    const moto = await this.motorcycleModel.findOne({
+      _id: motorcycleId,
+      userId,
+    });
+    if (!moto) throw new NotFoundException("Motocicleta no encontrada");
+
+    const { gallons, pricePerGallonCop, totalCostCop } = resolveFuelAmounts({
+      gallons: dto.gallons,
+      pricePerGallonCop: dto.pricePerGallonCop,
+      totalCostCop: dto.totalCostCop,
+    });
+
+    const parsedDate = dto.date ? new Date(dto.date) : new Date();
+    if (Number.isNaN(parsedDate.getTime())) {
+      throw new BadRequestException("Fecha de tanqueo inválida.");
+    }
+
+    const previousFuel = await this.fuelLogModel
+      .findOne({ userId, motorcycleId, odometerKm: { $lte: dto.odometerKm } })
+      .sort({ odometerKm: -1, date: -1 })
+      .lean();
+    const tripKm =
+      previousFuel && dto.odometerKm > previousFuel.odometerKm
+        ? dto.odometerKm - previousFuel.odometerKm
+        : null;
+
+    const created = await this.fuelLogModel.create({
+      userId,
+      motorcycleId,
+      date: parsedDate,
+      odometerKm: dto.odometerKm,
+      tripKm,
+      fuelType: dto.fuelType ?? FuelType.CORRIENTE,
+      gallons,
+      pricePerGallonCop,
+      totalCostCop,
+      isFullTank: dto.isFullTank ?? true,
+      stationBrand: dto.stationBrand?.trim() || "Otra",
+      stationName: dto.stationName?.trim() || null,
+      municipality: dto.municipality?.trim() || null,
+      department: dto.department?.trim() || null,
+      lat: typeof dto.lat === "number" ? dto.lat : null,
+      lng: typeof dto.lng === "number" ? dto.lng : null,
+      ridingCondition: dto.ridingCondition ?? RidingCondition.MIXED,
+      loadType: dto.loadType ?? RiderLoadType.SOLO,
+      usedAdditive: Boolean(dto.usedAdditive),
+      notes: dto.notes?.trim() ?? "",
+    });
+
+    if (dto.odometerKm > (moto.currentOdometerKm ?? 0)) {
+      moto.currentOdometerKm = dto.odometerKm;
+      moto.odometerLastUpdatedAt = new Date();
+      await moto.save();
+      await this.odometerModel.create({
+        userId,
+        motorcycleId,
+        odometerKm: dto.odometerKm,
+        recordedAt: parsedDate,
+        source: OdometerSource.MANUAL_QUICK,
+        referenceId: String(created._id),
+      });
+    }
+
+    const [allFuel, allMaint] = await Promise.all([
+      this.fuelLogModel
+        .find({ userId, motorcycleId })
+        .sort({ date: -1, odometerKm: -1 })
+        .limit(250)
+        .lean(),
+      this.maintenanceModel
+        .find({ motorcycleId })
+        .sort({ date: -1 })
+        .limit(200)
+        .lean(),
+    ]);
+
+    return {
+      success: true,
+      fuelLog: created,
+      analytics: computeFuelAndTcoAnalytics(allFuel, allMaint, moto),
+    };
+  }
+
+  async listFuelLogs(userId: string, motorcycleId: string) {
+    if (!this.fuelLogModel) {
+      return { fuelLogs: [], analytics: null };
+    }
+    const moto = await this.motorcycleModel
+      .findOne({ _id: motorcycleId, userId })
+      .lean();
+    if (!moto) throw new NotFoundException("Motocicleta no encontrada");
+
+    const [fuelLogs, maintLogs] = await Promise.all([
+      this.fuelLogModel
+        .find({ userId, motorcycleId })
+        .sort({ date: -1, odometerKm: -1 })
+        .limit(250)
+        .lean(),
+      this.maintenanceModel
+        .find({ motorcycleId })
+        .sort({ date: -1 })
+        .limit(200)
+        .lean(),
+    ]);
+
+    return {
+      fuelLogs,
+      analytics: computeFuelAndTcoAnalytics(fuelLogs, maintLogs, moto),
+    };
+  }
+
+  async deleteFuelLog(userId: string, motorcycleId: string, fuelLogId: string) {
+    if (!this.fuelLogModel) {
+      throw new NotFoundException("Registro de tanqueo no encontrado");
+    }
+    const deleted = await this.fuelLogModel.findOneAndDelete({
+      _id: fuelLogId,
+      userId,
+      motorcycleId,
+    });
+    if (!deleted) {
+      throw new NotFoundException("Registro de tanqueo no encontrado");
+    }
+    return { success: true, message: "Tanqueo eliminado" };
+  }
+
+  // ── Colombian Multi-City Pico y Placa & Pre-Rodada Trip Check ─────────
+
+  getPicoYPlacaCatalog() {
+    return {
+      departments: listPicoYPlacaDepartments(),
+    };
+  }
+
+  async evaluatePicoYPlacaForUser(
+    userId: string,
+    params: {
+      motorcycleId?: string;
+      plate?: string;
+      municipality?: string;
+      department?: string;
+    },
+  ) {
+    let plate = params.plate?.trim().toUpperCase() ?? "";
+    let municipality = params.municipality?.trim() ?? "";
+    let department = params.department?.trim() ?? "";
+
+    if (!plate) {
+      const moto = params.motorcycleId
+        ? await this.motorcycleModel
+            .findOne({ _id: params.motorcycleId, userId })
+            .lean()
+        : await this.motorcycleModel
+            .findOne({ userId })
+            .sort({ isPrimary: -1, createdAt: 1 })
+            .lean();
+      if (moto) {
+        plate = moto.plate;
+        municipality = municipality || moto.picoYPlacaCity || "Bogotá";
+        department = department || moto.picoYPlacaDepartment || "";
+      }
+    }
+
+    return evaluatePicoYPlacaForCity({
+      plate,
+      municipality: municipality || "Bogotá",
+      department: department || null,
+    });
+  }
+
+  async runTripCheck(userId: string, motorcycleId: string, dto: TripCheckDto) {
+    const moto = await this.motorcycleModel
+      .findOne({ _id: motorcycleId, userId })
+      .lean();
+    if (!moto) throw new NotFoundException("Motocicleta no encontrada");
+
+    const dep = new Date(dto.departureDate);
+    const ret = new Date(dto.returnDate);
+    if (Number.isNaN(dep.getTime()) || Number.isNaN(ret.getTime())) {
+      throw new BadRequestException("Fechas de salida y regreso inválidas.");
+    }
+    if (ret.getTime() < dep.getTime()) {
+      throw new BadRequestException(
+        "La fecha de regreso no puede ser anterior a la de salida.",
+      );
+    }
+
+    let eventTitle: string | null = null;
+    let destinationMunicipality = dto.destinationMunicipality?.trim() || null;
+    const destinationDepartment = dto.destinationDepartment?.trim() || null;
+    let distanceKm = dto.distanceKm ?? null;
+
+    if (dto.eventSlug?.trim()) {
+      const ev = await this.eventModel
+        .findOne({ slug: dto.eventSlug.trim() })
+        .lean();
+      if (ev) {
+        const evRecord = ev as unknown as Record<string, unknown>;
+        eventTitle = typeof evRecord.title === "string" ? evRecord.title : null;
+        if (!destinationMunicipality && typeof evRecord.location === "string") {
+          destinationMunicipality = evRecord.location;
+        }
+        if (!distanceKm && typeof evRecord.distanceKm === "number") {
+          distanceKm = evRecord.distanceKm;
+        }
+      }
+    }
+
+    const [maintLogs, odoLogs] = await Promise.all([
+      this.maintenanceModel
+        .find({ motorcycleId })
+        .sort({ date: -1 })
+        .limit(100)
+        .lean(),
+      this.odometerModel
+        .find({ motorcycleId })
+        .sort({ recordedAt: -1 })
+        .limit(10)
+        .lean(),
+    ]);
+
+    const odoEst = calculateOdometerEstimation(moto, odoLogs);
+    const health = calculatePredictiveHealth(
+      moto,
+      odoEst.intelligentEstimatedKm,
+      odoEst.inferredDailyRate,
+      maintLogs,
+      true,
+    );
+
+    return evaluateTripReadiness({
+      moto,
+      oilRemainingKm: health.oilRemainingKm,
+      departureDate: dep,
+      returnDate: ret,
+      destinationDepartment,
+      destinationMunicipality,
+      distanceKm,
+      eventTitle,
+    });
+  }
+
+  /**
+   * Daily $0-Verifik document expiry alert scanner triggered by Cloudflare Edge Cron.
+   * Scans MongoDB Atlas dates only (30, 15, 7, 1, 0 days) and deduplicates per expiry date.
+   */
+  async dispatchDocumentExpiryAlerts(): Promise<{
+    scannedMotorcycles: number;
+    alertsSent: number;
+  }> {
+    if (!this.notificationsService) {
+      return { scannedMotorcycles: 0, alertsSent: 0 };
+    }
+    const now = Date.now();
+    const horizon = new Date(now + 31 * 86_400_000);
+    const pastWindow = new Date(now - 2 * 86_400_000);
+
+    const candidates = await this.motorcycleModel
+      .find({
+        $or: [
+          { soatExpiryDate: { $gte: pastWindow, $lte: horizon } },
+          { rtmExpiryDate: { $gte: pastWindow, $lte: horizon } },
+          { licenseExpiryDate: { $gte: pastWindow, $lte: horizon } },
+          { allRiskExpiryDate: { $gte: pastWindow, $lte: horizon } },
+        ],
+      })
+      .limit(500);
+
+    const thresholds = [30, 15, 7, 1, 0];
+    let alertsSent = 0;
+
+    for (const moto of candidates) {
+      const sentMap: Record<string, string> = {
+        ...(moto.lastAlertSentMap ?? {}),
+      };
+      let dirty = false;
+
+      const checks: Array<{ key: string; label: string; date: Date | null }> = [
+        { key: "soat", label: "SOAT", date: moto.soatExpiryDate },
+        {
+          key: "rtm",
+          label: "Revisión Técnico-Mecánica (RTM)",
+          date: moto.rtmExpiryDate,
+        },
+        {
+          key: "license",
+          label: "Licencia de Conducción",
+          date: moto.licenseExpiryDate,
+        },
+        {
+          key: "allRisk",
+          label: "Seguro Todo Riesgo",
+          date: moto.allRiskExpiryDate,
+        },
+      ];
+
+      for (const item of checks) {
+        if (!item.date) continue;
+        const daysLeft = Math.ceil((item.date.getTime() - now) / 86_400_000);
+        const matched = thresholds.find((t) => daysLeft === t);
+        if (matched === undefined) continue;
+
+        const expiryIso = item.date.toISOString().slice(0, 10);
+        const dedupeKey = `${item.key}:${matched}d`;
+        if (sentMap[dedupeKey] === expiryIso) continue;
+
+        const urgencyText =
+          matched === 0
+            ? `vence HOY (${expiryIso})`
+            : `vence en ${matched} día(s) (${expiryIso})`;
+
+        await this.notificationsService.create({
+          userId: moto.userId,
+          type: "garage_document_alert",
+          title: `Alerta ${item.label} · ${moto.plate}`,
+          message: `Tu ${item.label} para ${moto.brand} ${moto.modelLine} (${moto.plate}) ${urgencyText}. Renuévalo a tiempo para rodar sin comparendos.`,
+          priority: matched <= 7 ? "high" : "medium",
+          relatedReference: String(moto._id),
+          notifyCategory: "Garaje y Documentos",
+          metadata: {
+            motorcycleId: String(moto._id),
+            plate: moto.plate,
+            documentType: item.key,
+            daysLeft: matched,
+            expiryDate: expiryIso,
+          },
+        });
+        sentMap[dedupeKey] = expiryIso;
+        dirty = true;
+        alertsSent += 1;
+      }
+
+      if (dirty) {
+        moto.lastAlertSentMap = sentMap;
+        await moto.save();
+      }
+    }
+
+    return { scannedMotorcycles: candidates.length, alertsSent };
   }
 
   private async resolveProfileMotorcycle(

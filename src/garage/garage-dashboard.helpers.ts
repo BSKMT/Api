@@ -4,6 +4,7 @@ import type { GarageMotorcycleDocument } from "./schemas/garage-motorcycle.schem
 import type { MaintenanceLogDocument } from "./schemas/maintenance-log.schema";
 import type { OdometerLogDocument } from "./schemas/odometer-log.schema";
 import type { AlliedWorkshopDocument } from "./schemas/allied-workshop.schema";
+import type { FuelLogDocument } from "./schemas/fuel-log.schema";
 import type { EventRegistrationDocument } from "../events/schemas/event-registration.schema";
 import type { EventDocument } from "../events/schemas/event.schema";
 import type { OrderDocument } from "../shop/schemas/order.schema";
@@ -27,6 +28,17 @@ import {
   type AlliedVoucherItem,
   type TcoResult,
 } from "./garage-health.helpers";
+import {
+  computeFuelAndTcoAnalytics,
+  computeSixPillarBikeHealth,
+} from "./garage-fuel.helpers";
+import {
+  evaluateFullVerifikCooldown,
+  evaluateSimitCooldown,
+} from "./verifik-cooldown.helpers";
+import { evaluatePicoYPlacaForCity } from "./pico-y-placa-colombia.helpers";
+import { MaintenanceType } from "./schemas/maintenance-log.schema";
+import { hasPartIntervention } from "./garage-calc.helpers";
 
 export interface GarageDashboardModels {
   motorcycleModel: Model<GarageMotorcycleDocument>;
@@ -36,6 +48,7 @@ export interface GarageDashboardModels {
   orderModel: Model<OrderDocument>;
   alliedWorkshopModel?: Model<AlliedWorkshopDocument>;
   eventModel?: Model<EventDocument>;
+  fuelLogModel?: Model<FuelLogDocument>;
 }
 
 export async function executeGetDashboard(
@@ -52,6 +65,7 @@ export async function executeGetDashboard(
     orderModel,
     alliedWorkshopModel,
     eventModel,
+    fuelLogModel,
   } = models;
   const user = await usersService.findById(userId);
   if (!user) {
@@ -90,26 +104,34 @@ export async function executeGetDashboard(
     userId,
     eventModel,
   );
-  const [maintenanceLogs, odometerLogs, dbWorkshops] = await Promise.all([
-    maintenanceModel
-      .find({ motorcycleId: motoId })
-      .sort({ date: -1 })
-      .limit(200)
-      .lean(),
-    odometerModel
-      .find({ motorcycleId: motoId })
-      .sort({ recordedAt: -1 })
-      .limit(10)
-      .lean(),
-    alliedWorkshopModel
-      ? alliedWorkshopModel
-          .find({ isActive: true })
-          .select("-__v")
-          .limit(100)
-          .lean()
-          .exec()
-      : Promise.resolve([]),
-  ]);
+  const [maintenanceLogs, odometerLogs, dbWorkshops, fuelLogs] =
+    await Promise.all([
+      maintenanceModel
+        .find({ motorcycleId: motoId })
+        .sort({ date: -1 })
+        .limit(200)
+        .lean(),
+      odometerModel
+        .find({ motorcycleId: motoId })
+        .sort({ recordedAt: -1 })
+        .limit(10)
+        .lean(),
+      alliedWorkshopModel
+        ? alliedWorkshopModel
+            .find({ isActive: true })
+            .select("-__v")
+            .limit(100)
+            .lean()
+            .exec()
+        : Promise.resolve([]),
+      fuelLogModel
+        ? fuelLogModel
+            .find({ motorcycleId: motoId, userId })
+            .sort({ date: -1, odometerKm: -1 })
+            .limit(250)
+            .lean()
+        : Promise.resolve([]),
+    ]);
 
   const activeWorkshops =
     dbWorkshops && dbWorkshops.length > 0 ? dbWorkshops : ALLIED_WORKSHOPS;
@@ -138,6 +160,41 @@ export async function executeGetDashboard(
     odoData.intelligentEstimatedKm,
     maintenanceLogs,
   );
+  const fuelAnalytics = computeFuelAndTcoAnalytics(
+    fuelLogs,
+    maintenanceLogs,
+    activeMoto,
+  );
+  const hasOilLog = maintenanceLogs.some((m) =>
+    hasPartIntervention(m, MaintenanceType.OIL_CHANGE, ["aceite"]),
+  );
+  const bikeHealth = computeSixPillarBikeHealth({
+    soatExpiryDate: activeMoto.soatExpiryDate,
+    rtmExpiryDate: activeMoto.rtmExpiryDate,
+    licenseExpiryDate: activeMoto.licenseExpiryDate,
+    finesCount: activeMoto.finesCount,
+    finesStatus: activeMoto.finesStatus,
+    finesLastCheckedAt: activeMoto.finesLastCheckedAt,
+    currentOdometerKm: activeMoto.currentOdometerKm,
+    oilLifePercent: predictiveHealth.oilLifePercent,
+    hasOilLog,
+  });
+  const userContact =
+    (user.profile?.["datos-contacto"] as Record<string, unknown> | undefined) ??
+    null;
+  const fallbackCity =
+    typeof userContact?.ciudad === "string" && userContact.ciudad.trim()
+      ? userContact.ciudad.trim()
+      : "Bogotá";
+  const picoYPlaca = evaluatePicoYPlacaForCity({
+    plate: activeMoto.plate,
+    municipality: activeMoto.picoYPlacaCity ?? fallbackCity,
+    department: activeMoto.picoYPlacaDepartment ?? null,
+  });
+  const verifikCooldown = {
+    fullDiagnostic: evaluateFullVerifikCooldown(activeMoto),
+    simit: evaluateSimitCooldown(activeMoto),
+  };
   const userLegalProfile =
     (user.profile?.["documentacion-legal"] as
       Record<string, unknown> | undefined) ?? null;
@@ -162,7 +219,16 @@ export async function executeGetDashboard(
       lastCheckInDate: odoData.lastUpdateDate,
     },
     predictiveHealth: predictiveHealth.report,
-    tco,
+    tco: {
+      ...tco,
+      totalFuelSpent: fuelAnalytics.totalFuelSpentCop,
+      realTotalCostPerKm: fuelAnalytics.realTotalCostPerKmCop ?? tco.costPerKm,
+    },
+    bikeHealth,
+    fuelLogs,
+    fuelAnalytics,
+    picoYPlaca,
+    verifikCooldown,
     documentAlerts,
     maintenanceLogs,
     alliedWorkshops: activeWorkshops,

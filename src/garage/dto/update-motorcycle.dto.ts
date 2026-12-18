@@ -2,6 +2,7 @@ import {
   IsDateString,
   IsEnum,
   IsInt,
+  IsNumber,
   IsOptional,
   IsString,
   Matches,
@@ -103,4 +104,39 @@ export class UpdateMotorcycleDto {
   @IsString()
   @MaxLength(60)
   runtDocumentType?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  allRiskInsurer?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  allRiskPolicyNumber?: string;
+
+  @IsOptional()
+  @IsDateString()
+  allRiskExpiryDate?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(30)
+  allRiskAssistancePhone?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  picoYPlacaDepartment?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  picoYPlacaCity?: string;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0.5)
+  @Max(20)
+  tankCapacityGallons?: number;
 }
