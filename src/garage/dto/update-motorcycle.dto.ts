@@ -122,7 +122,7 @@ export class UpdateMotorcycleDto {
   @IsOptional()
   @IsString()
   @MaxLength(30)
-  @Matches(/^(?:|[0-9+*#\s()-]{3,30})$/, {
+  @Matches(/^(?:[0-9+*#\s()-]{3,30})?$/, {
     message: "Teléfono de asistencia inválido",
   })
   allRiskAssistancePhone?: string;

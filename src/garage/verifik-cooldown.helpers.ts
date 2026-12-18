@@ -22,7 +22,10 @@ export interface VerifikCooldownDecision {
   message: string;
 }
 
-function parseValidDate(value: Date | string | null | undefined): Date | null {
+type CooldownDateInput = Date | string | null | undefined;
+type CooldownDateValue = Date | string | null;
+
+function parseValidDate(value: CooldownDateInput): Date | null {
   if (!value) return null;
   const parsed = value instanceof Date ? value : new Date(value);
   return Number.isNaN(parsed.getTime()) ? null : parsed;
@@ -33,8 +36,8 @@ function parseValidDate(value: Date | string | null | undefined): Date | null {
  * and any external per-(user, plate) KV cooldown record, defeating plate-swap resets.
  */
 export function pickLatestCooldownDate(
-  primary: Date | string | null | undefined,
-  secondary?: Date | string | null,
+  primary: CooldownDateInput,
+  secondary?: CooldownDateValue,
 ): Date | null {
   const a = parseValidDate(primary);
   const b = parseValidDate(secondary);
@@ -42,10 +45,7 @@ export function pickLatestCooldownDate(
   return a ?? b;
 }
 
-function daysUntilDate(
-  date: Date | string | null | undefined,
-  nowMs: number,
-): number | null {
+function daysUntilDate(date: CooldownDateInput, nowMs: number): number | null {
   const parsed = parseValidDate(date);
   if (!parsed) return null;
   return Math.ceil((parsed.getTime() - nowMs) / DAY_MS);
@@ -90,7 +90,7 @@ export function evaluateFullVerifikCooldown(
     "fullDiagnosticLastSyncedAt" | "soatExpiryDate" | "rtmExpiryDate"
   > & { isRuntVerified?: boolean },
   nowMs = Date.now(),
-  externalLastSyncedAt?: Date | string | null,
+  externalLastSyncedAt?: CooldownDateValue,
 ): VerifikCooldownDecision {
   const lastSync = pickLatestCooldownDate(
     moto.fullDiagnosticLastSyncedAt,
@@ -155,7 +155,7 @@ export function evaluateFullVerifikCooldown(
 export function evaluateSimitCooldown(
   moto: Pick<GarageMotorcycle, "finesLastCheckedAt" | "finesStatus">,
   nowMs = Date.now(),
-  externalLastCheckedAt?: Date | string | null,
+  externalLastCheckedAt?: CooldownDateValue,
 ): VerifikCooldownDecision {
   const externalDate = parseValidDate(externalLastCheckedAt);
   const lastCheck = pickLatestCooldownDate(
