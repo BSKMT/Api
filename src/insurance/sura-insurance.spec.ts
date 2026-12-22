@@ -23,6 +23,10 @@ import { checkAdminModulePermissions } from "../common/guards/roles.guard";
 import { GestionGuard } from "../common/guards/gestion.guard";
 import { UserRole, UserSubrole } from "../users/schemas/user.schema";
 import { isCsrfExemptPath } from "../bootstrap/security";
+import { SuraIntegrationConfigSchema } from "./schemas/sura-integration-config.schema";
+import { SuraQuoteSchema } from "./schemas/sura-quote.schema";
+import { SuraPolicyIssuanceSchema } from "./schemas/sura-policy-issuance.schema";
+import { SuraQuoteQuotaSchema } from "./schemas/sura-quote-quota.schema";
 import type { SuraQuotePlanNode } from "./sura.types";
 
 function makeConfigService(
@@ -453,5 +457,17 @@ describe("SURA Movilidad Integration — Mappers, Catalog & Security Invariants"
         }),
       ),
     ).toBe(true);
+  });
+
+  it("compiles all 4 SURA Mongoose schemas cleanly with explicit union types", () => {
+    expect(SuraIntegrationConfigSchema.path("environment")).toBeDefined();
+    expect(SuraIntegrationConfigSchema.path("activeModality")).toBeDefined();
+    expect(SuraQuoteSchema.path("modality")).toBeDefined();
+    expect(SuraQuoteSchema.path("environment")).toBeDefined();
+    expect(SuraQuoteSchema.path("status")).toBeDefined();
+    expect(SuraPolicyIssuanceSchema.path("modality")).toBeDefined();
+    expect(SuraPolicyIssuanceSchema.path("environment")).toBeDefined();
+    expect(SuraPolicyIssuanceSchema.path("status")).toBeDefined();
+    expect(SuraQuoteQuotaSchema.path("userId")).toBeDefined();
   });
 });

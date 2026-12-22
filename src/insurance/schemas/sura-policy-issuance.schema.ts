@@ -10,7 +10,7 @@ export type SuraPolicyIssuanceDocument = SuraPolicyIssuance & Document;
 
 @Schema({ _id: false })
 export class SuraIssuanceStatusEvent {
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   status!: SuraIssuanceStatus;
 
   @Prop({ type: String, default: null })
@@ -19,22 +19,22 @@ export class SuraIssuanceStatusEvent {
   @Prop({ type: String, default: null })
   message!: string | null;
 
-  @Prop({ required: true, default: () => new Date() })
+  @Prop({ type: Date, required: true, default: () => new Date() })
   at!: Date;
 }
 
 @Schema({ _id: false })
 export class SuraInternalNote {
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   authorId!: string;
 
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   authorName!: string;
 
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   note!: string;
 
-  @Prop({ required: true, default: () => new Date() })
+  @Prop({ type: Date, required: true, default: () => new Date() })
   createdAt!: Date;
 }
 
@@ -58,6 +58,7 @@ export class SuraPolicyIssuance {
   numeroCotizacion!: string;
 
   @Prop({
+    type: String,
     required: true,
     enum: ["individual", "convenio", "colectiva"],
     default: "individual",
@@ -65,6 +66,7 @@ export class SuraPolicyIssuance {
   modality!: SuraModality;
 
   @Prop({
+    type: String,
     required: true,
     enum: ["lab", "production"],
     default: "lab",
@@ -90,6 +92,7 @@ export class SuraPolicyIssuance {
   vehicleSummary!: string | null;
 
   @Prop({
+    type: String,
     required: true,
     enum: [
       "issuing",

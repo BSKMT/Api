@@ -66,6 +66,7 @@ export class SuraQuote {
   motorcycleId!: string | null;
 
   @Prop({
+    type: String,
     required: true,
     enum: ["individual", "convenio", "colectiva"],
     default: "individual",
@@ -73,6 +74,7 @@ export class SuraQuote {
   modality!: SuraModality;
 
   @Prop({
+    type: String,
     required: true,
     enum: ["lab", "production"],
     default: "lab",
@@ -80,6 +82,7 @@ export class SuraQuote {
   environment!: SuraEnvironment;
 
   @Prop({
+    type: String,
     required: true,
     enum: ["quoted", "partially_quoted", "business_error", "expired", "issued"],
     default: "quoted",

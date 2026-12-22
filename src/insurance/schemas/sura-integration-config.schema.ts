@@ -36,6 +36,7 @@ export class SuraIntegrationConfig {
   enabled!: boolean;
 
   @Prop({
+    type: String,
     required: true,
     enum: ["lab", "production"],
     default: "lab",
@@ -43,6 +44,7 @@ export class SuraIntegrationConfig {
   environment!: SuraEnvironment;
 
   @Prop({
+    type: String,
     required: true,
     enum: ["individual", "convenio", "colectiva"],
     default: "individual",
