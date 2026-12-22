@@ -22,7 +22,7 @@ import { Reflector } from "@nestjs/core";
 import { checkAdminModulePermissions } from "../common/guards/roles.guard";
 import { GestionGuard } from "../common/guards/gestion.guard";
 import { UserRole, UserSubrole } from "../users/schemas/user.schema";
-import { isCsrfExemptPath } from "../bootstrap/security";
+import { evaluateOriginAccess, isCsrfExemptPath } from "../bootstrap/security";
 import { SuraIntegrationConfigSchema } from "./schemas/sura-integration-config.schema";
 import { SuraQuoteSchema } from "./schemas/sura-quote.schema";
 import { SuraPolicyIssuanceSchema } from "./schemas/sura-policy-issuance.schema";
@@ -398,9 +398,22 @@ describe("SURA Movilidad Integration — Mappers, Catalog & Security Invariants"
     expect(
       isCsrfExemptPath("/api/internal/insurance/sura/../admin/config"),
     ).toBe(false);
+    expect(
+      isCsrfExemptPath("/api/payments/internal/cron/reconcile-invoicing"),
+    ).toBe(true);
+    expect(
+      evaluateOriginAccess(
+        {
+          headers: {},
+          path: "/api/payments/internal/cron/reconcile-invoicing",
+        },
+        "a".repeat(64),
+        true,
+      ),
+    ).toEqual({ allowed: true, verified: false });
   });
 
-  it("SURA-SEC-01: blocks support-only or membership-only ADMIN on /api/gestion/insurance/*", () => {
+  it("SURA-SEC-01: blocks support-only or membership-only ADMIN on /api/gestion/insurance/* including traversal & double-slash variants", () => {
     const reflector = {
       getAllAndOverride: () => [
         UserSubrole.LIDER_SEGUROS,
@@ -411,30 +424,57 @@ describe("SURA Movilidad Integration — Mappers, Catalog & Security Invariants"
     } as unknown as Reflector;
     const guard = new GestionGuard(reflector);
 
-    const makeCtx = (user: Record<string, unknown>): ExecutionContext =>
+    const makeCtx = (
+      user: Record<string, unknown>,
+      url = "/api/gestion/insurance/issuances",
+    ): ExecutionContext =>
       ({
         getHandler: () => ({}),
         getClass: () => ({}),
         switchToHttp: () => ({
           getRequest: () => ({
             method: "GET",
-            originalUrl: "/api/gestion/insurance/issuances",
-            url: "/api/gestion/insurance/issuances",
+            originalUrl: url,
+            url,
             user,
           }),
         }),
       }) as unknown as ExecutionContext;
 
+    const supportOnlyAdmin = {
+      userId: "u-admin-support",
+      role: UserRole.ADMIN,
+      authPortal: "console",
+      adminPermissions: ["support", "membership"],
+    };
+
+    expect(() => guard.canActivate(makeCtx(supportOnlyAdmin))).toThrow(
+      /insurance/i,
+    );
+
     expect(() =>
       guard.canActivate(
-        makeCtx({
-          userId: "u-admin-support",
-          role: UserRole.ADMIN,
-          authPortal: "console",
-          adminPermissions: ["support", "membership"],
-        }),
+        makeCtx(supportOnlyAdmin, "//api/gestion/insurance/issuances"),
       ),
     ).toThrow(/insurance/i);
+
+    expect(() =>
+      guard.canActivate(
+        makeCtx(supportOnlyAdmin, "/%61pi/gestion/insurance/issuances"),
+      ),
+    ).toThrow(/insurance/i);
+
+    expect(() =>
+      guard.canActivate(
+        makeCtx(supportOnlyAdmin, "/api/gestion/insurance/../membresias"),
+      ),
+    ).toThrow(/no permitida/i);
+
+    expect(() =>
+      guard.canActivate(
+        makeCtx(supportOnlyAdmin, "/api/gestion/insurance\\issuances"),
+      ),
+    ).toThrow(/no permitida/i);
 
     expect(
       guard.canActivate(

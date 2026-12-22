@@ -41,7 +41,10 @@ function getPathWithoutQuery(rawUrl: string): string {
       ? normalized.slice(0, -1)
       : normalized;
 
-  if (cleanPath.split("/").includes("..")) {
+  if (
+    decoded.includes("\\") ||
+    cleanPath.split("/").some((seg) => seg === "." || seg === "..")
+  ) {
     throw new ForbiddenException("Ruta no permitida");
   }
   return cleanPath;

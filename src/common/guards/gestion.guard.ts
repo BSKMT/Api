@@ -26,6 +26,27 @@ const FASCIA_ALLOWED_PORTALS = new Set<string>([
   "superadmin",
 ]);
 
+function canonicalizeGestionPath(rawUrl = ""): string {
+  const qIdx = rawUrl.indexOf("?");
+  const pathPart = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathPart);
+  } catch {
+    throw new ForbiddenException("Ruta de gestión inválida");
+  }
+  if (
+    decoded.includes("\\") ||
+    decoded.split("/").some((seg) => seg === "." || seg === "..")
+  ) {
+    throw new ForbiddenException("Ruta de gestión no permitida");
+  }
+  const normalized = decoded.replace(/\/+/g, "/").toLowerCase().trim();
+  return normalized.length > 1 && normalized.endsWith("/")
+    ? normalized.slice(0, -1)
+    : normalized;
+}
+
 const SUBROLE_TO_ADMIN_MODULE: Record<string, string> = {
   [UserSubrole.LIDER_CURSOS]: "courses",
   [UserSubrole.GESTOR_CURSOS]: "courses",
@@ -63,7 +84,7 @@ export class GestionGuard implements CanActivate {
         "Acceso denegado: ruta de gestión sin subroles operativos definidos (Fail-Closed)",
       );
     }
-    const cleanPath = rawUrl.split("?")[0].toLowerCase();
+    const cleanPath = canonicalizeGestionPath(rawUrl);
     const isGestionInsuranceRoute =
       cleanPath === "/api/gestion/insurance" ||
       cleanPath.startsWith("/api/gestion/insurance/");

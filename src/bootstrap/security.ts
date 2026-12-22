@@ -27,6 +27,8 @@ const CSRF_EXEMPT_PATHS = new Set([
   "/api/membership/internal/cron/sweep-pending",
   "/api/events/internal/cron/sweep-stale-registrations",
   "/api/shop/internal/cron/expire-pending",
+  "/api/payments/internal/cron/reconcile-invoicing",
+  "/api/garage/internal/cron/document-alerts",
   "/api/internal/webhooks/bird/realtime",
   "/api/garage/allied/service-order",
   "/api/notifications/renewal-reminder",
@@ -144,6 +146,7 @@ const VERCEL_INTERNAL_PATHS = new Set([
   "/api/membership/internal/cron/sweep-pending",
   "/api/events/internal/cron/sweep-stale-registrations",
   "/api/shop/internal/cron/expire-pending",
+  "/api/payments/internal/cron/reconcile-invoicing",
   "/api/garage/internal/cron/document-alerts",
   "/api/internal/insurance/sura/cron/sweep-pending",
 ]);
