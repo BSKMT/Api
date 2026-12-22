@@ -255,6 +255,21 @@ export class AdminSettingsService {
       await db.collection("garage_fuel_logs").deleteMany(userIdFilter);
       await db.collection("rider_trips").deleteMany(userIdFilter);
       await db.collection("rider_saved_places").deleteMany(userIdFilter);
+      await db.collection("sura_quotes").deleteMany(userIdFilter);
+      await db.collection("sura_quote_quotas").deleteMany(userIdFilter);
+      await db.collection("sura_policy_issuances").updateMany(userIdFilter, {
+        $set: {
+          vehiclePiiEncrypted: null,
+          partiesPiiEncrypted: null,
+          platePreview: null,
+          vehicleSummary: null,
+          policyNumber: null,
+          suraMessage: null,
+          impedimentos: [],
+          statusHistory: [],
+          internalNotes: [],
+        },
+      });
 
       // SEC-08: Purge deleted user from active/historical convoys and promote/deactivate groups cleanly
       const userConvoys = await db

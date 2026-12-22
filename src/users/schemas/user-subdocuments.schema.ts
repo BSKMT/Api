@@ -115,6 +115,10 @@ export enum UserSubrole {
   LIDER_ATENCION_MIEMBRO = "lider_atencion_miembro",
   GESTOR_ATENCION_MIEMBRO = "gestor_atencion_miembro",
   LIDER_COMUNIDAD = "lider_comunidad",
+
+  // SEGUROS MOVILIDAD SURA
+  LIDER_SEGUROS = "lider_seguros",
+  GESTOR_SEGUROS = "gestor_seguros",
 }
 
 export enum CreditType {

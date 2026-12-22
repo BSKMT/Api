@@ -41,6 +41,8 @@ const SUBROLE_TO_ADMIN_MODULE: Record<string, string> = {
   [UserSubrole.LIDER_ATENCION_MIEMBRO]: "support",
   [UserSubrole.GESTOR_ATENCION_MIEMBRO]: "support",
   [UserSubrole.LIDER_COMUNIDAD]: "support",
+  [UserSubrole.LIDER_SEGUROS]: "insurance",
+  [UserSubrole.GESTOR_SEGUROS]: "insurance",
 };
 
 @Injectable()
@@ -62,6 +64,17 @@ export class GestionGuard implements CanActivate {
       );
     }
     const cleanPath = rawUrl.split("?")[0].toLowerCase();
+    const isGestionInsuranceRoute =
+      cleanPath === "/api/gestion/insurance" ||
+      cleanPath.startsWith("/api/gestion/insurance/");
+    if (isGestionInsuranceRoute) {
+      if (adminPerms.includes("insurance")) {
+        return true;
+      }
+      throw new ForbiddenException(
+        "Acceso denegado: tu rol de administrador requiere permiso 'insurance' para este módulo de gestión",
+      );
+    }
     const isGestionInventoryRoute =
       cleanPath === "/api/gestion/inventario" ||
       cleanPath.startsWith("/api/gestion/inventario/");

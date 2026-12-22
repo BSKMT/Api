@@ -30,10 +30,11 @@ const CSRF_EXEMPT_PATHS = new Set([
   "/api/internal/webhooks/bird/realtime",
   "/api/garage/allied/service-order",
   "/api/notifications/renewal-reminder",
+  "/api/internal/insurance/sura/cron/sweep-pending",
 ]);
 
 const INTERNAL_EDGE_WORKFLOW_PATH_PATTERN =
-  /^\/api\/internal\/membership\/[a-z0-9_-]{1,64}\/(?:activate|sweep-expiration)$/;
+  /^\/api\/internal\/(?:membership\/[a-z0-9_-]{1,64}\/(?:activate|sweep-expiration)|insurance\/sura\/[0-9a-f]{24}\/poll-status)$/;
 
 function normalizeSecurityPath(rawPath = ""): string | null {
   let decoded: string;
@@ -144,6 +145,7 @@ const VERCEL_INTERNAL_PATHS = new Set([
   "/api/events/internal/cron/sweep-stale-registrations",
   "/api/shop/internal/cron/expire-pending",
   "/api/garage/internal/cron/document-alerts",
+  "/api/internal/insurance/sura/cron/sweep-pending",
 ]);
 
 function isVercelInternalCronOrHealthPath(rawPath = ""): boolean {

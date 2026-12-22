@@ -196,4 +196,24 @@ export interface EnvironmentConfig {
    * VULN-08: Comma-separated list of E.164 country prefixes allowed for SMS dispatches (default: "+57").
    */
   ALLOWED_SMS_PREFIXES?: string;
+
+  /**
+   * SURA Movilidad — API de Cotización y Expedición de Seguros de Vehículos (v1.0.0).
+   * Credenciales server-side únicamente (x-apikey). Si faltan o SURA_ENABLED=false,
+   * los endpoints degradan limpiamente con HTTP 503 sin datos sintéticos.
+   */
+  SURA_ENABLED?: boolean;
+  SURA_ENV?: "lab" | "production";
+  SURA_QUOTE_API_URL?: string;
+  SURA_ISSUE_API_URL?: string;
+  SURA_API_KEY?: string;
+  SURA_ISSUE_API_KEY?: string;
+  SURA_TIMEOUT_MS?: number;
+  SURA_ADVISOR_CODE?: string;
+  SURA_OFFICE_CODE?: string;
+  SURA_ADVISOR_DNI?: string;
+  SURA_ORG_CODE?: string;
+  SURA_CHANNEL_CODE?: string;
+  SURA_AGREEMENT_POLICY_NUMBER?: string;
+  SURA_COLLECTIVE_POLICY_NUMBER?: string;
 }

@@ -273,6 +273,20 @@ export function applyRuntSync(
     updatedFields.push("vinOrEngineNumber");
   }
   if (
+    runtRecord.vinOrChassis &&
+    moto.chassisNumber !== runtRecord.vinOrChassis
+  ) {
+    moto.chassisNumber = runtRecord.vinOrChassis;
+    updatedFields.push("chassisNumber");
+  }
+  if (
+    runtRecord.engineNumber &&
+    moto.engineNumber !== runtRecord.engineNumber
+  ) {
+    moto.engineNumber = runtRecord.engineNumber;
+    updatedFields.push("engineNumber");
+  }
+  if (
     (!moto.displacementCc || moto.displacementCc === 250) &&
     runtRecord.displacementCc
   ) {

@@ -320,7 +320,11 @@ export class TelemetryService {
     return trip;
   }
 
-  async updateTrip(userId: string, clientRideId: string, dto: UpdateTripDto) {
+  async updateTrip(
+    userId: string,
+    clientRideId: string,
+    dto: UpdateTripDto,
+  ): Promise<Record<string, unknown>> {
     const patch: Record<string, unknown> = {};
     if (dto.title !== undefined) patch.title = dto.title.trim();
     if (dto.transportMode !== undefined)

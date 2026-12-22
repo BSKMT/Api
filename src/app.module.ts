@@ -36,6 +36,7 @@ import { SecurityAuditModule } from "./common/audit/security-audit.module";
 import { TicketsModule } from "./tickets/tickets.module";
 import { MapboxModule } from "./mapbox/mapbox.module";
 import { TelemetryModule } from "./telemetry/telemetry.module";
+import { InsuranceModule } from "./insurance/insurance.module";
 
 @Module({
   controllers: [AppController],
@@ -62,6 +63,20 @@ import { TelemetryModule } from "./telemetry/telemetry.module";
           "celular",
           "email",
           "accountNumber",
+          "x-apikey",
+          "numeroIdentificacion",
+          "chasis",
+          "chassis",
+          "motor",
+          "engine",
+          "numeroPoliza",
+          "policyNumber",
+          "platePreview",
+          "numeroContrato",
+          "detalleDireccion",
+          "correoElectronico",
+          "fechaExpedicionDocumento",
+          "insuredDocumentExpeditionDate",
         ],
         patterns: [
           /b[km]_(?:us1|eu1)_[A-Za-z0-9._-]+/g,
@@ -78,7 +93,10 @@ import { TelemetryModule } from "./telemetry/telemetry.module";
           ignore: (url: string) =>
             url.includes("verifik.co") ||
             url.includes("verifik.app") ||
-            url.includes("api.cloudflare.com"),
+            url.includes("api.cloudflare.com") ||
+            url.includes("labsura.com") ||
+            url.includes("sura.co") ||
+            url.includes("segurossura.com.co"),
         },
       },
     }),
@@ -142,6 +160,7 @@ import { TelemetryModule } from "./telemetry/telemetry.module";
     TicketsModule,
     MapboxModule,
     TelemetryModule,
+    InsuranceModule,
   ],
   providers: [
     {

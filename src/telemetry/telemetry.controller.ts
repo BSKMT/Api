@@ -104,7 +104,7 @@ export class TelemetryController {
     @Req() req: AuthenticatedTelemetryRequest,
     @Param("clientRideId") clientRideId: string,
     @Body() dto: UpdateTripDto,
-  ) {
+  ): Promise<Record<string, unknown>> {
     return this.telemetryService.updateTrip(req.user.userId, clientRideId, dto);
   }
 

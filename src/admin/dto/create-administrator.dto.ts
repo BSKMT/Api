@@ -22,6 +22,7 @@ export const VALID_ADMIN_MODULES = [
   "eliminations",
   "config",
   "support",
+  "insurance",
   "*",
 ] as const;
 

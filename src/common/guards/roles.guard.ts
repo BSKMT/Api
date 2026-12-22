@@ -23,6 +23,7 @@ const ADMIN_MODULE_MAP: Record<string, string> = {
   "/api/admin/settings": "eliminations",
   "/api/admin/config": "config",
   "/api/admin/support": "support",
+  "/api/admin/insurance": "insurance",
 };
 
 function getPathWithoutQuery(rawUrl: string): string {

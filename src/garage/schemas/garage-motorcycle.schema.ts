@@ -34,6 +34,12 @@ export class GarageMotorcycle {
   vinOrEngineNumber!: string | null;
 
   @Prop({ type: String, default: null, trim: true })
+  chassisNumber!: string | null;
+
+  @Prop({ type: String, default: null, trim: true })
+  engineNumber!: string | null;
+
+  @Prop({ type: String, default: null, trim: true })
   nickname!: string | null;
 
   @Prop({ type: String, default: "Negro", trim: true })

@@ -22,6 +22,9 @@ export enum NotificationType {
   INVOICE_CREATED = "invoice_created",
   INVOICE_EMAILED = "invoice_emailed",
   INVOICE_FAILED = "invoice_failed",
+  INSURANCE_ISSUANCE_SUBMITTED = "insurance_issuance_submitted",
+  INSURANCE_POLICY_ISSUED = "insurance_policy_issued",
+  INSURANCE_ISSUANCE_IMPEDIMENTS = "insurance_issuance_impediments",
 }
 
 export enum NotificationPriority {

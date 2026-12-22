@@ -36,6 +36,8 @@ function clearRuntVerificationFlags(moto: GarageMotorcycleDocument): void {
 function clearAllPlateDiagnostics(moto: GarageMotorcycleDocument): void {
   clearRuntVerificationFlags(moto);
   moto.runtCdaName = null;
+  moto.chassisNumber = null;
+  moto.engineNumber = null;
   moto.fasecoldaCode = null;
   moto.fasecoldaValue = null;
   moto.sibgaValuation = null;
