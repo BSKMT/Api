@@ -119,7 +119,10 @@ export class UpdateEventDto {
   membersFree?: boolean;
 
   @IsNumber()
-  @Min(0)
+  @Min(1, {
+    message:
+      "El precio para usuarios particulares (no miembros) debe ser mayor a $0 COP.",
+  })
   @Max(100_000_000)
   @IsOptional()
   nonMemberPrice?: number;
@@ -187,18 +190,6 @@ export class UpdateEventDto {
   @MaxLength(300, { each: true })
   @IsOptional()
   paidUserFeatures?: string[];
-
-  @IsString()
-  @MaxLength(3000)
-  @IsOptional()
-  autogestionadoDetails?: string;
-
-  @IsArray()
-  @ArrayMaxSize(50)
-  @IsString({ each: true })
-  @MaxLength(300, { each: true })
-  @IsOptional()
-  autogestionadoFeatures?: string[];
 
   @IsObject()
   @IsOptional()

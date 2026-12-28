@@ -163,11 +163,11 @@ export function validateEventCheckInPrerequisites(
   event:
     | EventDocument
     | {
-        status?: string;
-        membersFree?: boolean;
-        nonMemberPrice?: number | null;
-        companionPrice?: number | null;
-      },
+      status?: string;
+      membersFree?: boolean;
+      nonMemberPrice?: number | null;
+      companionPrice?: number | null;
+    },
   reg: EventRegistrationDocument,
 ): void {
   // AUD-H02: Immediately reject CANCELLED registrations and non-PUBLISHED events.
@@ -189,11 +189,11 @@ export function validateEventCheckInPrerequisites(
   }
 
   // AUD-H02: Accurate payment predicate aligned with actual schema membershipStatus & attendanceMode values.
+  // Free check-in applies exclusively to active club members on events with membersFree enabled.
   const companionPrice =
     event.companionPrice ?? Math.round((event.nonMemberPrice ?? 0) * 0.5);
   const isFreeTier =
     reg.membershipStatus === "active-member" ||
-    reg.membershipStatus === "non-member-free" ||
     (reg.membershipStatus === "member" && Boolean(event.membersFree));
   const requiresPayment =
     !isFreeTier ||

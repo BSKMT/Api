@@ -34,21 +34,20 @@ export function determineMembershipStatus(
   dto: RegisterEventDto,
   event: EventDocument,
 ): string {
+  if (dto.registrationType !== "managed") {
+    throw new BadRequestException(
+      "La modalidad autogestionada no está disponible; solo se permite inscripción gestionada.",
+    );
+  }
   if (isMember) {
     return event.membersFree ? "active-member" : "member-paid";
   }
-  const hasNonMemberPrice = (event.nonMemberPrice ?? 0) > 0;
-  // AUD-L04: Non-members registering with a companion on an event that charges companionPrice must pay.
-  const hasCompanionPrice =
-    dto.attendanceMode === "with-companion" && (event.companionPrice ?? 0) > 0;
-  if (
-    hasNonMemberPrice ||
-    hasCompanionPrice ||
-    dto.registrationType === "managed"
-  ) {
-    return "non-member-paid";
+  if ((event.nonMemberPrice ?? 0) <= 0) {
+    throw new BadRequestException(
+      "Este evento no tiene una tarifa configurada para usuarios particulares. Contacta al administrador.",
+    );
   }
-  return "non-member-free";
+  return "non-member-paid";
 }
 
 export function determineInitialStatus(
@@ -264,12 +263,6 @@ export function validateConfirmationPrerequisites(
     membershipStatus === "active-member" && attendanceMode === "solo";
   const isMemberFreeWithCompanion =
     membershipStatus === "active-member" && attendanceMode === "with-companion";
-  const isNonMemberPaid = membershipStatus === "non-member-paid";
-  const isNonMemberFreeSolo =
-    membershipStatus === "non-member-free" && attendanceMode === "solo";
-  const isNonMemberFreeWithCompanion =
-    membershipStatus === "non-member-free" &&
-    attendanceMode === "with-companion";
 
   if (isMemberPaidSolo) {
     requirePayment(registration);
@@ -290,19 +283,9 @@ export function validateConfirmationPrerequisites(
     requireCompanionData(registration);
     return;
   }
-  if (isNonMemberPaid) {
-    requirePayment(registration);
-    if (attendanceMode === "with-companion") {
-      requireCompanionData(registration);
-    }
-    return;
-  }
-  if (isNonMemberFreeSolo) {
-    requireWaiver(registration);
-    return;
-  }
-  if (isNonMemberFreeWithCompanion) {
-    requireWaiver(registration);
+  // All non-member registrations (including any legacy unpaid records) require payment.
+  requirePayment(registration);
+  if (attendanceMode === "with-companion") {
     requireCompanionData(registration);
   }
 }

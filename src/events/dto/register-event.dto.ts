@@ -9,7 +9,10 @@ export class RegisterEventDto {
   eventSlug!: string;
 
   @IsString()
-  @IsIn(["managed", "self-managed"])
+  @IsIn(["managed"], {
+    message:
+      "La modalidad autogestionada no está disponible; solo se permite inscripción gestionada.",
+  })
   registrationType!: string;
 
   @IsString()

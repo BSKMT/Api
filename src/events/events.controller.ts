@@ -195,8 +195,10 @@ export class EventsController {
         registeredCount: event.registeredCount,
       },
       pricing: {
-        memberSolo: 0,
-        memberCompanion: companionPrice,
+        memberSolo: event.membersFree ? 0 : basePrice,
+        memberCompanion: event.membersFree
+          ? companionPrice
+          : basePrice + companionPrice,
         nonMemberSolo: basePrice,
         nonMemberCompanion: basePrice + companionPrice,
       },

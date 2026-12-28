@@ -156,10 +156,11 @@ export class EventsService {
       this.logger,
     );
 
-    // Free non-member registrations confirmed after waiver must also decrement Alegra stock
+    // Free active-member registrations confirmed here must also decrement Alegra stock
     if (
       registration.status === "CONFIRMED" &&
       !registration.paymentConfirmed &&
+      registration.membershipStatus === "active-member" &&
       !registration.alegraStockSynced &&
       this.inventorySyncService
     ) {

@@ -88,7 +88,10 @@ export class UpdateCourseDto {
   membersFree?: boolean;
 
   @IsNumber()
-  @Min(0)
+  @Min(1, {
+    message:
+      "El precio para usuarios particulares (no miembros) debe ser mayor a $0 COP.",
+  })
   @Max(100_000_000)
   @IsOptional()
   nonMemberPrice?: number;

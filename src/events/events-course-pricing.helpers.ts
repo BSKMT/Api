@@ -35,7 +35,7 @@ export function calculateCoursePricing(
     return {
       amount: basePrice,
       tier: "course-non-member",
-      requiresPayment: basePrice > 0,
+      requiresPayment: true,
     };
   }
 

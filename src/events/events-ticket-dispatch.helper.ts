@@ -66,8 +66,7 @@ export function dispatchEventTicketIfEligible(
   const isEligible =
     registration.status === "CONFIRMED" &&
     (registration.paymentConfirmed ||
-      registration.membershipStatus === "active-member" ||
-      registration.membershipStatus === "non-member-free");
+      registration.membershipStatus === "active-member");
 
   if (!isEligible) {
     return;

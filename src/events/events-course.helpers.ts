@@ -8,6 +8,7 @@ import { Model } from "mongoose";
 import type { CourseDocument } from "./schemas/course.schema";
 import type { CourseEnrollmentDocument } from "./schemas/course-enrollment.schema";
 import type { CoursePricing } from "./events.constants";
+import { MEMBER_LEVELS } from "./events.constants";
 import { calculateCoursePricing } from "./events-course-pricing.helpers";
 import {
   generateCheckInCode,
@@ -243,6 +244,13 @@ export async function executeEnrollInCourse(
 
   if (!course) {
     throw new NotFoundException("Curso no encontrado");
+  }
+
+  const isMember = MEMBER_LEVELS.has(membershipLevel ?? "");
+  if (!isMember && (course.nonMemberPrice ?? 0) <= 0) {
+    throw new BadRequestException(
+      "Este curso no tiene una tarifa configurada para usuarios particulares. Contacta al administrador.",
+    );
   }
 
   const existing = await courseEnrollmentModel.findOne({ userId, courseSlug });
