@@ -163,11 +163,11 @@ export function validateEventCheckInPrerequisites(
   event:
     | EventDocument
     | {
-      status?: string;
-      membersFree?: boolean;
-      nonMemberPrice?: number | null;
-      companionPrice?: number | null;
-    },
+        status?: string;
+        membersFree?: boolean;
+        nonMemberPrice?: number | null;
+        companionPrice?: number | null;
+      },
   reg: EventRegistrationDocument,
 ): void {
   // AUD-H02: Immediately reject CANCELLED registrations and non-PUBLISHED events.
