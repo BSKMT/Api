@@ -71,6 +71,7 @@ export class AdminEventsService {
     const [items, total] = await Promise.all([
       this.eventModel
         .find(filter)
+        .select("-autogestionadoDetails -autogestionadoFeatures")
         .sort({ date: -1 })
         .skip(skip)
         .limit(limit)
@@ -88,7 +89,10 @@ export class AdminEventsService {
   }
 
   async getEvent(slug: string): Promise<EventDocument> {
-    const event = await this.eventModel.findOne({ slug }).lean();
+    const event = await this.eventModel
+      .findOne({ slug })
+      .select("-autogestionadoDetails -autogestionadoFeatures")
+      .lean();
     if (!event) {
       throw new NotFoundException("Evento no encontrado");
     }
