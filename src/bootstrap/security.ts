@@ -33,6 +33,8 @@ const CSRF_EXEMPT_PATHS = new Set([
   "/api/garage/allied/service-order",
   "/api/notifications/renewal-reminder",
   "/api/internal/insurance/sura/cron/sweep-pending",
+  "/api/logistics/skydropx/webhook",
+  "/api/logistics/skydropx/webhook/batch",
 ]);
 
 const INTERNAL_EDGE_WORKFLOW_PATH_PATTERN =

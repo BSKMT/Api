@@ -40,6 +40,34 @@ function validateSuraApiUrl(varName: string) {
   };
 }
 
+function validateSkydropxApiUrl(value: string): string {
+  const parsed = new URL(value);
+  const host = parsed.hostname.toLowerCase();
+  const isTestLoopback =
+    process.env.NODE_ENV === "test" &&
+    (host === "localhost" || host === "127.0.0.1");
+  const isAllowed =
+    host === "pro.skydropx.com" ||
+    host === "api-pro.skydropx.com" ||
+    host === "sb-pro.skydropx.com" ||
+    host.endsWith(".skydropx.com");
+  if (parsed.username || parsed.password) {
+    throw new Error("SKYDROPX_API_URL no puede incluir credenciales embebidas");
+  }
+  if (!isTestLoopback && parsed.port && parsed.port !== "443") {
+    throw new Error("SKYDROPX_API_URL no permite puertos no estándar");
+  }
+  if (!isAllowed && !isTestLoopback) {
+    throw new Error(
+      "SKYDROPX_API_URL debe apuntar únicamente a un dominio oficial de Skydropx (*.skydropx.com)",
+    );
+  }
+  if (!isTestLoopback && parsed.protocol !== "https:") {
+    throw new Error("SKYDROPX_API_URL requiere HTTPS obligatorio");
+  }
+  return value;
+}
+
 export const configValidationSchema = Joi.object({
   MONGODB_URI: Joi.string().uri().required(),
   BETTER_AUTH_SECRET: Joi.string().min(32).required(),
@@ -376,6 +404,54 @@ export const configValidationSchema = Joi.object({
   SURA_CHANNEL_CODE: Joi.string().allow("").default(""),
   SURA_AGREEMENT_POLICY_NUMBER: Joi.string().allow("").default(""),
   SURA_COLLECTIVE_POLICY_NUMBER: Joi.string().allow("").default(""),
+
+  // Skydropx Pro API v1 — Logística y Envíos (CO). Fail-closed (HTTP 503 sin mocks).
+  SKYDROPX_ENABLED: Joi.boolean().default(false),
+  SKYDROPX_ENV: Joi.string()
+    .valid("sandbox", "production")
+    .default("production"),
+  SKYDROPX_API_URL: Joi.string()
+    .uri({ scheme: ["https", "http"] })
+    .default("https://pro.skydropx.com/api/v1")
+    .custom(validateSkydropxApiUrl),
+  SKYDROPX_CLIENT_ID: Joi.string()
+    .allow("")
+    .default("")
+    .custom((value: string) => {
+      if (value && /[\r\n]/.test(value)) {
+        throw new Error(
+          "SKYDROPX_CLIENT_ID no puede contener saltos de línea ni caracteres de control",
+        );
+      }
+      return value.trim();
+    }),
+  SKYDROPX_CLIENT_SECRET: Joi.string()
+    .allow("")
+    .default("")
+    .custom((value: string) => {
+      if (value && /[\r\n]/.test(value)) {
+        throw new Error(
+          "SKYDROPX_CLIENT_SECRET no puede contener saltos de línea ni caracteres de control",
+        );
+      }
+      return value.trim();
+    }),
+  SKYDROPX_WEBHOOK_SECRET: Joi.string()
+    .allow("")
+    .default("")
+    .custom((value: string) => {
+      if (value && /[\r\n]/.test(value)) {
+        throw new Error(
+          "SKYDROPX_WEBHOOK_SECRET no puede contener saltos de línea ni caracteres de control",
+        );
+      }
+      return value.trim();
+    }),
+  SKYDROPX_TIMEOUT_MS: Joi.number()
+    .integer()
+    .min(5000)
+    .max(45000)
+    .default(25000),
 });
 
 export function validateConfig(

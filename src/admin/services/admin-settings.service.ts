@@ -215,11 +215,20 @@ export class AdminSettingsService {
         {
           $unset: {
             shippingAddress: "",
+            shippingDestination: "",
             customerEmail: "",
             customerPhone: "",
           },
         },
       );
+      await db.collection("shipping_quotations").deleteMany(userIdFilter);
+      await db.collection("shipments").updateMany(userIdFilter, {
+        $set: {
+          recipientPiiEncrypted: null,
+          recipientSummary: null,
+          internalNotes: [],
+        },
+      });
       await db.collection("notifications").deleteMany({ userId });
       await db
         .collection("servicecredittransactions")

@@ -106,6 +106,30 @@ export class Product {
   @Prop({ type: [BranchStockEntrySchema], default: [] })
   branchStocks?: BranchStockEntry[];
 
+  @Prop({ type: Boolean, default: true })
+  requiresShipping?: boolean;
+
+  @Prop({ type: Number, default: 0.6 })
+  weightKg?: number;
+
+  @Prop({ type: Number, default: 35 })
+  lengthCm?: number;
+
+  @Prop({ type: Number, default: 25 })
+  widthCm?: number;
+
+  @Prop({ type: Number, default: 10 })
+  heightCm?: number;
+
+  @Prop({ type: String, default: "4G" })
+  packageType?: string | null;
+
+  @Prop({ type: String, default: "53101800" })
+  consignmentNote?: string | null;
+
+  @Prop({ type: Boolean, default: false })
+  freeShipping?: boolean;
+
   @Prop({ default: false })
   isNewProduct!: boolean;
 

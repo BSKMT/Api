@@ -67,6 +67,28 @@ export class Branch {
   department!: string | null;
 
   @Prop({ type: String, default: null })
+  postalCode?: string | null;
+
+  @Prop({ type: String, default: "CO" })
+  countryCode?: string;
+
+  @Prop({ type: String, default: null })
+  addressReference?: string | null;
+
+  @Prop({ type: String, default: null })
+  contactName?: string | null;
+
+  @Prop({ type: String, default: null })
+  skydropxAddressTemplateId?: string | null;
+
+  @Prop({ type: [Object], default: [] })
+  skydropxVerifiedCarriers?: Array<{
+    carrier: string;
+    status: string;
+    checkedAt?: Date;
+  }>;
+
+  @Prop({ type: String, default: null })
   phone!: string | null;
 
   @Prop({ type: String, default: null })

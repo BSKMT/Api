@@ -14,6 +14,10 @@ import {
   type ContactInternalEmailProps,
 } from "./contact-internal";
 import { TicketNotificationEmail } from "./ticket-notification";
+import {
+  ShipmentUpdateEmail,
+  type ShipmentUpdateEmailProps,
+} from "./shipment-update";
 import { stripHtmlTags } from "../bird-email.helpers";
 
 export { EmailLayout, type EmailLayoutProps } from "./email-layout";
@@ -34,6 +38,10 @@ export {
   TicketNotificationEmail,
   type TicketNotificationEmailProps,
 } from "./ticket-notification";
+export {
+  ShipmentUpdateEmail,
+  type ShipmentUpdateEmailProps,
+} from "./shipment-update";
 
 export interface RenderedEmailResult {
   html: string;
@@ -179,4 +187,10 @@ export function renderTicketNotification(
   },
 ): Promise<RenderedEmailResult> {
   return renderReactEmail(React.createElement(TicketNotificationEmail, props));
+}
+
+export function renderShipmentUpdate(
+  props: ShipmentUpdateEmailProps,
+): Promise<RenderedEmailResult> {
+  return renderReactEmail(React.createElement(ShipmentUpdateEmail, props));
 }

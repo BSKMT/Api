@@ -92,6 +92,31 @@ export class CreateBranchDto {
   department?: string;
 
   @IsString()
+  @Matches(/^\d{5,8}$/)
+  @IsOptional()
+  postalCode?: string;
+
+  @IsString()
+  @Matches(/^[A-Z]{2}$/)
+  @IsOptional()
+  countryCode?: string;
+
+  @IsString()
+  @MaxLength(30)
+  @IsOptional()
+  addressReference?: string;
+
+  @IsString()
+  @MaxLength(60)
+  @IsOptional()
+  contactName?: string;
+
+  @IsString()
+  @MaxLength(120)
+  @IsOptional()
+  skydropxAddressTemplateId?: string;
+
+  @IsString()
   @MaxLength(40)
   @IsOptional()
   phone?: string;
@@ -195,6 +220,31 @@ export class UpdateBranchDto {
   @MaxLength(120)
   @IsOptional()
   department?: string | null;
+
+  @IsString()
+  @Matches(/^\d{5,8}$/)
+  @IsOptional()
+  postalCode?: string | null;
+
+  @IsString()
+  @Matches(/^[A-Z]{2}$/)
+  @IsOptional()
+  countryCode?: string;
+
+  @IsString()
+  @MaxLength(30)
+  @IsOptional()
+  addressReference?: string | null;
+
+  @IsString()
+  @MaxLength(60)
+  @IsOptional()
+  contactName?: string | null;
+
+  @IsString()
+  @MaxLength(120)
+  @IsOptional()
+  skydropxAddressTemplateId?: string | null;
 
   @IsString()
   @MaxLength(40)

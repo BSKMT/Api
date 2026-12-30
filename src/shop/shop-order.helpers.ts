@@ -16,6 +16,10 @@ import type { TransactionDocument } from "../payments/schemas/transaction.schema
 import type { KvCacheService } from "../kv/kv-cache.service";
 import type { InventorySyncService } from "../inventory/inventory-sync.service";
 import type { InventoryOperationsService } from "../inventory/inventory-operations.service";
+import type {
+  LogisticsService,
+  VerifiedCheckoutRate,
+} from "../logistics/logistics.service";
 import {
   InventoryEntityType,
   InventoryMovementType,
@@ -193,6 +197,7 @@ export interface CreateOrderDeps {
   transactionModel?: Model<TransactionDocument>;
   inventorySyncService?: InventorySyncService;
   inventoryOperationsService?: InventoryOperationsService;
+  logisticsService?: LogisticsService;
 }
 
 async function acquireShopOrderLock(
@@ -329,6 +334,56 @@ async function deductFreeOrderFromAlegra(
   );
 }
 
+async function resolveVerifiedShippingRateForOrder(
+  deps: CreateOrderDeps,
+  userId: string,
+  dto: CreateOrderDto,
+  fulfillmentType: OrderFulfillmentType,
+): Promise<VerifiedCheckoutRate | null> {
+  if (
+    fulfillmentType !== OrderFulfillmentType.SHIPPING ||
+    !dto.shippingQuoteId ||
+    !dto.shippingRateId ||
+    !deps.logisticsService
+  ) {
+    return null;
+  }
+  return deps.logisticsService.validateCheckoutRate(
+    userId,
+    dto.shippingQuoteId,
+    dto.shippingRateId,
+    dto.shippingDestination?.postalCode ?? null,
+  );
+}
+
+function buildNormalizedShippingDestination(dto: CreateOrderDto) {
+  const dest = dto.shippingDestination;
+  if (!dest) return null;
+  return {
+    recipientName: dest.recipientName?.trim() || null,
+    phone: dest.phone?.trim() || null,
+    email: dest.email?.trim().toLowerCase() || null,
+    street1: dest.street1.trim(),
+    apartmentNumber: dest.apartmentNumber?.trim() || null,
+    neighborhood: dest.neighborhood?.trim() || null,
+    city: dest.city.trim(),
+    department: dest.department.trim(),
+    postalCode: dest.postalCode.replace(/\D/g, ""),
+    countryCode: (dest.countryCode || "CO").toUpperCase(),
+    reference: dest.reference?.trim() || null,
+  };
+}
+
+function formatFallbackOrderShippingAddress(
+  dto: CreateOrderDto,
+): string | null {
+  const explicit = dto.shippingAddress?.trim();
+  if (explicit) return explicit;
+  const dest = dto.shippingDestination;
+  if (!dest) return null;
+  return `${dest.street1}, ${dest.city}, ${dest.department} (C.P. ${dest.postalCode})`;
+}
+
 export async function executeCreateOrder(
   deps: CreateOrderDeps,
   userId: string,
@@ -379,21 +434,40 @@ export async function executeCreateOrder(
 
     const fulfillmentType =
       dto.fulfillmentType ?? OrderFulfillmentType.SHIPPING;
-    // REAL-TIME ALEGRA POS LIVE VERIFICATION (ZERO OVERSELLING)
-    const selectedBranchCtx = await resolveLiveCheckoutBranch(
-      inventorySyncService,
+
+    const verifiedRate = await resolveVerifiedShippingRateForOrder(
+      deps,
+      userId,
       dto,
       fulfillmentType,
     );
 
+    const branchDto =
+      verifiedRate?.branchId && !dto.branchId
+        ? { ...dto, branchId: verifiedRate.branchId }
+        : dto;
+    const selectedBranchCtx = await resolveLiveCheckoutBranch(
+      inventorySyncService,
+      branchDto,
+      fulfillmentType,
+    );
+
     const isMember = isShopMember(membershipLevel);
-    const { total, publicTotal, memberDiscount, orderItems, stockSnapshots } =
-      await processOrderItems(
-        productModel,
-        dto.items,
-        isMember,
-        selectedBranchCtx,
-      );
+    const {
+      total: itemsSubtotal,
+      publicTotal,
+      memberDiscount,
+      orderItems,
+      stockSnapshots,
+    } = await processOrderItems(
+      productModel,
+      dto.items,
+      isMember,
+      selectedBranchCtx,
+    );
+
+    const shippingCost = verifiedRate?.shippingCost ?? 0;
+    const total = itemsSubtotal + shippingCost;
 
     if (!Number.isFinite(total) || total < 0) {
       await rollbackStock(productModel, orderItems);
@@ -406,8 +480,15 @@ export async function executeCreateOrder(
       userId,
       orderNumber,
       items: orderItems,
+      itemsSubtotal,
+      shippingCost,
       total,
       memberDiscount,
+      shippingQuoteId: verifiedRate?.quotationId ?? null,
+      shippingRateId: verifiedRate?.rateId ?? null,
+      carrierName: verifiedRate?.carrierDisplayName ?? null,
+      carrierServiceName: verifiedRate?.serviceName ?? null,
+      estimatedDeliveryDays: verifiedRate?.estimatedDays ?? null,
       status: isFreeOrder ? OrderStatus.PAID : OrderStatus.PENDING,
       fulfillmentType,
       branchId: selectedBranchCtx?.branchId ?? null,
@@ -419,7 +500,8 @@ export async function executeCreateOrder(
         : new Date(Date.now() + holdMinutes * 60 * 1000),
       alegraStockDeducted: false,
       alegraSyncStatus: OrderAlegraSyncStatus.PENDING,
-      shippingAddress: dto.shippingAddress ?? null,
+      shippingAddress: formatFallbackOrderShippingAddress(dto),
+      shippingDestination: buildNormalizedShippingDestination(dto),
     });
 
     let saved: OrderDocument;
@@ -465,7 +547,7 @@ export async function executeCreateOrder(
       { orderNumber, fulfillmentType, isFreeOrder, userId, stockSnapshots },
     );
 
-    // For $0 free orders, deduct directly from Alegra via inventory adjustment since no DIAN invoice is issued
+    // For $0 free orders, deduct directly from Alegra and trigger logistics workflow
     if (isFreeOrder) {
       await deductFreeOrderFromAlegra(
         deps,
@@ -474,16 +556,24 @@ export async function executeCreateOrder(
         selectedBranchCtx,
         orderNumber,
       );
+      if (deps.logisticsService) {
+        await deps.logisticsService.onShopOrderPaid(saved).catch(() => {});
+      }
     }
 
     logger.log(
-      `Order created: ${orderNumber} user=${maskUserId(userId)} branch=${sanitizeForLog(selectedBranchCtx?.branchCode ?? "default")} total=${maskAmount(total)} publicTotal=${maskAmount(publicTotal)} discount=${maskAmount(memberDiscount)} member=${isMember}`,
+      `Order created: ${orderNumber} user=${maskUserId(userId)} branch=${sanitizeForLog(selectedBranchCtx?.branchCode ?? "default")} total=${maskAmount(total)} shipping=${maskAmount(shippingCost)} publicTotal=${maskAmount(publicTotal)} discount=${maskAmount(memberDiscount)} member=${isMember}`,
     );
 
     return {
       orderNumber: saved.orderNumber,
+      itemsSubtotal,
+      shippingCost,
       total: saved.total,
       memberDiscount: saved.memberDiscount,
+      carrierName: saved.carrierName ?? null,
+      carrierServiceName: saved.carrierServiceName ?? null,
+      estimatedDeliveryDays: saved.estimatedDeliveryDays ?? null,
       status: saved.status,
       fulfillmentType: saved.fulfillmentType ?? fulfillmentType,
       branchId: saved.branchId ?? null,

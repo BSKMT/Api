@@ -216,4 +216,18 @@ export interface EnvironmentConfig {
   SURA_CHANNEL_CODE?: string;
   SURA_AGREEMENT_POLICY_NUMBER?: string;
   SURA_COLLECTIVE_POLICY_NUMBER?: string;
+
+  /**
+   * Skydropx Pro API v1 — Logística centralizada, cotización multi-transportadora,
+   * emisión de guías, recolecciones y rastreo en tiempo real (Colombia CO).
+   * Credenciales OAuth 2.0 server-side únicamente. Si faltan o SKYDROPX_ENABLED=false,
+   * los endpoints degradan limpiamente con HTTP 503 sin mocks ni datos sintéticos.
+   */
+  SKYDROPX_ENABLED?: boolean;
+  SKYDROPX_ENV?: "sandbox" | "production";
+  SKYDROPX_API_URL?: string;
+  SKYDROPX_CLIENT_ID?: string;
+  SKYDROPX_CLIENT_SECRET?: string;
+  SKYDROPX_WEBHOOK_SECRET?: string;
+  SKYDROPX_TIMEOUT_MS?: number;
 }

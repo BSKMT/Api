@@ -189,6 +189,18 @@ async function populateShopAlegraContext(
       quantity: item.quantity,
     };
   });
+  // Keep Alegra itemized invoice sum equal to transaction.amount so product stock still deducts cleanly.
+  if (typeof order.shippingCost === "number" && order.shippingCost > 0) {
+    const carrierLabel = order.carrierName ? ` (${order.carrierName})` : "";
+    context.items.push({
+      alegraItemId: null,
+      name: `Envío Nacional${carrierLabel}`,
+      description: `Logística de envío Skydropx — ${order.orderNumber}`,
+      reference: "BSKMT-SHIPPING",
+      price: Math.round(order.shippingCost),
+      quantity: 1,
+    });
+  }
   return order.orderNumber;
 }
 

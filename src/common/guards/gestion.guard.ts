@@ -99,12 +99,15 @@ export class GestionGuard implements CanActivate {
     const isGestionInventoryRoute =
       cleanPath === "/api/gestion/inventario" ||
       cleanPath.startsWith("/api/gestion/inventario/");
+    const isGestionLogisticsRoute =
+      cleanPath === "/api/gestion/logistics" ||
+      cleanPath.startsWith("/api/gestion/logistics/");
     const hasPerm = requiredSubroles.some((reqSub) => {
       const mod = SUBROLE_TO_ADMIN_MODULE[reqSub];
       if (!mod) return false;
       if (adminPerms.includes(mod)) return true;
       return (
-        isGestionInventoryRoute &&
+        (isGestionInventoryRoute || isGestionLogisticsRoute) &&
         mod === "store" &&
         adminPerms.includes("inventory")
       );

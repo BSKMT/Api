@@ -25,6 +25,14 @@ export enum NotificationType {
   INSURANCE_ISSUANCE_SUBMITTED = "insurance_issuance_submitted",
   INSURANCE_POLICY_ISSUED = "insurance_policy_issued",
   INSURANCE_ISSUANCE_IMPEDIMENTS = "insurance_issuance_impediments",
+  ORDER_PAID = "order_paid",
+  ORDER_READY_FOR_PICKUP = "order_ready_for_pickup",
+  SHIPMENT_CREATED = "shipment_created",
+  SHIPMENT_IN_TRANSIT = "shipment_in_transit",
+  SHIPMENT_OUT_FOR_DELIVERY = "shipment_out_for_delivery",
+  SHIPMENT_DELIVERED = "shipment_delivered",
+  SHIPMENT_EXCEPTION = "shipment_exception",
+  SHIPMENT_CANCELLED = "shipment_cancelled",
 }
 
 export enum NotificationPriority {

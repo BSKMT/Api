@@ -52,10 +52,22 @@ function hasAdminSupportPermission(
 }
 
 function canJoinAdminChannel(
+  channelName: string,
   role: string,
   perms: string[],
   hasConsolePortal: boolean,
+  hasStaffPortal: boolean,
 ): boolean {
+  if (channelName === "private-admin-logistics") {
+    if (!hasStaffPortal) return false;
+    if (role === "superadmin") return true;
+    return (
+      role === "admin" &&
+      (perms.includes("*") ||
+        perms.includes("store") ||
+        perms.includes("inventory"))
+    );
+  }
   if (!hasConsolePortal) return false;
   if (role === "superadmin") return true;
   return role === "admin" && (perms.includes("*") || perms.includes("support"));
@@ -120,8 +132,16 @@ export function assertChannelAuthorized(
     channelName.startsWith("private-admin") ||
     channelName.startsWith("presence-admin")
   ) {
-    // M-12: Require explicit support/* permission and elevated portal session for admin realtime channels.
-    if (!canJoinAdminChannel(role, perms, hasConsolePortal)) {
+    // M-12: Require explicit module permission and elevated portal session for admin realtime channels.
+    if (
+      !canJoinAdminChannel(
+        channelName,
+        role,
+        perms,
+        hasConsolePortal,
+        hasStaffPortal,
+      )
+    ) {
       throw new ForbiddenException(
         "Acceso denegado a canales de administración",
       );

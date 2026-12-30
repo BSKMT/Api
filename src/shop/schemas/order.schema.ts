@@ -24,6 +24,20 @@ export enum OrderAlegraSyncStatus {
   FAILED = "FAILED",
 }
 
+export interface OrderShippingDestination {
+  recipientName?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  street1?: string | null;
+  apartmentNumber?: string | null;
+  neighborhood?: string | null;
+  city?: string | null;
+  department?: string | null;
+  postalCode?: string | null;
+  countryCode?: string | null;
+  reference?: string | null;
+}
+
 @Schema({ timestamps: true })
 export class OrderItem {
   @Prop({ required: true })
@@ -67,6 +81,39 @@ export class Order {
 
   @Prop({ required: true })
   total!: number;
+
+  @Prop({ type: Number, default: null })
+  itemsSubtotal?: number | null;
+
+  @Prop({ type: Number, required: true, default: 0 })
+  shippingCost?: number;
+
+  @Prop({ type: String, default: null })
+  shippingQuoteId?: string | null;
+
+  @Prop({ type: String, default: null })
+  shippingRateId?: string | null;
+
+  @Prop({ type: String, default: null })
+  carrierName?: string | null;
+
+  @Prop({ type: String, default: null })
+  carrierServiceName?: string | null;
+
+  @Prop({ type: Number, default: null })
+  estimatedDeliveryDays?: number | null;
+
+  @Prop({ type: String, default: null })
+  shipmentId?: string | null;
+
+  @Prop({ type: String, default: null })
+  shipmentStatus?: string | null;
+
+  @Prop({ type: String, default: null })
+  trackingUrl?: string | null;
+
+  @Prop({ type: Object, default: null })
+  shippingDestination?: OrderShippingDestination | null;
 
   @Prop({ required: true, default: 0 })
   memberDiscount!: number;

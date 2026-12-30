@@ -79,7 +79,7 @@ export class InventoryBranchesService {
         type: { $ne: BranchType.WAREHOUSE },
       })
       .select(
-        "code slug name type isDefault isOnlineFulfillmentEnabled allowsPickup allowsPosSales address city department phone schedule coordinates",
+        "code slug name type isDefault isOnlineFulfillmentEnabled allowsPickup allowsPosSales address city department postalCode phone schedule coordinates",
       )
       .sort({ isDefault: -1, createdAt: 1 })
       .lean();
@@ -97,6 +97,7 @@ export class InventoryBranchesService {
       address: b.address ?? null,
       city: b.city ?? null,
       department: b.department ?? null,
+      postalCode: b.postalCode ?? null,
       phone: b.phone ?? null,
       schedule: b.schedule ?? null,
       coordinates: b.coordinates ?? null,
@@ -184,6 +185,11 @@ export class InventoryBranchesService {
       address: dto.address?.trim() || null,
       city: dto.city?.trim() || null,
       department: dto.department?.trim() || null,
+      postalCode: dto.postalCode?.replace(/\D/g, "") || null,
+      countryCode: (dto.countryCode || "CO").toUpperCase(),
+      addressReference: dto.addressReference?.trim() || null,
+      contactName: dto.contactName?.trim() || null,
+      skydropxAddressTemplateId: dto.skydropxAddressTemplateId?.trim() || null,
       phone: dto.phone?.trim() || null,
       email: dto.email?.trim() || null,
       schedule: dto.schedule?.trim() || null,

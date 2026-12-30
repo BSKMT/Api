@@ -36,6 +36,7 @@ import {
   SecurityAuditService,
   AuditSeverity,
 } from "../../common/audit/security-audit.service";
+import { LogisticsService } from "../../logistics/logistics.service";
 
 interface AuthenticatedGestionUser {
   userId: string;
@@ -93,6 +94,7 @@ export class GestionTiendaController {
     @InjectModel(Order.name)
     private readonly orderModel: Model<OrderDocument>,
     @Optional() private readonly securityAudit?: SecurityAuditService,
+    @Optional() private readonly logisticsService?: LogisticsService,
   ) {}
 
   @Get("orders")
@@ -218,6 +220,17 @@ export class GestionTiendaController {
       details: { orderId: id, orderNumber: order.orderNumber },
     });
 
+    if (order.userId) {
+      void this.logisticsService
+        ?.notifyManualOrderTransition({
+          userId: order.userId,
+          orderNumber: order.orderNumber,
+          status: OrderStatus.SHIPPED,
+          trackingNumber: cleanTracking,
+        })
+        .catch(() => {});
+    }
+
     return {
       success: true,
       message: "Orden despachada y número de guía asignado",
@@ -289,6 +302,17 @@ export class GestionTiendaController {
       userAgent: req.headers?.["user-agent"] ?? null,
       details: { orderId: id, orderNumber: order.orderNumber },
     });
+
+    if (order.userId) {
+      void this.logisticsService
+        ?.notifyManualOrderTransition({
+          userId: order.userId,
+          orderNumber: order.orderNumber,
+          status: OrderStatus.DELIVERED,
+          trackingNumber: order.trackingNumber ?? null,
+        })
+        .catch(() => {});
+    }
 
     return {
       success: true,
@@ -377,6 +401,18 @@ export class GestionTiendaController {
         branchId: order.branchId ?? null,
       },
     });
+
+    if (order.userId) {
+      void this.logisticsService
+        ?.notifyManualOrderTransition({
+          userId: order.userId,
+          orderNumber: order.orderNumber,
+          status: OrderStatus.DELIVERED,
+          trackingNumber: order.trackingNumber ?? null,
+          isPickup: true,
+        })
+        .catch(() => {});
+    }
 
     return {
       success: true,

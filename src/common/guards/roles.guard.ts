@@ -16,6 +16,7 @@ const ADMIN_MODULE_MAP: Record<string, string> = {
   "/api/admin/courses": "courses",
   "/api/admin/events": "events",
   "/api/admin/shop": "store",
+  "/api/admin/logistics": "store",
   "/api/admin/inventory": "inventory",
   "/api/admin/branches": "inventory",
   "/api/admin/membership": "membership",
@@ -83,6 +84,8 @@ export function checkAdminModulePermissions(
   const hasPerm =
     permissions.includes(requiredPerm) ||
     (requiredPerm === "arpha" && permissions.includes("events")) ||
+    (cleanPath.startsWith("/api/admin/logistics") &&
+      permissions.includes("inventory")) ||
     (requiredPerm === "inventory" &&
       (permissions.includes("store") ||
         (cleanPath === "/api/admin/inventory/config" &&

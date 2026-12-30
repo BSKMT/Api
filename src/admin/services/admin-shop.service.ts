@@ -11,6 +11,7 @@ import { Model } from "mongoose";
 import { KvCacheService } from "../../kv/kv-cache.service";
 import { InventorySyncService } from "../../inventory/inventory-sync.service";
 import { InventoryBranchesService } from "../../inventory/inventory-branches.service";
+import { LogisticsService } from "../../logistics/logistics.service";
 import { normalizeBranchStockEntry } from "../../inventory/inventory-stock.helpers";
 import {
   Product,
@@ -20,6 +21,7 @@ import {
 import {
   Order,
   OrderDocument,
+  OrderFulfillmentType,
   OrderStatus,
 } from "../../shop/schemas/order.schema";
 import { User, UserDocument } from "../../users/schemas/user.schema";
@@ -49,6 +51,7 @@ export class AdminShopService {
     private readonly kvCache: KvCacheService,
     @Optional() private readonly inventorySyncService?: InventorySyncService,
     @Optional() private readonly branchesService?: InventoryBranchesService,
+    @Optional() private readonly logisticsService?: LogisticsService,
   ) {}
 
   async listProducts(filters: AdminListProductsFilters) {
@@ -387,7 +390,7 @@ export class AdminShopService {
     actorId?: string,
     actorRole?: string,
   ): Promise<OrderDocument> {
-    return executeUpdateOrderStatus(
+    const saved = await executeUpdateOrderStatus(
       {
         orderModel: this.orderModel,
         productModel: this.productModel,
@@ -397,5 +400,17 @@ export class AdminShopService {
       },
       { orderNumber, dto, actorId, actorRole },
     );
+    if (saved.userId) {
+      void this.logisticsService
+        ?.notifyManualOrderTransition({
+          userId: saved.userId,
+          orderNumber: saved.orderNumber,
+          status: saved.status,
+          trackingNumber: saved.trackingNumber ?? null,
+          isPickup: saved.fulfillmentType === OrderFulfillmentType.PICKUP,
+        })
+        .catch(() => {});
+    }
+    return saved;
   }
 }

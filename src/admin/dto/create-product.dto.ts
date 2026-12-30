@@ -115,4 +115,48 @@ export class CreateProductDto {
   @IsBoolean()
   @IsOptional()
   syncToAlegra?: boolean;
+
+  @IsBoolean()
+  @IsOptional()
+  requiresShipping?: boolean;
+
+  @IsNumber()
+  @Min(0.05)
+  @Max(200)
+  @IsOptional()
+  weightKg?: number;
+
+  @IsNumber()
+  @Min(1)
+  @Max(250)
+  @IsOptional()
+  lengthCm?: number;
+
+  @IsNumber()
+  @Min(1)
+  @Max(250)
+  @IsOptional()
+  widthCm?: number;
+
+  @IsNumber()
+  @Min(1)
+  @Max(250)
+  @IsOptional()
+  heightCm?: number;
+
+  @IsString()
+  @MaxLength(32)
+  @Matches(/^[A-Za-z0-9_-]{1,32}$/)
+  @IsOptional()
+  packageType?: string;
+
+  @IsString()
+  @MaxLength(32)
+  @Matches(/^[A-Za-z0-9_-]{1,32}$/)
+  @IsOptional()
+  consignmentNote?: string;
+
+  @IsBoolean()
+  @IsOptional()
+  freeShipping?: boolean;
 }

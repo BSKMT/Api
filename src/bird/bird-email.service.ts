@@ -284,4 +284,61 @@ export class BirdEmailService {
       return false;
     }
   }
+
+  async sendShipmentUpdateEmail(data: {
+    to: string;
+    recipientName: string;
+    shipmentCode: string;
+    orderNumber?: string | null;
+    status: string;
+    headline: string;
+    summary: string;
+    carrierDisplayName?: string | null;
+    trackingNumber?: string | null;
+    trackingUrl?: string | null;
+    location?: string | null;
+    panelUrl: string;
+  }): Promise<boolean> {
+    if (!this.birdService.isConfigured()) {
+      this.logger.debug("Bird no configurado: correo de envío omitido");
+      return false;
+    }
+
+    const recipient = this.normalizeDeliverableRecipient(data.to, "envio");
+    if (!recipient) return false;
+
+    try {
+      const client = await this.birdService.getClient();
+      const trackingLine = data.trackingNumber
+        ? `\nGuía: ${data.trackingNumber}`
+        : "";
+      const rendered = await renderWithFallback(
+        () => renderers.renderShipmentUpdate(data),
+        () =>
+          templates.notificationTemplate({
+            title: data.headline,
+            message: `${data.summary}${trackingLine}`,
+          }),
+        this.logger,
+        "envio",
+      );
+
+      await client.email.send({
+        from: this.getFrom(),
+        to: [recipient],
+        subject: sanitizeEmailSubject(
+          `${data.headline} — ${data.orderNumber || data.shipmentCode}`,
+        ),
+        html: rendered.html,
+        ...(rendered.text ? { text: rendered.text } : {}),
+        category: "transactional",
+      });
+      return true;
+    } catch (err: unknown) {
+      this.logger.error(
+        `Error enviando correo de envío via Bird a ${maskEmail(recipient)}: ${formatBirdError(err)}`,
+      );
+      return false;
+    }
+  }
 }

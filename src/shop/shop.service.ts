@@ -21,6 +21,7 @@ import {
 } from "./schemas/order.schema";
 import { InventorySyncService } from "../inventory/inventory-sync.service";
 import { InventoryOperationsService } from "../inventory/inventory-operations.service";
+import { LogisticsService } from "../logistics/logistics.service";
 import {
   InventoryEntityType,
   InventoryMovementType,
@@ -98,6 +99,8 @@ export class ShopService implements OnModuleInit {
     private readonly inventorySyncService?: InventorySyncService,
     @Optional()
     private readonly inventoryOperationsService?: InventoryOperationsService,
+    @Optional()
+    private readonly logisticsService?: LogisticsService,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -209,6 +212,7 @@ export class ShopService implements OnModuleInit {
         transactionModel: this.transactionModel,
         inventorySyncService: this.inventorySyncService,
         inventoryOperationsService: this.inventoryOperationsService,
+        logisticsService: this.logisticsService,
       },
       userId,
       dto,
@@ -447,6 +451,10 @@ export class ShopService implements OnModuleInit {
     );
 
     await invalidateAllShopCaches(this.kvCache);
+
+    if (this.logisticsService) {
+      await this.logisticsService.onShopOrderPaid(order).catch(() => {});
+    }
 
     this.logger.log(
       `Order payment linked: ${sanitizeForLog(orderNumber)} ref=${maskReference(transactionReference)}`,

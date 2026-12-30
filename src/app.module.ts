@@ -37,6 +37,7 @@ import { TicketsModule } from "./tickets/tickets.module";
 import { MapboxModule } from "./mapbox/mapbox.module";
 import { TelemetryModule } from "./telemetry/telemetry.module";
 import { InsuranceModule } from "./insurance/insurance.module";
+import { LogisticsModule } from "./logistics/logistics.module";
 
 @Module({
   controllers: [AppController],
@@ -77,6 +78,13 @@ import { InsuranceModule } from "./insurance/insurance.module";
           "correoElectronico",
           "fechaExpedicionDocumento",
           "insuredDocumentExpeditionDate",
+          "recipientPiiEncrypted",
+          "shippingAddress",
+          "shippingDestination",
+          "street1",
+          "postalCode",
+          "postal_code",
+          "client_secret",
         ],
         patterns: [
           /b[km]_(?:us1|eu1)_[A-Za-z0-9._-]+/g,
@@ -96,7 +104,8 @@ import { InsuranceModule } from "./insurance/insurance.module";
             url.includes("api.cloudflare.com") ||
             url.includes("labsura.com") ||
             url.includes("sura.co") ||
-            url.includes("segurossura.com.co"),
+            url.includes("segurossura.com.co") ||
+            url.includes("skydropx.com"),
         },
       },
     }),
@@ -161,6 +170,7 @@ import { InsuranceModule } from "./insurance/insurance.module";
     MapboxModule,
     TelemetryModule,
     InsuranceModule,
+    LogisticsModule,
   ],
   providers: [
     {
