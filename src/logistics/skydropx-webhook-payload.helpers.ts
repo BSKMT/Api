@@ -27,6 +27,46 @@ export function sanitizeExternalHttpsUrl(raw: unknown): string | null {
   }
 }
 
+function matchTerminalOrExceptionStatus(
+  tr: string,
+  wf: string,
+): ShipmentStatus | null {
+  if (
+    wf === "cancelled" ||
+    wf === "canceled" ||
+    tr === "cancelled" ||
+    tr === "canceled"
+  ) {
+    return ShipmentStatus.CANCELLED;
+  }
+  if (wf === "error" || wf === "failed" || tr === "error" || tr === "failed") {
+    return ShipmentStatus.ERROR;
+  }
+  if (tr === "delivered" || tr === "entregado" || tr.includes("delivered")) {
+    return ShipmentStatus.DELIVERED;
+  }
+  if (
+    tr === "in_return" ||
+    tr === "returned" ||
+    tr === "return_to_sender" ||
+    tr.includes("return") ||
+    tr.includes("devuelto")
+  ) {
+    return ShipmentStatus.RETURNED;
+  }
+  if (
+    tr === "exception" ||
+    tr === "failed_attempt" ||
+    tr === "incident" ||
+    tr.includes("delivery_attemp") ||
+    tr.includes("novedad") ||
+    tr.includes("exception")
+  ) {
+    return ShipmentStatus.EXCEPTION;
+  }
+  return null;
+}
+
 /**
  * Maps Skydropx `workflow_status` and `tracking_status` strings to BSKMT `ShipmentStatus`.
  */
@@ -37,39 +77,9 @@ export function mapSkydropxStatusToShipmentStatus(
   const wf = (workflowStatus ?? "").toLowerCase().trim();
   const tr = (trackingStatus ?? "").toLowerCase().trim();
 
-  if (
-    wf === "cancelled" ||
-    wf === "canceled" ||
-    tr === "cancelled" ||
-    tr === "canceled"
-  ) {
-    return ShipmentStatus.CANCELLED;
-  }
-  if (wf === "error" || wf === "failed") {
-    return ShipmentStatus.ERROR;
-  }
+  const terminalOrException = matchTerminalOrExceptionStatus(tr, wf);
+  if (terminalOrException) return terminalOrException;
 
-  if (tr === "delivered" || tr === "entregado" || tr.includes("delivered")) {
-    return ShipmentStatus.DELIVERED;
-  }
-  if (
-    tr === "returned" ||
-    tr === "return_to_sender" ||
-    tr.includes("returned") ||
-    tr.includes("devuelto")
-  ) {
-    return ShipmentStatus.RETURNED;
-  }
-  if (
-    tr === "exception" ||
-    tr === "delivery_attempt" ||
-    tr === "failed_attempt" ||
-    tr === "incident" ||
-    tr.includes("novedad") ||
-    tr.includes("exception")
-  ) {
-    return ShipmentStatus.EXCEPTION;
-  }
   if (
     tr === "last_mile" ||
     tr === "out_for_delivery" ||
@@ -90,6 +100,7 @@ export function mapSkydropxStatusToShipmentStatus(
     tr === "picked_up" ||
     tr === "pickup" ||
     tr === "collected" ||
+    tr === "colleted" ||
     tr.includes("recolect")
   ) {
     return ShipmentStatus.PICKED_UP;
@@ -97,23 +108,15 @@ export function mapSkydropxStatusToShipmentStatus(
   if (wf === "in_progress" || wf === "pending" || wf === "processing") {
     return ShipmentStatus.LABEL_CREATING;
   }
-  if (
-    wf === "success" ||
-    wf === "completed" ||
-    tr === "created" ||
-    tr === "label_created" ||
-    tr === "pending"
-  ) {
-    return ShipmentStatus.LABEL_READY;
-  }
-
   return ShipmentStatus.LABEL_READY;
 }
 
 export interface ParsedSkydropxWebhookEvent {
   eventType: string;
+  isPickupEvent: boolean;
   skydropxShipmentId: string | null;
   skydropxOrderId: string | null;
+  skydropxPickupId: string | null;
   trackingNumber: string | null;
   carrierName: string | null;
   workflowStatus: string | null;
@@ -152,16 +155,31 @@ export function extractSkydropxWebhookEvent(
   const attrs = asRecord(data.attributes) ?? data;
   const shipmentNode = asRecord(payload.shipment) ?? asRecord(data.shipment);
   const trackingNode = asRecord(payload.tracking) ?? asRecord(data.tracking);
+  const pickupNode = asRecord(payload.pickup) ?? asRecord(data.pickup);
 
   const eventType =
     pickStr(payload, "event", "event_type", "type") ??
     pickStr(data, "type") ??
     "shipment.updated";
 
+  const dataType = (pickStr(data, "type") ?? "").toLowerCase();
+  const isPickupEvent =
+    Boolean(pickupNode) ||
+    dataType === "pickup" ||
+    dataType === "pickups" ||
+    eventType.toLowerCase().includes("pickup");
+
+  const skydropxPickupId =
+    pickStr(pickupNode, "id") ??
+    pickStr(attrs, "pickup_id") ??
+    pickStr(data, "pickup_id") ??
+    (isPickupEvent ? pickStr(data, "id") : null);
+
   const skydropxShipmentId =
     pickStr(shipmentNode, "id") ??
-    pickStr(data, "shipment_id", "id") ??
-    pickStr(attrs, "shipment_id");
+    pickStr(attrs, "shipment_id") ??
+    pickStr(data, "shipment_id") ??
+    (isPickupEvent ? null : pickStr(data, "id"));
 
   const skydropxOrderId =
     pickStr(attrs, "order_id") ?? pickStr(data, "order_id");
@@ -183,6 +201,7 @@ export function extractSkydropxWebhookEvent(
   const trackingStatus =
     pickStr(attrs, "tracking_status", "current_status", "status") ??
     pickStr(trackingNode, "current_status", "status") ??
+    pickStr(pickupNode, "status") ??
     pickStr(shipmentNode, "tracking_status");
 
   const labelUrl = sanitizeExternalHttpsUrl(
@@ -195,7 +214,8 @@ export function extractSkydropxWebhookEvent(
 
   const description =
     pickStr(attrs, "description", "message", "status_detail") ??
-    pickStr(trackingNode, "description", "message");
+    pickStr(trackingNode, "description", "message") ??
+    pickStr(pickupNode, "message", "status_detail");
 
   const location =
     pickStr(attrs, "location", "city") ?? pickStr(trackingNode, "location");
@@ -210,8 +230,10 @@ export function extractSkydropxWebhookEvent(
 
   return {
     eventType,
+    isPickupEvent,
     skydropxShipmentId,
     skydropxOrderId,
+    skydropxPickupId,
     trackingNumber,
     carrierName,
     workflowStatus,

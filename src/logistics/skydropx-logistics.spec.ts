@@ -132,25 +132,44 @@ describe("Skydropx Logistics Security & Domain Suite", () => {
       ).toBe(false);
     });
 
-    it("verifies Authorization: HMAC and fails closed without secret", () => {
-      const digest = createHmac("sha256", secret).update(rawBody).digest("hex");
+    it("verifies Authorization: HMAC and X-Skydropx-Signature (hex/base64) and fails closed without secret", () => {
+      const digestHex = createHmac("sha256", secret)
+        .update(rawBody)
+        .digest("hex");
+      const digestB64 = createHmac("sha256", secret)
+        .update(rawBody)
+        .digest("base64");
       expect(
         verifySkydropxWebhookSignature(
           rawBody,
-          { authorization: `HMAC ${digest}` },
+          { authorization: `HMAC ${digestHex}` },
           secret,
         ),
       ).toBe(true);
       expect(
         verifySkydropxWebhookSignature(
           rawBody,
-          { authorization: `HMAC ${digest}` },
+          { "x-skydropx-signature": digestB64 },
+          secret,
+        ),
+      ).toBe(true);
+      expect(
+        verifySkydropxWebhookSignature(
+          rawBody,
+          { "x-skydropx-signature": `HMAC ${digestHex}` },
+          secret,
+        ),
+      ).toBe(true);
+      expect(
+        verifySkydropxWebhookSignature(
+          rawBody,
+          { authorization: `HMAC ${digestHex}` },
           "",
         ),
       ).toBe(false);
     });
 
-    it("strips prototype-pollution keys from webhook JSON and maps statuses", () => {
+    it("strips prototype-pollution keys from webhook JSON and maps all Skydropx shipment and pickup statuses", () => {
       const safe = parseSafeWebhookJson(
         '{"__proto__":{"polluted":true},"data":{"id":"shp_1","attributes":{"tracking_status":"out_for_delivery","master_tracking_number":"ENV123"}}}',
       );
@@ -164,6 +183,30 @@ describe("Skydropx Logistics Security & Domain Suite", () => {
       expect(
         mapSkydropxStatusToShipmentStatus(parsed.trackingStatus, null),
       ).toBe(ShipmentStatus.OUT_FOR_DELIVERY);
+      expect(mapSkydropxStatusToShipmentStatus("in_return", null)).toBe(
+        ShipmentStatus.RETURNED,
+      );
+      expect(mapSkydropxStatusToShipmentStatus("delivery_attemp", null)).toBe(
+        ShipmentStatus.EXCEPTION,
+      );
+      expect(
+        mapSkydropxStatusToShipmentStatus("delivered_to_brach", null),
+      ).toBe(ShipmentStatus.DELIVERED);
+      expect(mapSkydropxStatusToShipmentStatus("error", null)).toBe(
+        ShipmentStatus.ERROR,
+      );
+
+      const pickupEvt = extractSkydropxWebhookEvent({
+        event: "pickup.collected",
+        data: {
+          id: "pk_99",
+          type: "pickups",
+          attributes: { status: "collected" },
+        },
+      });
+      expect(pickupEvt.isPickupEvent).toBe(true);
+      expect(pickupEvt.skydropxPickupId).toBe("pk_99");
+      expect(pickupEvt.skydropxShipmentId).toBeNull();
     });
   });
 

@@ -31,8 +31,28 @@ async function findShipmentForWebhook(
   if (parsed.skydropxOrderId) {
     orFilters.push({ skydropxOrderId: parsed.skydropxOrderId });
   }
+  if (parsed.skydropxPickupId) {
+    orFilters.push({ skydropxPickupId: parsed.skydropxPickupId });
+  }
   if (orFilters.length === 0) return null;
   return deps.shipmentModel.findOne({ $or: orFilters });
+}
+
+function applyPickupWebhookUpdate(
+  shipment: ShipmentDocument,
+  parsed: ParsedSkydropxWebhookEvent,
+): void {
+  const rawPickupStatus = (parsed.trackingStatus ?? "").toLowerCase().trim();
+  if (rawPickupStatus) {
+    shipment.pickupStatus = rawPickupStatus;
+  }
+  if (
+    (rawPickupStatus === "collected" || rawPickupStatus === "colleted") &&
+    !TERMINAL_SHIPMENT_STATUSES.has(shipment.status) &&
+    shipment.status === ShipmentStatus.LABEL_READY
+  ) {
+    shipment.status = ShipmentStatus.PICKED_UP;
+  }
 }
 
 function applyParsedWebhookToShipment(
@@ -48,16 +68,20 @@ function applyParsedWebhookToShipment(
   if (parsed.workflowStatus) {
     shipment.skydropxWorkflowStatus = parsed.workflowStatus;
   }
-  if (parsed.trackingStatus) {
-    shipment.skydropxTrackingStatus = parsed.trackingStatus;
-  }
 
-  const nextStatus = mapSkydropxStatusToShipmentStatus(
-    parsed.trackingStatus ?? shipment.skydropxTrackingStatus,
-    parsed.workflowStatus ?? shipment.skydropxWorkflowStatus,
-  );
-  if (!TERMINAL_SHIPMENT_STATUSES.has(shipment.status)) {
-    shipment.status = nextStatus;
+  if (parsed.isPickupEvent) {
+    applyPickupWebhookUpdate(shipment, parsed);
+  } else {
+    if (parsed.trackingStatus) {
+      shipment.skydropxTrackingStatus = parsed.trackingStatus;
+    }
+    const nextStatus = mapSkydropxStatusToShipmentStatus(
+      parsed.trackingStatus ?? shipment.skydropxTrackingStatus,
+      parsed.workflowStatus ?? shipment.skydropxWorkflowStatus,
+    );
+    if (!TERMINAL_SHIPMENT_STATUSES.has(shipment.status)) {
+      shipment.status = nextStatus;
+    }
   }
   if (shipment.status === ShipmentStatus.DELIVERED && !shipment.deliveredAt) {
     shipment.deliveredAt = parsed.occurredAt;

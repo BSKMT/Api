@@ -72,9 +72,8 @@ function verifyDirectSkydropxSig(
   rawBody: Buffer,
   secret: string,
 ): boolean {
-  const normalized = signature.startsWith("sha256=")
-    ? signature.slice("sha256=".length).trim()
-    : signature;
+  const normalized = signature.replace(/^(sha256=|hmac\s+)/i, "").trim();
+  if (!normalized) return false;
   const expectedHex = createHmac("sha256", secret)
     .update(rawBody)
     .digest("hex");
@@ -115,11 +114,7 @@ export function verifySkydropxWebhookSignature(
 
   const authHeader = pickWebhookHeader(headers, "authorization");
   if (authHeader.toLowerCase().startsWith("hmac ")) {
-    const provided = authHeader.slice(5).trim();
-    const expectedHex = createHmac("sha256", cleanSecret)
-      .update(rawBody)
-      .digest("hex");
-    return isConstantTimeEqual(provided.toLowerCase(), expectedHex);
+    return verifyDirectSkydropxSig(authHeader.slice(5), rawBody, cleanSecret);
   }
 
   return false;
