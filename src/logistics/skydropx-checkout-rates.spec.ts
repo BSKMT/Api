@@ -62,6 +62,84 @@ describe("Skydropx Rate Ranking, Parcel Aggregation & Checkout Integrity", () =>
     expect(ranked[1].isFastest).toBe(true);
   });
 
+  it("enforces requirePickupOnly by excluding non-pickup and office-only carrier rates", () => {
+    const ranked = mapAndRankSkydropxRates(
+      [
+        {
+          id: "rate-envia",
+          success: true,
+          provider_name: "envia",
+          provider_display_name: "Envia",
+          provider_service_name: "Paquete Terrestre",
+          provider_service_code: "paquete_terrestre",
+          currency_code: "COP",
+          total: "10506",
+          days: 1,
+          pickup: false,
+          pickup_automatic: false,
+          office_delivery: false,
+          office_delivery_only: false,
+        },
+        {
+          id: "rate-servi",
+          success: true,
+          provider_name: "servientrega",
+          provider_display_name: "Servientrega",
+          provider_service_name: "Standard",
+          provider_service_code: "standard",
+          currency_code: "COP",
+          total: "10758",
+          days: 6,
+          pickup: false,
+          pickup_automatic: false,
+          office_delivery: true,
+          office_delivery_only: false,
+        },
+        {
+          id: "rate-coord",
+          success: true,
+          provider_name: "coordinadora",
+          provider_display_name: "Coordinadora",
+          provider_service_name: "Standard",
+          provider_service_code: "standard",
+          currency_code: "COP",
+          total: "16384",
+          days: 1,
+          pickup: true,
+          pickup_automatic: false,
+          office_delivery: true,
+          office_delivery_only: false,
+        },
+        {
+          id: "rate-office-only",
+          success: true,
+          provider_name: "interrapidisimo",
+          provider_display_name: "Inter Rapidísimo",
+          provider_service_name: "Solo Oficina",
+          provider_service_code: "office_only",
+          currency_code: "COP",
+          total: "12000",
+          days: 2,
+          pickup: true,
+          office_delivery_only: true,
+        },
+      ],
+      {
+        allowedCarriers: [],
+        handlingFeeCop: 0,
+        freeShippingApplied: false,
+        hasOriginTemplate: true,
+        requirePickupOnly: true,
+      },
+    );
+
+    expect(ranked).toHaveLength(1);
+    expect(ranked[0].rateId).toBe("rate-coord");
+    expect(ranked[0].pickup).toBe(true);
+    expect(ranked[0].isCheapest).toBe(true);
+    expect(ranked[0].isFastest).toBe(true);
+  });
+
   it("aggregates multi-item parcels safely using product defaults", () => {
     const { parcel, allFreeShipping } = computeParcelFromProducts(
       [

@@ -138,6 +138,7 @@ export async function executeQuoteShipping(
     handlingFeeCop: isStaffContext ? 0 : (config.handlingFeeCop ?? 0),
     freeShippingApplied,
     hasOriginTemplate: Boolean(originSnapshot.skydropxAddressTemplateId),
+    requirePickupOnly: config.requirePickupOnly !== false,
   });
 
   const expiresAt = new Date(Date.now() + QUOTATION_TTL_MS);
@@ -164,7 +165,7 @@ export async function executeQuoteShipping(
         expiresAt,
       },
     },
-    { upsert: true, new: true },
+    { upsert: true, returnDocument: "after" },
   );
 
   return {

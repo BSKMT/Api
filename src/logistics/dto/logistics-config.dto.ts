@@ -139,6 +139,10 @@ export class UpdateSkydropxConfigDto {
   @IsOptional()
   allowedCarriers?: string[];
 
+  @IsBoolean()
+  @IsOptional()
+  requirePickupOnly?: boolean;
+
   @IsEnum(["standard", "thermal"])
   @IsOptional()
   preferredPrintingFormat?: SkydropxPrintingFormat;

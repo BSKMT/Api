@@ -7,11 +7,20 @@ function mapSingleSkydropxRate(
     handlingFeeCop: number;
     freeShippingApplied: boolean;
     hasOriginTemplate: boolean;
+    requirePickupOnly?: boolean;
   },
 ): QuotedRateView | null {
   if (!r.id || !r.provider_name) return null;
   const carrierKey = r.provider_name.toLowerCase().trim();
   if (allowedSet.size > 0 && !allowedSet.has(carrierKey)) return null;
+
+  const hasPickup = Boolean(r.pickup) || Boolean(r.pickup_automatic);
+  if (
+    options.requirePickupOnly &&
+    (!hasPickup || Boolean(r.office_delivery_only))
+  ) {
+    return null;
+  }
 
   const totalNum = Number(r.total ?? r.amount ?? Number.NaN);
   if (!Number.isFinite(totalNum) || totalNum <= 0) return null;
@@ -78,6 +87,7 @@ export function mapAndRankSkydropxRates(
     handlingFeeCop: number;
     freeShippingApplied: boolean;
     hasOriginTemplate: boolean;
+    requirePickupOnly?: boolean;
   },
 ): QuotedRateView[] {
   const allowedSet = new Set(

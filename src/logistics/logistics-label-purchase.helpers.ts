@@ -103,6 +103,17 @@ export async function executePurchaseLabelForShipmentDocument(
     matchedRate = q?.rates.find((r) => r.rateId === dto.rateId) ?? null;
   }
 
+  if (
+    config.requirePickupOnly !== false &&
+    matchedRate &&
+    !matchedRate.pickup &&
+    !matchedRate.pickupAutomatic
+  ) {
+    throw new BadRequestException(
+      "La política de BSKMT solo permite tarifas con recolección en sede. Cotiza nuevamente y elige una transportadora con recolección a domicilio.",
+    );
+  }
+
   const payload: Record<string, unknown> = {
     rate_id: dto.rateId,
     address_from: buildSkydropxAddressPayload(originAddr, true),

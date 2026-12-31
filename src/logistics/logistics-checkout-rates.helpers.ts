@@ -14,7 +14,8 @@ import type {
  * code and cart fingerprint/subtotal, and resolves the server-computed COP cost.
  */
 export async function executeValidateCheckoutRate(
-  deps: Pick<LogisticsDeps, "quotationModel">,
+  deps: Pick<LogisticsDeps, "quotationModel"> &
+    Partial<Pick<LogisticsDeps, "skydropxConfig">>,
   userId: string,
   quotationId: string,
   rateId: string,
@@ -94,6 +95,21 @@ export async function executeValidateCheckoutRate(
   if (!rate) {
     throw new BadRequestException(
       "La tarifa de transportadora seleccionada no es válida o ya no está disponible.",
+    );
+  }
+
+  const config =
+    typeof deps.skydropxConfig?.getOrCreateConfig === "function"
+      ? await deps.skydropxConfig.getOrCreateConfig()
+      : null;
+  if (
+    config &&
+    config.requirePickupOnly !== false &&
+    !rate.pickup &&
+    !rate.pickupAutomatic
+  ) {
+    throw new BadRequestException(
+      "La tarifa seleccionada no incluye recolección en sede. Vuelve a cotizar el envío para ver las transportadoras disponibles.",
     );
   }
 

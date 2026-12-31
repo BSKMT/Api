@@ -73,12 +73,13 @@ export class SkydropxConfigService {
             ? String(defaultBranch._id)
             : null,
           allowedCarriers: [],
+          requirePickupOnly: true,
           preferredPrintingFormat: "standard",
           enableProtectionByDefault: false,
           notifyCustomerOnTrackingChange: true,
         },
       },
-      { upsert: true, new: true },
+      { upsert: true, returnDocument: "after" },
     );
   }
 
@@ -86,6 +87,7 @@ export class SkydropxConfigService {
     available: boolean;
     enabled: boolean;
     autoQuoteAtCheckout: boolean;
+    requirePickupOnly: boolean;
     freeShippingThresholdCop: number | null;
     legendFreeShipping: boolean;
     environment: string;
@@ -107,6 +109,7 @@ export class SkydropxConfigService {
       available: unavailableReason === null,
       enabled: config.enabled,
       autoQuoteAtCheckout: config.autoQuoteAtCheckout,
+      requirePickupOnly: config.requirePickupOnly !== false,
       freeShippingThresholdCop: config.freeShippingThresholdCop ?? null,
       legendFreeShipping: Boolean(config.legendFreeShipping),
       environment: config.environment,
@@ -176,6 +179,7 @@ export class SkydropxConfigService {
         autoQuoteAtCheckout: config.autoQuoteAtCheckout,
         autoCreateOrderInSkydropx: config.autoCreateOrderInSkydropx,
         autoGenerateLabelOnPaid: config.autoGenerateLabelOnPaid,
+        requirePickupOnly: config.requirePickupOnly !== false,
         allowedCarriersCount: config.allowedCarriers.length,
       },
     });

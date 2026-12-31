@@ -104,6 +104,9 @@ export class SkydropxIntegrationConfig {
   @Prop({ type: [String], default: [] })
   allowedCarriers!: string[];
 
+  @Prop({ type: Boolean, required: true, default: true })
+  requirePickupOnly!: boolean;
+
   @Prop({
     type: String,
     required: true,

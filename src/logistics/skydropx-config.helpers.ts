@@ -22,6 +22,7 @@ export function serializeSuperadminConfig(
     defaultOriginAddress: config.defaultOriginAddress,
     defaultParcel: config.defaultParcel,
     allowedCarriers: config.allowedCarriers,
+    requirePickupOnly: config.requirePickupOnly !== false,
     preferredPrintingFormat: config.preferredPrintingFormat,
     enableProtectionByDefault: config.enableProtectionByDefault,
     notifyCustomerOnTrackingChange: config.notifyCustomerOnTrackingChange,
@@ -42,6 +43,7 @@ export function applyScalarConfigFields(
       | "autoCreateOrderInSkydropx"
       | "autoGenerateLabelOnPaid"
       | "legendFreeShipping"
+      | "requirePickupOnly"
       | "enableProtectionByDefault"
       | "notifyCustomerOnTrackingChange"
     >
@@ -51,6 +53,7 @@ export function applyScalarConfigFields(
     "autoCreateOrderInSkydropx",
     "autoGenerateLabelOnPaid",
     "legendFreeShipping",
+    "requirePickupOnly",
     "enableProtectionByDefault",
     "notifyCustomerOnTrackingChange",
   ];
