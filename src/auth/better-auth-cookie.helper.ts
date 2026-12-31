@@ -3,9 +3,6 @@ export const BETTER_AUTH_SESSION_COOKIE_NAMES = new Set([
   "__Secure-better-auth.session_token",
 ]);
 
-const SESSION_TOKEN_COOKIE_REGEX =
-  /(?:^|;\s*)(?:__Secure-)?better-auth\.session_token=([^;\s]+)/;
-
 /**
  * Decodifica un componente de cookie de forma segura sin lanzar URIError
  * ante secuencias porcentuales malformadas (previene DoS HTTP 500).
@@ -22,12 +19,22 @@ export function safeDecodeCookieValue(raw: string): string {
 /**
  * Verifica de forma exacta (por nombre completo de cookie) si un header `Cookie`
  * contiene una cookie de sesión de Better Auth no vacía.
+ * Parsea con `split(";")` + `trim()` alrededor de `=` para coincidir con
+ * `better-call`'s `parseCookies` y cerrar diferenciales de OWS.
  */
 export function hasSessionTokenCookie(
   cookieHeader: string | undefined,
 ): boolean {
   if (!cookieHeader) return false;
-  return SESSION_TOKEN_COOKIE_REGEX.test(cookieHeader);
+  for (const rawEntry of cookieHeader.split(";")) {
+    const eq = rawEntry.indexOf("=");
+    if (eq <= 0) continue;
+    const name = rawEntry.slice(0, eq).trim();
+    if (!BETTER_AUTH_SESSION_COOKIE_NAMES.has(name)) continue;
+    const value = rawEntry.slice(eq + 1).trim();
+    if (value.length > 0) return true;
+  }
+  return false;
 }
 
 /**

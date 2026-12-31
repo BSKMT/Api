@@ -154,3 +154,54 @@ export async function processInvoiceWebhookEvent(
     );
   }
 }
+
+export async function dispatchAlegraWebhook(
+  invoiceModel: Model<AlegraInvoiceDocument>,
+  payload: AlegraWebhookPayload,
+  inventoryWebhookHandler:
+    ((payload: AlegraWebhookPayload) => Promise<void>) | null,
+  logger: Logger,
+  options?: { rethrowOnError?: boolean },
+): Promise<void> {
+  const subject = payload?.subject;
+  if (!subject || typeof subject !== "string") {
+    logger.warn("Alegra webhook received without subject");
+    return;
+  }
+
+  const safeSubject = sanitizeForLog(subject.slice(0, 100));
+  const lowerSubject = safeSubject.toLowerCase();
+  logger.log(`Alegra webhook received: subject=${safeSubject}`);
+  try {
+    if (lowerSubject.includes("invoice")) {
+      await processInvoiceWebhookEvent(
+        invoiceModel,
+        payload,
+        safeSubject,
+        logger,
+      );
+    } else if (lowerSubject.includes("client")) {
+      logger.debug(`Alegra client webhook: ${safeSubject.slice(0, 80)}`);
+    } else if (lowerSubject.includes("item")) {
+      logger.debug(`Alegra item webhook: ${safeSubject.slice(0, 80)}`);
+    }
+
+    if (
+      inventoryWebhookHandler &&
+      (lowerSubject.includes("invoice") ||
+        lowerSubject.includes("item") ||
+        lowerSubject.includes("inventory") ||
+        lowerSubject.includes("adjustment") ||
+        lowerSubject.includes("transfer"))
+    ) {
+      await inventoryWebhookHandler(payload);
+    }
+  } catch (err: unknown) {
+    logger.error(
+      `Alegra webhook processing failed: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
+    );
+    if (options?.rethrowOnError) {
+      throw err;
+    }
+  }
+}

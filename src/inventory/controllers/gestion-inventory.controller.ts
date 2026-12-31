@@ -13,154 +13,27 @@ import {
   UseGuards,
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
-import type { Request } from "express";
 import { SessionGuard } from "../../auth/session.guard";
 import { GestionGuard } from "../../common/guards/gestion.guard";
 import { RequireSubroles } from "../../common/decorators/subroles.decorator";
-import { UserRole, UserSubrole } from "../../users/schemas/user.schema";
+import { UserSubrole } from "../../users/schemas/user.schema";
 import { InventoryBranchesService } from "../inventory-branches.service";
 import { InventoryOperationsService } from "../inventory-operations.service";
 import { InventorySyncService } from "../inventory-sync.service";
 import { InventoryEntityType } from "../schemas/inventory-movement.schema";
-import { BranchStatus, type BranchDocument } from "../schemas/branch.schema";
+import { BranchStatus } from "../schemas/branch.schema";
 import { AdjustStockDto, TransferStockDto } from "../dto/inventory.dto";
 import { ensureString } from "../../common/utils/sanitize-query.util";
-
-interface AuthenticatedGestionUser {
-  userId: string;
-  email?: string;
-  name?: string | null;
-  role?: string;
-  subrol?: string | null;
-  adminPermissions?: string[];
-  assignedBranchId?: string | null;
-}
-
-interface AuthenticatedGestionRequest extends Request {
-  user: AuthenticatedGestionUser;
-}
-
-const STORE_SUBROLES = new Set<string>([
-  UserSubrole.LIDER_TIENDA,
-  UserSubrole.GESTOR_TIENDA,
-]);
-
-function isUnrestrictedCaller(user: AuthenticatedGestionUser): boolean {
-  if (user.role === (UserRole.SUPERADMIN as string)) return true;
-  if (
-    user.role === (UserRole.ADMIN as string) &&
-    Array.isArray(user.adminPermissions) &&
-    user.adminPermissions.includes("*")
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function canGestionAccessEntity(
-  user: AuthenticatedGestionUser,
-  entityType: InventoryEntityType,
-): boolean {
-  if (isUnrestrictedCaller(user)) return true;
-  if (user.role === (UserRole.ADMIN as string)) {
-    const perms = Array.isArray(user.adminPermissions)
-      ? user.adminPermissions
-      : [];
-    if (perms.includes("inventory")) return true;
-    if (entityType === InventoryEntityType.PRODUCT) {
-      return perms.includes("store");
-    }
-    if (entityType === InventoryEntityType.EVENT) {
-      return perms.includes("events");
-    }
-    return perms.includes("courses");
-  }
-  const subrol = (user.subrol ?? "").trim();
-  if (entityType === InventoryEntityType.PRODUCT) {
-    return (
-      STORE_SUBROLES.has(subrol) ||
-      subrol === (UserSubrole.GESTOR_OFICINA as string)
-    );
-  }
-  if (entityType === InventoryEntityType.EVENT) {
-    return subrol === (UserSubrole.LIDER_EVENTOS as string);
-  }
-  return (
-    subrol === (UserSubrole.LIDER_CURSOS as string) ||
-    subrol === (UserSubrole.GESTOR_OFICINA as string)
-  );
-}
-
-function canGestionSyncEntity(
-  user: AuthenticatedGestionUser,
-  entityType: InventoryEntityType,
-): boolean {
-  if (isUnrestrictedCaller(user)) return true;
-  if (user.role === (UserRole.ADMIN as string)) {
-    return canGestionAccessEntity(user, entityType);
-  }
-  const subrol = (user.subrol ?? "").trim();
-  if (entityType === InventoryEntityType.PRODUCT) {
-    return STORE_SUBROLES.has(subrol);
-  }
-  if (entityType === InventoryEntityType.EVENT) {
-    return subrol === (UserSubrole.LIDER_EVENTOS as string);
-  }
-  return subrol === (UserSubrole.LIDER_CURSOS as string);
-}
-
-function resolveGestionBranchScope(
-  user: AuthenticatedGestionUser,
-  requestedBranchId?: unknown,
-): string | undefined {
-  const cleanRequested = ensureString(requestedBranchId)?.trim();
-  if (isUnrestrictedCaller(user)) return cleanRequested;
-  const assigned = user.assignedBranchId?.trim();
-  if (!assigned) return cleanRequested;
-  if (cleanRequested && cleanRequested !== assigned) {
-    throw new ForbiddenException(
-      "Tu cuenta solo está autorizada para operar sobre tu sucursal asignada.",
-    );
-  }
-  return assigned;
-}
-
-function resolveAllowedGestionEntityTypes(
-  user: AuthenticatedGestionUser,
-): InventoryEntityType[] {
-  return [
-    InventoryEntityType.PRODUCT,
-    InventoryEntityType.EVENT,
-    InventoryEntityType.COURSE,
-  ].filter((et) => canGestionAccessEntity(user, et));
-}
-
-function resolveSafeGestionActorLabel(user: AuthenticatedGestionUser): string {
-  const name = user.name?.trim();
-  if (name) return name.slice(0, 120);
-  return `staff:${user.userId.slice(-6)}`;
-}
-
-function sanitizeGestionBranch(branch: BranchDocument) {
-  return {
-    _id: branch._id,
-    code: branch.code,
-    slug: branch.slug,
-    name: branch.name,
-    type: branch.type,
-    status: branch.status,
-    isDefault: Boolean(branch.isDefault),
-    isOnlineFulfillmentEnabled: Boolean(branch.isOnlineFulfillmentEnabled),
-    allowsPickup: Boolean(branch.allowsPickup),
-    allowsPosSales: Boolean(branch.allowsPosSales),
-    address: branch.address ?? null,
-    city: branch.city ?? null,
-    department: branch.department ?? null,
-    phone: branch.phone ?? null,
-    schedule: branch.schedule ?? null,
-    alegraWarehouseId: branch.alegraWarehouseId ?? null,
-  };
-}
+import {
+  type AuthenticatedGestionRequest,
+  canGestionAccessEntity,
+  canGestionSyncEntity,
+  isUnrestrictedCaller,
+  resolveAllowedGestionEntityTypes,
+  resolveGestionBranchScope,
+  resolveSafeGestionActorLabel,
+  sanitizeGestionBranch,
+} from "./gestion-inventory-auth.helpers";
 
 @Controller("gestion/inventario")
 @UseGuards(SessionGuard, GestionGuard)
@@ -253,8 +126,10 @@ export class GestionInventoryController {
         "No tienes permisos para consultar inventario de tienda.",
       );
     }
+    const scopedBranchId = resolveGestionBranchScope(req.user);
     const product = (await this.operationsService.findByBarcodeOrSku(
       code,
+      scopedBranchId,
     )) as unknown as Record<string, unknown>;
     const {
       unitCost: _unitCost,

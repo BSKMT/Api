@@ -3,12 +3,10 @@ import {
   Logger,
   NotFoundException,
   BadRequestException,
-  ForbiddenException,
   ConflictException,
 } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
-import { UserRole, UserSubrole } from "../users/schemas/user.schema";
 import {
   ArphaRequest,
   ArphaRequestDocument,
@@ -21,8 +19,16 @@ import {
   ArphaPricingResult,
   ACTIVE_ARPHA_STATUSES,
   calculateArphaPrice,
-  isLegendMember,
 } from "./arpha.constants";
+import {
+  ArphaCallerUser,
+  buildArphaCancelPolicy,
+  partitionArphaRequests,
+  resolveArphaLocation,
+  resolveDynamicArphaAmount,
+  throwArphaCancelFailure,
+  validateArphaPaymentPreconditions,
+} from "./arpha.helpers";
 import { MapboxService } from "../mapbox/mapbox.service";
 import { SystemPricingConfigService } from "../admin/services/system-pricing-config.service";
 import { maskReference, maskUserId } from "../common/utils/log-redact.util";
@@ -56,40 +62,13 @@ export class ArphaService {
     }
 
     const pricingConfig = await this.pricingConfigService.getConfig();
-    const isMember = isLegendMember(membershipLevel);
-    const arphaRates = pricingConfig.perksAndRates?.arphaPricing;
-    const dynamicPrice =
-      arphaRates?.[dto.requestType as keyof typeof arphaRates] ??
-      ARPHA_PRICING[dto.requestType] ??
-      55000;
-    const amount = isMember ? 0 : dynamicPrice;
-
-    let finalLocation = dto.location;
-    let finalCoordinates = dto.coordinates
-      ? { lat: dto.coordinates.lat, lng: dto.coordinates.lng }
-      : null;
-
-    if (
-      finalCoordinates &&
-      (/^lat:\s*[0-9.-]+/i.test(dto.location) || dto.location.trim().length < 5)
-    ) {
-      const geo = await this.mapboxService.reverseGeocode(
-        finalCoordinates.lat,
-        finalCoordinates.lng,
-      );
-      if (geo?.full) {
-        finalLocation = geo.full;
-      }
-    } else if (
-      !finalCoordinates &&
-      dto.location &&
-      !/^lat:\s*[0-9.-]+/i.test(dto.location)
-    ) {
-      const geo = await this.mapboxService.forwardGeocode(dto.location);
-      if (geo) {
-        finalCoordinates = { lat: geo.lat, lng: geo.lng };
-      }
-    }
+    const { isMember, amount } = resolveDynamicArphaAmount(
+      dto.requestType,
+      membershipLevel,
+      pricingConfig.perksAndRates?.arphaPricing,
+    );
+    const { location: finalLocation, coordinates: finalCoordinates } =
+      await resolveArphaLocation(dto, this.mapboxService);
 
     const request = new this.arphaRequestModel({
       userId,
@@ -128,43 +107,10 @@ export class ArphaService {
   async cancelRequest(
     userId: string,
     requestId: string,
-    callerUser?: {
-      userId: string;
-      role?: string;
-      subrol?: string | null;
-      adminPermissions?: string[];
-      authPortal?: string;
-    },
+    callerUser?: ArphaCallerUser,
   ): Promise<{ message: string }> {
-    const hasStaffPortal =
-      callerUser?.authPortal === "fascia" ||
-      callerUser?.authPortal === "console" ||
-      callerUser?.authPortal === "superadmin";
-    const adminPerms = Array.isArray(callerUser?.adminPermissions)
-      ? callerUser.adminPermissions
-      : [];
-    const isAuthorizedAdmin =
-      callerUser?.role === UserRole.ADMIN &&
-      (adminPerms.includes("*") ||
-        adminPerms.includes("arpha") ||
-        adminPerms.includes("events"));
-    const isLeaderOrAdmin =
-      hasStaffPortal &&
-      (callerUser?.role === UserRole.SUPERADMIN ||
-        isAuthorizedAdmin ||
-        callerUser?.subrol === UserSubrole.LIDER_ARPHA);
-
-    const allowedCancelStatuses = isLeaderOrAdmin
-      ? {
-          $nin: [ArphaRequestStatus.COMPLETED, ArphaRequestStatus.CANCELLED],
-        }
-      : {
-          $in: [ArphaRequestStatus.PENDING, ArphaRequestStatus.EN_CAMINO],
-        };
-
-    const ownershipQuery = isLeaderOrAdmin
-      ? { _id: requestId }
-      : { _id: requestId, userId };
+    const { isLeaderOrAdmin, allowedCancelStatuses, ownershipQuery } =
+      buildArphaCancelPolicy(userId, requestId, callerUser);
 
     // AUD-M01: Atomic conditional cancel prevents TOCTOU race against EN_SITIO/COMPLETED transitions.
     const cancelled = await this.arphaRequestModel.findOneAndUpdate(
@@ -181,21 +127,7 @@ export class ArphaService {
 
     if (!cancelled) {
       const existing = await this.arphaRequestModel.findOne(ownershipQuery);
-      if (!existing) throw new NotFoundException("Solicitud no encontrada");
-      if (
-        existing.status === ArphaRequestStatus.COMPLETED ||
-        existing.status === ArphaRequestStatus.CANCELLED
-      ) {
-        throw new BadRequestException(
-          "No se puede cancelar una solicitud completada o ya cancelada",
-        );
-      }
-      if (existing.status === ArphaRequestStatus.EN_SITIO && !isLeaderOrAdmin) {
-        throw new ForbiddenException(
-          "La solicitud ya se encuentra marcada en sitio. Solo un líder operativo puede cancelar este auxilio.",
-        );
-      }
-      throw new BadRequestException("No se pudo cancelar la solicitud");
+      throwArphaCancelFailure(existing, isLeaderOrAdmin);
     }
 
     this.logger.log(
@@ -249,15 +181,7 @@ export class ArphaService {
       .sort({ createdAt: -1 })
       .limit(100)
       .lean();
-    const active = requests.filter((r) =>
-      (ACTIVE_ARPHA_STATUSES as readonly string[]).includes(r.status),
-    );
-    const history = requests.filter(
-      (r) =>
-        r.status === ArphaRequestStatus.COMPLETED ||
-        r.status === ArphaRequestStatus.CANCELLED,
-    );
-    return { active, history };
+    return partitionArphaRequests(requests);
   }
 
   async getActiveCount(userId: string): Promise<number> {
@@ -290,29 +214,15 @@ export class ArphaService {
       _id: requestId,
       userId,
     });
-    if (!existing) throw new NotFoundException("Solicitud no encontrada");
-    if (existing.status === ArphaRequestStatus.CANCELLED) {
-      throw new BadRequestException(
-        "No se puede vincular un pago a una solicitud ARPHA cancelada",
-      );
-    }
-    if (
-      existing.paymentConfirmed &&
-      existing.transactionReference === transactionReference
-    ) {
+    const precondition = validateArphaPaymentPreconditions(
+      existing,
+      requestId,
+      transactionReference,
+      paidAmount,
+      this.logger,
+    );
+    if (precondition === "already_linked" && existing) {
       return existing;
-    }
-    if (
-      typeof paidAmount === "number" &&
-      existing.amount > 0 &&
-      paidAmount < existing.amount
-    ) {
-      this.logger.error(
-        `ARPHA payment amount mismatch: id=${requestId} expected=${existing.amount} paid=${paidAmount} ref=${maskReference(transactionReference)}`,
-      );
-      throw new BadRequestException(
-        "El monto pagado no corresponde al valor de la solicitud ARPHA",
-      );
     }
 
     // AUD-M01: Atomic conditional guard prevents linking payment twice or onto cancelled requests.

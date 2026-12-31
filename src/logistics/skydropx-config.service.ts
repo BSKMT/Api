@@ -17,8 +17,16 @@ import {
 } from "./schemas/skydropx-integration-config.schema";
 import { Shipment, ShipmentDocument } from "./schemas/shipment.schema";
 import { SkydropxHttpClient } from "./skydropx-http.client";
-import { ShipmentStatus, type SkydropxAuditContext } from "./skydropx.types";
+import type { SkydropxAuditContext } from "./skydropx.types";
 import type { UpdateSkydropxConfigDto } from "./dto/logistics.dto";
+import {
+  applyOriginAndParcelFields,
+  applyScalarConfigFields,
+  buildSkydropxDiagnosticsPayload,
+  ensureOriginTemplateForBranch,
+  resolveBranchOriginFields,
+  serializeSuperadminConfig,
+} from "./skydropx-config.helpers";
 
 const SINGLETON_KEY = "default";
 
@@ -123,118 +131,7 @@ export class SkydropxConfigService {
 
   async getSuperadminConfig(): Promise<Record<string, unknown>> {
     const config = await this.getOrCreateConfig();
-    return {
-      enabled: config.enabled,
-      environment: config.environment,
-      autoQuoteAtCheckout: config.autoQuoteAtCheckout,
-      autoCreateOrderInSkydropx: config.autoCreateOrderInSkydropx,
-      autoGenerateLabelOnPaid: config.autoGenerateLabelOnPaid,
-      freeShippingThresholdCop: config.freeShippingThresholdCop,
-      legendFreeShipping: config.legendFreeShipping,
-      handlingFeeCop: config.handlingFeeCop,
-      defaultOriginBranchId: config.defaultOriginBranchId,
-      defaultOriginAddress: config.defaultOriginAddress,
-      defaultParcel: config.defaultParcel,
-      allowedCarriers: config.allowedCarriers,
-      preferredPrintingFormat: config.preferredPrintingFormat,
-      enableProtectionByDefault: config.enableProtectionByDefault,
-      notifyCustomerOnTrackingChange: config.notifyCustomerOnTrackingChange,
-      updatedBy: config.updatedBy,
-      updatedAt: config.updatedAt,
-    };
-  }
-
-  private applyScalarConfigFields(
-    config: SkydropxIntegrationConfigDocument,
-    dto: UpdateSkydropxConfigDto,
-  ): void {
-    const directBooleans: Array<
-      keyof Pick<
-        UpdateSkydropxConfigDto,
-        | "enabled"
-        | "autoQuoteAtCheckout"
-        | "autoCreateOrderInSkydropx"
-        | "autoGenerateLabelOnPaid"
-        | "legendFreeShipping"
-        | "enableProtectionByDefault"
-        | "notifyCustomerOnTrackingChange"
-      >
-    > = [
-      "enabled",
-      "autoQuoteAtCheckout",
-      "autoCreateOrderInSkydropx",
-      "autoGenerateLabelOnPaid",
-      "legendFreeShipping",
-      "enableProtectionByDefault",
-      "notifyCustomerOnTrackingChange",
-    ];
-    for (const key of directBooleans) {
-      const val = dto[key];
-      if (val !== undefined) config[key] = val;
-    }
-    if (dto.environment !== undefined) config.environment = dto.environment;
-    if (dto.freeShippingThresholdCop !== undefined) {
-      config.freeShippingThresholdCop = dto.freeShippingThresholdCop;
-    }
-    if (dto.handlingFeeCop !== undefined) {
-      config.handlingFeeCop = Math.round(dto.handlingFeeCop);
-    }
-    if (dto.preferredPrintingFormat !== undefined) {
-      config.preferredPrintingFormat = dto.preferredPrintingFormat;
-    }
-    if (dto.allowedCarriers !== undefined) {
-      config.allowedCarriers = Array.from(
-        new Set(
-          dto.allowedCarriers
-            .map((c) => c.trim().toLowerCase())
-            .filter(Boolean),
-        ),
-      );
-    }
-  }
-
-  private applyOriginAndParcelFields(
-    config: SkydropxIntegrationConfigDocument,
-    dto: UpdateSkydropxConfigDto,
-  ): void {
-    if (dto.defaultOriginAddress) {
-      const addr = dto.defaultOriginAddress;
-      config.defaultOriginAddress = {
-        name: addr.name.trim(),
-        company: addr.company.trim(),
-        street1: addr.street1.trim(),
-        areaLevel1: addr.areaLevel1.trim(),
-        areaLevel2: addr.areaLevel2.trim(),
-        postalCode: addr.postalCode.replace(/\D/g, ""),
-        countryCode: (addr.countryCode ?? "CO").toUpperCase(),
-        phone: addr.phone.trim(),
-        email: addr.email.trim().toLowerCase(),
-        reference: addr.reference.trim().slice(0, 30),
-        skydropxAddressTemplateId:
-          addr.skydropxAddressTemplateId?.trim() ||
-          config.defaultOriginAddress?.skydropxAddressTemplateId ||
-          null,
-      };
-    }
-    if (dto.defaultParcel) {
-      const p = dto.defaultParcel;
-      config.defaultParcel = {
-        weightKg: p.weightKg,
-        lengthCm: p.lengthCm,
-        widthCm: p.widthCm,
-        heightCm: p.heightCm,
-        packageType:
-          p.packageType?.trim() || config.defaultParcel?.packageType || "4G",
-        consignmentNote:
-          p.consignmentNote?.trim() ||
-          config.defaultParcel?.consignmentNote ||
-          "53101800",
-        packageContent:
-          p.packageContent?.trim() ||
-          config.defaultParcel?.packageContent ||
-          "Indumentaria y accesorios BSK Motorcycle Team",
-      };
-    }
+    return serializeSuperadminConfig(config);
   }
 
   async updateSuperadminConfig(
@@ -243,7 +140,7 @@ export class SkydropxConfigService {
     auditCtx: SkydropxAuditContext,
   ): Promise<Record<string, unknown>> {
     const config = await this.getOrCreateConfig();
-    this.applyScalarConfigFields(config, dto);
+    applyScalarConfigFields(config, dto);
 
     if (dto.defaultOriginBranchId !== undefined) {
       if (dto.defaultOriginBranchId) {
@@ -259,7 +156,7 @@ export class SkydropxConfigService {
       config.defaultOriginBranchId = dto.defaultOriginBranchId;
     }
 
-    this.applyOriginAndParcelFields(config, dto);
+    applyOriginAndParcelFields(config, dto);
     config.updatedBy = actorId;
     await config.save();
 
@@ -287,208 +184,13 @@ export class SkydropxConfigService {
   }
 
   async getDiagnostics(): Promise<Record<string, unknown>> {
-    const [
+    const config = await this.getOrCreateConfig();
+    return buildSkydropxDiagnosticsPayload({
       config,
-      totalShipments,
-      inTransitCount,
-      deliveredCount,
-      exceptionCount,
-      branches,
-    ] = await Promise.all([
-      this.getOrCreateConfig(),
-      this.shipmentModel.countDocuments(),
-      this.shipmentModel.countDocuments({
-        status: {
-          $in: [
-            ShipmentStatus.LABEL_READY,
-            ShipmentStatus.PICKUP_SCHEDULED,
-            ShipmentStatus.PICKED_UP,
-            ShipmentStatus.IN_TRANSIT,
-            ShipmentStatus.OUT_FOR_DELIVERY,
-          ],
-        },
-      }),
-      this.shipmentModel.countDocuments({ status: ShipmentStatus.DELIVERED }),
-      this.shipmentModel.countDocuments({
-        status: { $in: [ShipmentStatus.EXCEPTION, ShipmentStatus.ERROR] },
-      }),
-      this.branchModel
-        .find()
-        .select(
-          "code name address city department postalCode skydropxAddressTemplateId isDefault",
-        )
-        .lean(),
-    ]);
-
-    const creds = this.httpClient.getCredentialStatus();
-    let liveWallet: { balance: number; currency: string } | null = null;
-    let activeCarriers: string[] = [];
-    let upstreamConnected = false;
-    let upstreamError: string | null = null;
-
-    if (this.httpClient.isConfigured()) {
-      const [creditsRes, carriersRes] = await Promise.all([
-        this.httpClient.getCredits(),
-        this.httpClient.listCarrierServices(),
-      ]);
-      if (creditsRes.ok && creditsRes.data?.data) {
-        upstreamConnected = true;
-        liveWallet = {
-          balance: Number(creditsRes.data.data.balance ?? 0),
-          currency: creditsRes.data.data.currency ?? "COP",
-        };
-      } else if (!creditsRes.ok) {
-        upstreamError = creditsRes.message;
-      }
-
-      if (carriersRes.ok && Array.isArray(carriersRes.data?.data)) {
-        upstreamConnected = true;
-        activeCarriers = Array.from(
-          new Set(
-            carriersRes.data.data
-              .map((row) =>
-                typeof row.carrier_name === "string" ? row.carrier_name : "",
-              )
-              .filter(Boolean),
-          ),
-        );
-      }
-    }
-
-    return {
-      envEnabled: creds.envEnabled,
-      configEnabled: config.enabled,
-      ready:
-        creds.envEnabled &&
-        creds.hasClientId &&
-        creds.hasClientSecret &&
-        config.enabled,
-      hasClientId: creds.hasClientId,
-      hasClientSecret: creds.hasClientSecret,
-      hasWebhookSecret: creds.hasWebhookSecret,
-      envMode: creds.envMode,
-      configEnvironment: config.environment,
-      apiHost: creds.apiHost,
-      upstreamConnected,
-      upstreamError,
-      liveWallet,
-      activeCarriers,
-      webhookEndpointUrl:
-        "https://api.bskmt.com/api/logistics/skydropx/webhook",
-      edgeWebhookEndpointUrl: "https://edge.bskmt.com/webhook/skydropx",
-      branches: branches.map((b) => ({
-        id: String(b._id),
-        code: b.code,
-        name: b.name,
-        isDefault: Boolean(b.isDefault),
-        postalCode: b.postalCode ?? null,
-        city: b.city ?? null,
-        department: b.department ?? null,
-        hasOriginTemplate: Boolean(b.skydropxAddressTemplateId),
-        skydropxAddressTemplateId: b.skydropxAddressTemplateId ?? null,
-      })),
-      stats: {
-        totalShipments,
-        inTransitCount,
-        deliveredCount,
-        exceptionCount,
-      },
-    };
-  }
-
-  private resolveBranchOriginFields(
-    branch: BranchDocument,
-    fallback: SkydropxIntegrationConfigDocument["defaultOriginAddress"],
-  ) {
-    const postalCode = (branch.postalCode || fallback.postalCode || "").replace(
-      /\D/g,
-      "",
-    );
-    const street1 = (branch.address || fallback.street1 || "").trim();
-    const areaLevel1 = (
-      branch.department ||
-      fallback.areaLevel1 ||
-      "BOGOTÁ D.C."
-    ).trim();
-    const areaLevel2 = (
-      branch.city ||
-      fallback.areaLevel2 ||
-      "BOGOTÁ D.C."
-    ).trim();
-    const phone = (branch.phone || fallback.phone || "").trim();
-    const email = (branch.email || fallback.email || "").trim();
-    const name = (
-      branch.contactName ||
-      branch.managerName ||
-      fallback.name ||
-      "BSK Motorcycle Team"
-    ).trim();
-    const reference = (
-      branch.addressReference ||
-      fallback.reference ||
-      "Sede BSKMT"
-    )
-      .trim()
-      .slice(0, 30);
-
-    if (!postalCode || !street1 || !phone || !email) {
-      throw new BadRequestException(
-        "La sucursal debe tener dirección, código postal, teléfono y correo antes de sincronizar en Skydropx.",
-      );
-    }
-
-    return {
-      postalCode,
-      street1,
-      areaLevel1,
-      areaLevel2,
-      phone,
-      email,
-      name,
-      reference,
-    };
-  }
-
-  private async ensureOriginTemplateForBranch(
-    branch: BranchDocument,
-    origin: ReturnType<SkydropxConfigService["resolveBranchOriginFields"]>,
-  ): Promise<string> {
-    const existing = branch.skydropxAddressTemplateId?.trim();
-    if (existing) return existing;
-
-    const created = await this.httpClient.createAddressTemplate({
-      address_template: {
-        alias: `BSKMT ${branch.code} - ${branch.name}`.slice(0, 50),
-        type: "from",
-        name: origin.name.slice(0, 30),
-        company: "BSK Motorcycle Team",
-        street1: origin.street1.slice(0, 45),
-        area_level1: origin.areaLevel1,
-        area_level2: origin.areaLevel2,
-        postal_code: origin.postalCode,
-        country_code: branch.countryCode || "CO",
-        phone: origin.phone,
-        email: origin.email,
-        reference: origin.reference,
-      },
+      shipmentModel: this.shipmentModel,
+      branchModel: this.branchModel,
+      httpClient: this.httpClient,
     });
-    if (!created.ok) {
-      throw new BadRequestException(created.message);
-    }
-    const createdId = created.data?.data?.id;
-    if (!createdId) {
-      throw new BadRequestException(
-        "Skydropx no retornó un ID de plantilla de dirección.",
-      );
-    }
-
-    const templateId = String(createdId);
-    branch.skydropxAddressTemplateId = templateId;
-    branch.postalCode ||= origin.postalCode;
-    branch.city ||= origin.areaLevel2;
-    branch.department ||= origin.areaLevel1;
-    await branch.save();
-    return templateId;
   }
 
   /**
@@ -507,11 +209,15 @@ export class SkydropxConfigService {
       throw new NotFoundException("Sucursal no encontrada");
     }
 
-    const origin = this.resolveBranchOriginFields(
+    const origin = resolveBranchOriginFields(
       branch,
       config.defaultOriginAddress,
     );
-    const templateId = await this.ensureOriginTemplateForBranch(branch, origin);
+    const templateId = await ensureOriginTemplateForBranch(
+      this.httpClient,
+      branch,
+      origin,
+    );
 
     let verificationResult: unknown = null;
     const cleanCarriers = (verifyCarriers ?? [])

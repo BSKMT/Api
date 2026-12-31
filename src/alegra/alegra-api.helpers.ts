@@ -4,7 +4,6 @@ import type { EnvironmentConfig } from "../config/config.interface";
 import type { KvCacheService } from "../kv/kv-cache.service";
 import type {
   AlegraBillingContext,
-  AlegraInvoicePdfDetails,
   AlegraInvoiceResponse,
   AlegraPaymentResponse,
   CreatedInvoiceData,
@@ -12,14 +11,9 @@ import type {
 import {
   maskReference,
   maskAmount,
-  maskEmail,
   sanitizeForLog,
 } from "../common/utils/log-redact.util";
-import {
-  ALEGRA_KV_PREFIX,
-  isAllowedAlegraPdfUrl,
-  isValidAlegraId,
-} from "./alegra.constants";
+import { ALEGRA_KV_PREFIX, isValidAlegraId } from "./alegra.constants";
 import type {
   AlegraDetailedRequestFn,
   AlegraHttpMethod,
@@ -32,6 +26,17 @@ import {
   buildInvoicePayload,
   buildPaymentPayload,
 } from "./alegra-invoice.helpers";
+import {
+  classifyAlegraCreateInvoiceError,
+  extractInvoiceNumber,
+} from "./alegra-api-errors.helpers";
+
+export { classifyAlegraCreateInvoiceError };
+export {
+  executeEmailInvoice,
+  executeGetInvoicePdfDetails,
+  executeGetInvoicePdfUrl,
+} from "./alegra-api-documents.helpers";
 
 export type AlegraRequestFn = <T>(
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
@@ -42,119 +47,6 @@ export type AlegraRequestFn = <T>(
 export interface CreateInvoiceDetailedResult {
   data: CreatedInvoiceData | null;
   errorCode: string | null;
-}
-
-function isValidBasicEmail(value: string): boolean {
-  if (!value || value.length > 254) return false;
-  for (let i = 0; i < value.length; i++) {
-    if (value.codePointAt(i)! <= 32) return false;
-  }
-  const atIndex = value.indexOf("@");
-  if (atIndex <= 0 || atIndex !== value.lastIndexOf("@")) return false;
-  const domain = value.slice(atIndex + 1);
-  const dotIndex = domain.lastIndexOf(".");
-  return dotIndex > 0 && dotIndex < domain.length - 1;
-}
-
-interface ParsedAlegraError {
-  code: number | null;
-  message: string;
-}
-
-function parseAlegraError(errorText: string | null): ParsedAlegraError {
-  if (!errorText) return { code: null, message: "" };
-  try {
-    const parsed = JSON.parse(errorText) as {
-      code?: unknown;
-      message?: unknown;
-      error?: unknown;
-      errors?: unknown;
-    };
-    const code =
-      typeof parsed.code === "number" && Number.isFinite(parsed.code)
-        ? parsed.code
-        : null;
-    const parts: string[] = [];
-    if (typeof parsed.message === "string") parts.push(parsed.message);
-    if (typeof parsed.error === "string") parts.push(parsed.error);
-    if (Array.isArray(parsed.errors)) {
-      parts.push(
-        parsed.errors
-          .map((e) => (typeof e === "string" ? e : JSON.stringify(e)))
-          .join("; "),
-      );
-    }
-    return { code, message: parts.join(" ").trim() || errorText };
-  } catch {
-    return { code: null, message: errorText };
-  }
-}
-
-function detectValidationErrorTag(message: string): string | null {
-  const normalized = message
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase();
-  if (
-    normalized.includes("codigo del producto/servicio") ||
-    normalized.includes("codigo del producto") ||
-    normalized.includes("productkey") ||
-    normalized.includes("unspsc") ||
-    normalized.includes("standardcode")
-  ) {
-    return "INVALID_PRODUCT_KEY";
-  }
-  if (
-    normalized.includes("resolucion") ||
-    normalized.includes("numeracion") ||
-    normalized.includes("numbertemplate")
-  ) {
-    return "INVALID_NUMBER_TEMPLATE";
-  }
-  if (
-    normalized.includes("identificacion") ||
-    normalized.includes("cliente") ||
-    normalized.includes("adquirente")
-  ) {
-    return "INVALID_CLIENT_DATA";
-  }
-  return null;
-}
-
-export function classifyAlegraCreateInvoiceError(
-  status: number,
-  errorText: string | null,
-): string {
-  const { code: providerCode, message } = parseAlegraError(errorText);
-  if (status === 402 || providerCode === 900) {
-    return "ALEGRA_HTTP_402_PLAN_LIMIT";
-  }
-  if (status === 401 || status === 403) {
-    return "ALEGRA_HTTP_AUTH_ERROR";
-  }
-  if (status === 429) {
-    return "ALEGRA_HTTP_429_RATE_LIMIT";
-  }
-  if (status >= 400) {
-    const validationTag = detectValidationErrorTag(message);
-    const base =
-      providerCode !== null
-        ? `ALEGRA_HTTP_${status}_CODE_${providerCode}`
-        : `ALEGRA_HTTP_${status}`;
-    return validationTag ? `${base}_${validationTag}` : base;
-  }
-  return "Failed to create invoice";
-}
-
-function extractInvoiceNumber(
-  numberTemplate?: AlegraInvoiceResponse["numberTemplate"],
-): string | null {
-  if (!numberTemplate) return null;
-  if (numberTemplate.fullNumber) return numberTemplate.fullNumber;
-  if (numberTemplate.prefix) {
-    return `${numberTemplate.prefix}${numberTemplate.number ?? ""}`;
-  }
-  return null;
 }
 
 export async function executeCreateInvoiceDetailed(
@@ -364,94 +256,4 @@ export async function executeCreatePayment(
     `Alegra payment created: invoiceId=${sanitizeForLog(invoiceId)} paymentId=${sanitizeForLog(String(payment.id))} amount=${maskAmount(amount)}`,
   );
   return String(payment.id);
-}
-
-export async function executeEmailInvoice(
-  makeRequest: AlegraRequestFn,
-  invoiceId: string,
-  recipientEmail: string | null | undefined,
-  logger: Logger,
-): Promise<boolean> {
-  if (!isValidAlegraId(invoiceId)) {
-    logger.warn("Invalid Alegra invoiceId — skipping email dispatch");
-    return false;
-  }
-  const cleanEmail = recipientEmail?.trim() ?? "";
-  if (!isValidBasicEmail(cleanEmail)) {
-    logger.warn(
-      `Missing or invalid recipient email for Alegra invoiceId=${sanitizeForLog(invoiceId)} — skipping email`,
-    );
-    return false;
-  }
-
-  const encodedId = encodeURIComponent(invoiceId);
-  const result = await makeRequest<unknown>(
-    "POST",
-    `/invoices/${encodedId}/email`,
-    {
-      emails: [cleanEmail],
-    },
-  );
-  if (result === null) {
-    logger.warn(
-      `Failed to email Alegra invoiceId=${sanitizeForLog(invoiceId)} to=${maskEmail(cleanEmail)}`,
-    );
-    return false;
-  }
-  logger.log(
-    `Alegra invoice emailed: invoiceId=${sanitizeForLog(invoiceId)} to=${maskEmail(cleanEmail)}`,
-  );
-  return true;
-}
-
-export async function executeGetInvoicePdfDetails(
-  makeRequest: AlegraRequestFn,
-  invoiceId: string,
-  logger: Logger,
-): Promise<AlegraInvoicePdfDetails | null> {
-  if (!isValidAlegraId(invoiceId)) {
-    logger.warn("Rejected invalid Alegra invoiceId for PDF retrieval");
-    return null;
-  }
-
-  const encodedId = encodeURIComponent(invoiceId);
-  const invoice = await makeRequest<AlegraInvoiceResponse>(
-    "GET",
-    `/invoices/${encodedId}?fields=pdf`,
-  );
-  if (!invoice?.pdf) {
-    logger.warn(
-      `Failed to get PDF URL for invoiceId=${sanitizeForLog(invoiceId)}`,
-    );
-    return null;
-  }
-
-  if (!isAllowedAlegraPdfUrl(invoice.pdf)) {
-    logger.warn(
-      `Blocked untrusted PDF URL host returned for invoiceId=${sanitizeForLog(invoiceId)}`,
-    );
-    return null;
-  }
-
-  return {
-    pdfUrl: invoice.pdf,
-    invoiceNumber: extractInvoiceNumber(invoice.numberTemplate),
-    cufe: invoice.stamp?.cufe ?? null,
-    stampStatus: invoice.stamp?.legalStatus ?? null,
-    status: invoice.status ?? null,
-    balance: typeof invoice.balance === "number" ? invoice.balance : null,
-  };
-}
-
-export async function executeGetInvoicePdfUrl(
-  makeRequest: AlegraRequestFn,
-  invoiceId: string,
-  logger: Logger,
-): Promise<string | null> {
-  const details = await executeGetInvoicePdfDetails(
-    makeRequest,
-    invoiceId,
-    logger,
-  );
-  return details?.pdfUrl ?? null;
 }

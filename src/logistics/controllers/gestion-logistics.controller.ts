@@ -104,7 +104,12 @@ export class GestionLogisticsController {
     @Req() req: AuthenticatedGestionRequest,
     @Body() dto: QuoteShippingDto,
   ) {
-    return this.logisticsService.quoteShipping(req.user.userId, dto, true);
+    return this.logisticsService.quoteShipping(
+      req.user.userId,
+      dto,
+      true,
+      getEnforcedBranchId(req.user),
+    );
   }
 
   @Post("shipments/order/:orderNumber/label")

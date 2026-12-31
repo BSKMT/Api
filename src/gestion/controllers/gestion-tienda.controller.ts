@@ -1,7 +1,6 @@
 import {
   All,
   Controller,
-  ForbiddenException,
   Get,
   Body,
   Param,
@@ -11,19 +10,13 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
-  MethodNotAllowedException,
-  NotFoundException,
-  BadRequestException,
 } from "@nestjs/common";
-import type { Request } from "express";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model } from "mongoose";
 import { SessionGuard } from "../../auth/session.guard";
 import { GestionGuard } from "../../common/guards/gestion.guard";
 import { RequireSubroles } from "../../common/decorators/subroles.decorator";
-import { UserRole, UserSubrole } from "../../users/schemas/user.schema";
-import { IsString, MinLength, MaxLength, Matches } from "class-validator";
-import { Transform } from "class-transformer";
+import { UserSubrole } from "../../users/schemas/user.schema";
 import {
   Order,
   OrderDocument,
@@ -31,60 +24,22 @@ import {
   OrderStatus,
 } from "../../shop/schemas/order.schema";
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe";
-import { ensureString } from "../../common/utils/sanitize-query.util";
-import {
-  SecurityAuditService,
-  AuditSeverity,
-} from "../../common/audit/security-audit.service";
+import { SecurityAuditService } from "../../common/audit/security-audit.service";
 import { LogisticsService } from "../../logistics/logistics.service";
-
-interface AuthenticatedGestionUser {
-  userId: string;
-  email?: string;
-  role?: string;
-  subrol?: string | null;
-  adminPermissions?: string[];
-  assignedBranchId?: string | null;
-}
-
-interface AuthenticatedGestionRequest extends Request {
-  user: AuthenticatedGestionUser;
-}
-
-function getEnforcedBranchId(user?: AuthenticatedGestionUser): string | null {
-  if (!user) return null;
-  if (user.role === (UserRole.SUPERADMIN as string)) return null;
-  if (
-    user.role === (UserRole.ADMIN as string) &&
-    Array.isArray(user.adminPermissions) &&
-    user.adminPermissions.includes("*")
-  ) {
-    return null;
-  }
-  const assigned = user.assignedBranchId?.trim();
-  return assigned || null;
-}
-
-function assertWriteMethod(method?: string): void {
-  if (method !== "POST" && method !== "PUT" && method !== "PATCH") {
-    throw new MethodNotAllowedException(
-      "Only POST, PUT and PATCH are supported",
-    );
-  }
-}
-
-class DispatchOrderDto {
-  @Transform(({ value }: { value: unknown }) =>
-    typeof value === "string" ? value.trim() : value,
-  )
-  @IsString()
-  @MinLength(2)
-  @MaxLength(100)
-  @Matches(/^[A-Za-z0-9._\-\s/#]{2,100}$/, {
-    message: "El número de guía contiene caracteres inválidos",
-  })
-  trackingNumber!: string;
-}
+import { DispatchOrderDto } from "../dto/gestion-tienda.dto";
+import {
+  assertWriteMethod,
+  buildTiendaOrdersFilter,
+  getEnforcedBranchId,
+  notifyTiendaOrderTransition,
+  recordTiendaOrderAudit,
+  sanitizeTiendaOrders,
+  serializeTiendaOrderSummary,
+  throwDeliverOrderFailure,
+  throwDispatchOrderFailure,
+  throwPickupCompleteFailure,
+  type AuthenticatedGestionRequest,
+} from "../services/gestion-tienda.helpers";
 
 @Controller("gestion/tienda")
 @UseGuards(SessionGuard, GestionGuard)
@@ -104,37 +59,11 @@ export class GestionTiendaController {
     @Query("branchId") branchId?: unknown,
     @Query("fulfillmentType") fulfillmentType?: unknown,
   ) {
-    const filter: Record<string, unknown> = {};
-    const statusStr = ensureString(status);
-    if (statusStr) {
-      const cleanStatus = statusStr.trim().toUpperCase();
-      if (Object.values(OrderStatus).includes(cleanStatus as OrderStatus)) {
-        filter.status = cleanStatus;
-      }
-    }
-    const enforcedBranch = getEnforcedBranchId(req.user);
-    const branchIdStr = ensureString(branchId)?.trim();
-    if (enforcedBranch) {
-      if (branchIdStr && branchIdStr !== enforcedBranch) {
-        throw new ForbiddenException(
-          "Solo puedes consultar pedidos de tu sucursal asignada.",
-        );
-      }
-      filter.branchId = enforcedBranch;
-    } else if (branchIdStr) {
-      filter.branchId = branchIdStr;
-    }
-    const fulfillmentStr = ensureString(fulfillmentType);
-    if (fulfillmentStr) {
-      const cleanFulfillment = fulfillmentStr.trim().toUpperCase();
-      if (
-        Object.values(OrderFulfillmentType).includes(
-          cleanFulfillment as OrderFulfillmentType,
-        )
-      ) {
-        filter.fulfillmentType = cleanFulfillment;
-      }
-    }
+    const filter = buildTiendaOrdersFilter(req.user, {
+      status,
+      branchId,
+      fulfillmentType,
+    });
 
     const orders = await this.orderModel
       .find(filter)
@@ -142,17 +71,7 @@ export class GestionTiendaController {
       .limit(100)
       .lean();
 
-    // PR.DS-01: Minimize residential PII — expose shippingAddress only on active SHIPPING orders (PAID/SHIPPED).
-    const sanitizedOrders = orders.map((order) => {
-      const needsAddress =
-        (order.fulfillmentType ?? OrderFulfillmentType.SHIPPING) ===
-          OrderFulfillmentType.SHIPPING &&
-        (order.status === OrderStatus.PAID ||
-          order.status === OrderStatus.SHIPPED);
-      return needsAddress ? order : { ...order, shippingAddress: null };
-    });
-
-    return { orders: sanitizedOrders };
+    return { orders: sanitizeTiendaOrders(orders) };
   }
 
   @All("orders/:id/dispatch")
@@ -187,65 +106,25 @@ export class GestionTiendaController {
 
     if (!order) {
       const existing = await this.orderModel.findById(id).lean();
-      if (!existing) {
-        throw new NotFoundException("Orden no encontrada");
-      }
-      if (enforcedBranch && existing.branchId !== enforcedBranch) {
-        throw new ForbiddenException(
-          "Solo puedes despachar pedidos de tu sucursal asignada.",
-        );
-      }
-      if (existing.fulfillmentType === OrderFulfillmentType.PICKUP) {
-        throw new BadRequestException(
-          "Esta orden es de recogida presencial en sucursal; utiliza la confirmación de entrega presencial.",
-        );
-      }
-      throw new BadRequestException(
-        `Solo se pueden despachar órdenes en estado PAID (estado actual: ${existing.status}).`,
-      );
+      throwDispatchOrderFailure(existing, enforcedBranch);
     }
 
-    void this.securityAudit?.recordEvent({
-      requestId:
-        (req.headers?.["x-request-id"] as string | undefined) ||
-        "shop-dispatch",
+    recordTiendaOrderAudit(this.securityAudit, req, {
+      fallbackRequestId: "shop-dispatch",
       eventType: "SHOP_ORDER_DISPATCHED",
-      severity: AuditSeverity.INFO,
-      clientIp: req.ip || "unknown",
-      method: req.method || "POST",
-      path: req.originalUrl || `/api/gestion/tienda/orders/${id}/dispatch`,
-      statusCode: HttpStatus.OK,
-      userId: req.user?.userId,
-      userAgent: req.headers?.["user-agent"] ?? null,
+      fallbackPath: `/api/gestion/tienda/orders/${id}/dispatch`,
       details: { orderId: id, orderNumber: order.orderNumber },
     });
 
-    if (order.userId) {
-      void this.logisticsService
-        ?.notifyManualOrderTransition({
-          userId: order.userId,
-          orderNumber: order.orderNumber,
-          status: OrderStatus.SHIPPED,
-          trackingNumber: cleanTracking,
-        })
-        .catch(() => {});
-    }
+    notifyTiendaOrderTransition(this.logisticsService, order, {
+      status: OrderStatus.SHIPPED,
+      trackingNumber: cleanTracking,
+    });
 
     return {
       success: true,
       message: "Orden despachada y número de guía asignado",
-      order: {
-        _id: order._id,
-        orderNumber: order.orderNumber,
-        status: order.status,
-        fulfillmentType: order.fulfillmentType,
-        branchId: order.branchId ?? null,
-        branchName: order.branchName ?? null,
-        trackingNumber: order.trackingNumber ?? null,
-        total: order.total,
-        shippingAddress: order.shippingAddress ?? null,
-        updatedAt: (order as { updatedAt?: Date }).updatedAt ?? null,
-      },
+      order: serializeTiendaOrderSummary(order, true),
     };
   }
 
@@ -276,59 +155,25 @@ export class GestionTiendaController {
 
     if (!order) {
       const existing = await this.orderModel.findById(id).lean();
-      if (!existing) {
-        throw new NotFoundException("Orden no encontrada");
-      }
-      if (enforcedBranch && existing.branchId !== enforcedBranch) {
-        throw new ForbiddenException(
-          "Solo puedes gestionar pedidos de tu sucursal asignada.",
-        );
-      }
-      throw new BadRequestException(
-        `Solo se pueden marcar como entregadas órdenes en estado SHIPPED (estado actual: ${existing.status}).`,
-      );
+      throwDeliverOrderFailure(existing, enforcedBranch);
     }
 
-    void this.securityAudit?.recordEvent({
-      requestId:
-        (req.headers?.["x-request-id"] as string | undefined) || "shop-deliver",
+    recordTiendaOrderAudit(this.securityAudit, req, {
+      fallbackRequestId: "shop-deliver",
       eventType: "SHOP_ORDER_DELIVERED",
-      severity: AuditSeverity.INFO,
-      clientIp: req.ip || "unknown",
-      method: req.method || "POST",
-      path: req.originalUrl || `/api/gestion/tienda/orders/${id}/deliver`,
-      statusCode: HttpStatus.OK,
-      userId: req.user?.userId,
-      userAgent: req.headers?.["user-agent"] ?? null,
+      fallbackPath: `/api/gestion/tienda/orders/${id}/deliver`,
       details: { orderId: id, orderNumber: order.orderNumber },
     });
 
-    if (order.userId) {
-      void this.logisticsService
-        ?.notifyManualOrderTransition({
-          userId: order.userId,
-          orderNumber: order.orderNumber,
-          status: OrderStatus.DELIVERED,
-          trackingNumber: order.trackingNumber ?? null,
-        })
-        .catch(() => {});
-    }
+    notifyTiendaOrderTransition(this.logisticsService, order, {
+      status: OrderStatus.DELIVERED,
+      trackingNumber: order.trackingNumber ?? null,
+    });
 
     return {
       success: true,
       message: "Orden marcada como entregada",
-      order: {
-        _id: order._id,
-        orderNumber: order.orderNumber,
-        status: order.status,
-        fulfillmentType: order.fulfillmentType,
-        branchId: order.branchId ?? null,
-        branchName: order.branchName ?? null,
-        trackingNumber: order.trackingNumber ?? null,
-        total: order.total,
-        shippingAddress: null,
-        updatedAt: (order as { updatedAt?: Date }).updatedAt ?? null,
-      },
+      order: serializeTiendaOrderSummary(order, false),
     };
   }
 
@@ -364,37 +209,13 @@ export class GestionTiendaController {
 
     if (!order) {
       const existing = await this.orderModel.findById(id).lean();
-      if (!existing) {
-        throw new NotFoundException("Orden no encontrada");
-      }
-      if (enforcedBranch && existing.branchId !== enforcedBranch) {
-        throw new ForbiddenException(
-          "Solo puedes completar entregas presenciales de tu sucursal asignada.",
-        );
-      }
-      if (existing.fulfillmentType !== OrderFulfillmentType.PICKUP) {
-        throw new BadRequestException(
-          "Esta orden es de envío a domicilio; despáchala con número de guía.",
-        );
-      }
-      throw new BadRequestException(
-        `Solo se pueden entregar en sucursal órdenes en estado PAID (estado actual: ${existing.status}).`,
-      );
+      throwPickupCompleteFailure(existing, enforcedBranch);
     }
 
-    void this.securityAudit?.recordEvent({
-      requestId:
-        (req.headers?.["x-request-id"] as string | undefined) ||
-        "shop-pickup-complete",
+    recordTiendaOrderAudit(this.securityAudit, req, {
+      fallbackRequestId: "shop-pickup-complete",
       eventType: "SHOP_ORDER_PICKUP_DELIVERED",
-      severity: AuditSeverity.INFO,
-      clientIp: req.ip || "unknown",
-      method: req.method || "POST",
-      path:
-        req.originalUrl || `/api/gestion/tienda/orders/${id}/pickup-complete`,
-      statusCode: HttpStatus.OK,
-      userId: req.user?.userId,
-      userAgent: req.headers?.["user-agent"] ?? null,
+      fallbackPath: `/api/gestion/tienda/orders/${id}/pickup-complete`,
       details: {
         orderId: id,
         orderNumber: order.orderNumber,
@@ -402,33 +223,16 @@ export class GestionTiendaController {
       },
     });
 
-    if (order.userId) {
-      void this.logisticsService
-        ?.notifyManualOrderTransition({
-          userId: order.userId,
-          orderNumber: order.orderNumber,
-          status: OrderStatus.DELIVERED,
-          trackingNumber: order.trackingNumber ?? null,
-          isPickup: true,
-        })
-        .catch(() => {});
-    }
+    notifyTiendaOrderTransition(this.logisticsService, order, {
+      status: OrderStatus.DELIVERED,
+      trackingNumber: order.trackingNumber ?? null,
+      isPickup: true,
+    });
 
     return {
       success: true,
       message: "Entrega presencial en sucursal confirmada",
-      order: {
-        _id: order._id,
-        orderNumber: order.orderNumber,
-        status: order.status,
-        fulfillmentType: order.fulfillmentType,
-        branchId: order.branchId ?? null,
-        branchName: order.branchName ?? null,
-        trackingNumber: order.trackingNumber ?? null,
-        total: order.total,
-        shippingAddress: null,
-        updatedAt: (order as { updatedAt?: Date }).updatedAt ?? null,
-      },
+      order: serializeTiendaOrderSummary(order, false),
     };
   }
 }

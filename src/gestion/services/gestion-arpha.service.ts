@@ -14,7 +14,7 @@ import {
   ArphaRequestStatus,
 } from "../../arpha/schemas/arpha-request.schema";
 import { UsersService } from "../../users/users.service";
-import { UserRole, UserSubrole } from "../../users/schemas/user.schema";
+import { UserSubrole } from "../../users/schemas/user.schema";
 import { MapboxService } from "../../mapbox/mapbox.service";
 import { maskUserId, sanitizeForLog } from "../../common/utils/log-redact.util";
 import {
@@ -22,50 +22,16 @@ import {
   UpdateGestorLocationDto,
   UpdateGestionStatusDto,
 } from "../dto/gestion-arpha.dto";
+import {
+  buildArphaRequestsFilter,
+  buildArphaStatusUpdateQuery,
+  isArphaGestionLeaderOrAdmin,
+  resolveEligibleArphaAssignee,
+  validateArphaStatusTransition,
+  type ArphaGestionActor,
+} from "./gestion-arpha.helpers";
 
 export { AssignArphaDto, UpdateGestorLocationDto, UpdateGestionStatusDto };
-
-const ARPHA_ELIGIBLE_SUBROLES = new Set<string>([
-  UserSubrole.LIDER_ARPHA,
-  UserSubrole.GESTOR_CAMPO_ARPHA,
-  UserSubrole.GESTOR_MESA_ARPHA,
-]);
-
-const ALLOWED_ARPHA_TRANSITIONS: Record<
-  ArphaRequestStatus,
-  readonly ArphaRequestStatus[]
-> = {
-  [ArphaRequestStatus.PENDING]: [
-    ArphaRequestStatus.EN_CAMINO,
-    ArphaRequestStatus.CANCELLED,
-  ],
-  [ArphaRequestStatus.EN_CAMINO]: [
-    ArphaRequestStatus.EN_SITIO,
-    ArphaRequestStatus.COMPLETED,
-    ArphaRequestStatus.CANCELLED,
-  ],
-  [ArphaRequestStatus.EN_SITIO]: [
-    ArphaRequestStatus.COMPLETED,
-    ArphaRequestStatus.CANCELLED,
-  ],
-  [ArphaRequestStatus.COMPLETED]: [],
-  [ArphaRequestStatus.CANCELLED]: [],
-};
-
-function deriveStaffDisplayName(staff: {
-  email?: string;
-  contractorInfo?: { nombres?: string; apellidos?: string } | null;
-  profile?: Record<string, unknown>;
-}): string {
-  const cName =
-    `${staff.contractorInfo?.nombres ?? ""} ${staff.contractorInfo?.apellidos ?? ""}`.trim();
-  if (cName) return cName;
-  const personal = staff.profile?.["datos-personales"] as
-    { primerNombre?: string; primerApellido?: string } | undefined;
-  const pName =
-    `${personal?.primerNombre ?? ""} ${personal?.primerApellido ?? ""}`.trim();
-  return pName || staff.email || "Gestor ARPHA";
-}
 
 @Injectable()
 export class GestionArphaService {
@@ -78,46 +44,8 @@ export class GestionArphaService {
     private readonly mapboxService: MapboxService,
   ) {}
 
-  async listRequests(user: {
-    userId: string;
-    role?: string;
-    subrol?: string | null;
-  }) {
-    const isLeaderOrAdmin =
-      user.role === UserRole.ADMIN ||
-      user.role === UserRole.SUPERADMIN ||
-      user.subrol === UserSubrole.LIDER_ARPHA;
-
-    let filter: Record<string, unknown> = {};
-
-    if (!isLeaderOrAdmin) {
-      if (user.subrol === UserSubrole.GESTOR_CAMPO_ARPHA) {
-        filter = {
-          $or: [
-            { assignedGestorId: user.userId },
-            {
-              status: ArphaRequestStatus.PENDING,
-              assignedGestorId: null,
-            },
-          ],
-        };
-      } else if (user.subrol === UserSubrole.GESTOR_MESA_ARPHA) {
-        filter = {
-          $or: [
-            { assignedGestorId: user.userId },
-            {
-              assignedType: "mesa",
-              status: ArphaRequestStatus.PENDING,
-              assignedGestorId: null,
-            },
-          ],
-        };
-      } else {
-        throw new ForbiddenException(
-          "No tienes permisos para consultar solicitudes ARPHA",
-        );
-      }
-    }
+  async listRequests(user: ArphaGestionActor) {
+    const filter = buildArphaRequestsFilter(user);
 
     const items = await this.arphaRequestModel
       .find(filter)
@@ -136,29 +64,15 @@ export class GestionArphaService {
   async assignRequest(
     requestId: string,
     dto: AssignArphaDto,
-    assignedBy: { userId: string; role?: string; subrol?: string | null },
+    assignedBy: ArphaGestionActor,
   ) {
     // AUD-M01: Verify dto.gestorId exists as an active ARPHA staff member and derive name from DB.
     const assignee = await this.usersService.findById(
       dto.gestorId,
       "email role subrol isActive contractorInfo.nombres contractorInfo.apellidos profile.datos-personales.primerNombre profile.datos-personales.primerApellido",
     );
-    if (!assignee || assignee.isActive === false) {
-      throw new NotFoundException(
-        "El gestor ARPHA seleccionado no existe o está inactivo",
-      );
-    }
-    const assigneeRole = String(assignee.role ?? "");
-    const isEligibleStaff =
-      assigneeRole === String(UserRole.ADMIN) ||
-      assigneeRole === String(UserRole.SUPERADMIN) ||
-      (typeof assignee.subrol === "string" &&
-        ARPHA_ELIGIBLE_SUBROLES.has(assignee.subrol));
-    if (!isEligibleStaff) {
-      throw new BadRequestException(
-        "El usuario seleccionado no pertenece al equipo operativo de ARPHA",
-      );
-    }
+    const { assigneeId, canonicalName } =
+      resolveEligibleArphaAssignee(assignee);
 
     const request = await this.arphaRequestModel.findById(requestId);
     if (!request) {
@@ -174,7 +88,6 @@ export class GestionArphaService {
       );
     }
 
-    const canonicalName = deriveStaffDisplayName(assignee);
     // Preserve EN_SITIO if already on site; only advance PENDING -> EN_CAMINO.
     const nextStatus =
       request.status === ArphaRequestStatus.EN_SITIO
@@ -182,7 +95,7 @@ export class GestionArphaService {
         : ArphaRequestStatus.EN_CAMINO;
 
     const updateSet: Record<string, unknown> = {
-      assignedGestorId: String(assignee._id),
+      assignedGestorId: assigneeId,
       assignedGestorName: canonicalName,
       assignedTechnician: canonicalName,
       assignedType: dto.assignedType,
@@ -216,7 +129,7 @@ export class GestionArphaService {
   async updateGestorLocation(
     requestId: string,
     coords: UpdateGestorLocationDto,
-    user: { userId: string; role?: string; subrol?: string | null },
+    user: ArphaGestionActor,
   ) {
     const request = await this.arphaRequestModel.findById(requestId);
     if (!request) {
@@ -233,12 +146,10 @@ export class GestionArphaService {
       );
     }
 
-    const isLeaderOrAdmin =
-      user.role === UserRole.ADMIN ||
-      user.role === UserRole.SUPERADMIN ||
-      user.subrol === UserSubrole.LIDER_ARPHA;
-
-    if (!isLeaderOrAdmin && request.assignedGestorId !== user.userId) {
+    if (
+      !isArphaGestionLeaderOrAdmin(user) &&
+      request.assignedGestorId !== user.userId
+    ) {
       throw new ForbiddenException(
         "No estás asignado como gestor de esta solicitud",
       );
@@ -285,124 +196,10 @@ export class GestionArphaService {
     };
   }
 
-  private validateStatusTransitionPermissions(
-    request: ArphaRequestDocument,
-    dto: UpdateGestionStatusDto,
-    user: { userId: string; role?: string; subrol?: string | null },
-  ): { isLeaderOrAdmin: boolean; isFieldGestorClaiming: boolean } {
-    if (
-      request.status === ArphaRequestStatus.COMPLETED ||
-      request.status === ArphaRequestStatus.CANCELLED
-    ) {
-      throw new BadRequestException(
-        "La solicitud ya se encuentra finalizada o cancelada",
-      );
-    }
-
-    if (
-      dto.status === ArphaRequestStatus.EN_SITIO &&
-      request.status === ArphaRequestStatus.EN_SITIO
-    ) {
-      throw new BadRequestException(
-        "La solicitud ya se encuentra marcada en sitio",
-      );
-    }
-
-    const isLeaderOrAdmin =
-      user.role === UserRole.ADMIN ||
-      user.role === UserRole.SUPERADMIN ||
-      user.subrol === UserSubrole.LIDER_ARPHA;
-
-    const isAssignedGestor =
-      request.assignedGestorId != null &&
-      String(request.assignedGestorId) === String(user.userId);
-
-    // M-03: Field gestores can only self-claim UNASSIGNED PENDING requests (prevents hijacking).
-    const isFieldGestorClaiming =
-      user.subrol === UserSubrole.GESTOR_CAMPO_ARPHA &&
-      !request.assignedGestorId &&
-      request.status === ArphaRequestStatus.PENDING;
-
-    if (!isLeaderOrAdmin && !isAssignedGestor && !isFieldGestorClaiming) {
-      throw new ForbiddenException(
-        "No tienes autorización para modificar esta solicitud",
-      );
-    }
-
-    // AUD-M01: Enforce explicit ARPHA state transition map and restrict EN_SITIO -> CANCELLED to leaders/admins.
-    const allowedNext = ALLOWED_ARPHA_TRANSITIONS[request.status] ?? [];
-    if (!allowedNext.includes(dto.status)) {
-      throw new BadRequestException(
-        `Transición de estado ARPHA no permitida: ${request.status} -> ${dto.status}`,
-      );
-    }
-    if (
-      request.status === ArphaRequestStatus.EN_SITIO &&
-      dto.status === ArphaRequestStatus.CANCELLED &&
-      !isLeaderOrAdmin
-    ) {
-      throw new ForbiddenException(
-        "Solo un líder operativo o administrador puede cancelar un auxilio marcado en sitio.",
-      );
-    }
-
-    return { isLeaderOrAdmin, isFieldGestorClaiming };
-  }
-
-  private buildStatusUpdateQuery(
-    requestId: string,
-    request: ArphaRequestDocument,
-    dto: UpdateGestionStatusDto,
-    actor: {
-      userId: string;
-      isLeaderOrAdmin: boolean;
-      isFieldGestorClaiming: boolean;
-    },
-  ): { filter: Record<string, unknown>; updateDoc: Record<string, unknown> } {
-    const filter: Record<string, unknown> = {
-      _id: requestId,
-      status: request.status,
-    };
-    const updateSet: Record<string, unknown> = {
-      status: dto.status,
-    };
-    const updateUnset: Record<string, 1> = {};
-
-    if (actor.isFieldGestorClaiming) {
-      // Atomic self-claim prevents two field gestores from claiming the same PENDING request simultaneously.
-      filter.assignedGestorId = null;
-      updateSet.assignedGestorId = actor.userId;
-      updateSet.assignedType = "campo";
-    } else if (!actor.isLeaderOrAdmin) {
-      filter.assignedGestorId = actor.userId;
-    }
-
-    if (dto.resolution) {
-      updateSet.resolution = dto.resolution.trim();
-    }
-
-    if (dto.status === ArphaRequestStatus.EN_SITIO) {
-      if (!request.arrivedAt) updateSet.arrivedAt = new Date();
-    } else if (dto.status === ArphaRequestStatus.COMPLETED) {
-      updateSet.resolvedAt = new Date();
-      updateUnset.activeRequestKey = 1;
-    } else if (dto.status === ArphaRequestStatus.CANCELLED) {
-      updateSet.cancelledAt = new Date();
-      updateUnset.activeRequestKey = 1;
-    }
-
-    const updateDoc: Record<string, unknown> = { $set: updateSet };
-    if (Object.keys(updateUnset).length > 0) {
-      updateDoc.$unset = updateUnset;
-    }
-
-    return { filter, updateDoc };
-  }
-
   async updateStatus(
     requestId: string,
     dto: UpdateGestionStatusDto,
-    user: { userId: string; role?: string; subrol?: string | null },
+    user: ArphaGestionActor,
   ) {
     const request = await this.arphaRequestModel.findById(requestId);
     if (!request) {
@@ -410,8 +207,8 @@ export class GestionArphaService {
     }
 
     const { isLeaderOrAdmin, isFieldGestorClaiming } =
-      this.validateStatusTransitionPermissions(request, dto, user);
-    const { filter, updateDoc } = this.buildStatusUpdateQuery(
+      validateArphaStatusTransition(request, dto, user);
+    const { filter, updateDoc } = buildArphaStatusUpdateQuery(
       requestId,
       request,
       dto,

@@ -46,6 +46,18 @@ export class ShippingQuotation {
   @Prop({ type: Boolean, required: true, default: false })
   freeShippingApplied!: boolean;
 
+  @Prop({ type: String, default: null })
+  cartFingerprint?: string | null;
+
+  @Prop({ type: Number, default: null })
+  itemsSubtotal?: number | null;
+
+  @Prop({ type: Boolean, default: false })
+  isCustomParcel?: boolean;
+
+  @Prop({ type: String, default: null })
+  consumedOrderNumber?: string | null;
+
   @Prop({ type: Date, required: true })
   expiresAt!: Date;
 

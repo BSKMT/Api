@@ -11,10 +11,6 @@ import { Model } from "mongoose";
 import { KvCacheService } from "../../kv/kv-cache.service";
 import { InventorySyncService } from "../../inventory/inventory-sync.service";
 import {
-  InventoryEntityType,
-  InventoryReferenceType,
-} from "../../inventory/schemas/inventory-movement.schema";
-import {
   Course,
   CourseDocument,
   CourseStatus,
@@ -25,12 +21,15 @@ import {
 } from "../../events/schemas/course-enrollment.schema";
 import { CreateCourseDto } from "../dto/create-course.dto";
 import { UpdateCourseDto } from "../dto/update-course.dto";
-import {
-  ensureString,
-  sanitizeQuery,
-} from "../../common/utils/sanitize-query.util";
+import { ensureString } from "../../common/utils/sanitize-query.util";
 import { parsePositiveInt } from "../../common/utils/pagination.util";
 import { sanitizeForLog } from "../../common/utils/log-redact.util";
+import {
+  buildCourseCreatePayload,
+  buildCourseUpdateFields,
+  maybeSyncCourseToAlegra,
+  restockCancelledCourseInAlegra,
+} from "./admin-courses.helpers";
 
 @Injectable()
 export class AdminCoursesService {
@@ -105,71 +104,22 @@ export class AdminCoursesService {
       throw new ConflictException("Ya existe un curso con ese slug");
     }
 
-    const sanitizedPayload: Record<string, unknown> = { ...dto };
-    delete sanitizedPayload._id;
-    if (dto.metadata) {
-      sanitizedPayload.metadata = sanitizeQuery(dto.metadata);
-    }
-    const sanitizedItinerary = dto.itinerary
-      ? dto.itinerary.map((item) => sanitizeQuery(item))
-      : [];
-
-    const created = await this.courseModel.create({
-      ...sanitizedPayload,
-      date: dto.date ? new Date(dto.date) : null,
-      endDate: dto.endDate ? new Date(dto.endDate) : null,
-      itinerary: sanitizedItinerary,
-      status: dto.status ?? CourseStatus.DRAFT,
-      enrolledCount: 0,
-    });
+    const created = await this.courseModel.create(
+      buildCourseCreatePayload(dto),
+    );
 
     this.logger.log(
       `Course created: slug=${sanitizeForLog(dto.slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
-    if (dto.alegraSyncEnabled !== false && this.inventorySyncService) {
-      const cfg = await this.inventorySyncService
-        .getSyncConfig()
-        .catch(() => null);
-      if (cfg?.syncEnabled && cfg.autoSyncCoursesToAlegra) {
-        await this.inventorySyncService
-          .syncCourseToAlegra(dto.slug)
-          .catch(() => {});
-      }
-    }
+    await maybeSyncCourseToAlegra(
+      dto.slug,
+      dto.alegraSyncEnabled,
+      this.inventorySyncService,
+    );
     await this.invalidateCourseCache();
     return (
       (await this.courseModel.findOne({ slug: dto.slug }).lean()) ?? created
     );
-  }
-
-  private buildCourseUpdateFields(
-    dto: UpdateCourseDto,
-  ): Record<string, unknown> {
-    const updateFields: Record<string, unknown> = { ...dto };
-    delete updateFields._id;
-    delete updateFields.slug;
-    if (dto.metadata) {
-      updateFields.metadata = sanitizeQuery(dto.metadata);
-    }
-    const assignNullableDate = (
-      field: "date" | "endDate",
-      value: string | null | undefined,
-    ) => {
-      if (value) {
-        updateFields[field] = new Date(value);
-      } else if (value === null || (value as unknown) === "") {
-        updateFields[field] = null;
-      } else {
-        delete updateFields[field];
-      }
-    };
-    assignNullableDate("date", dto.date);
-    assignNullableDate("endDate", dto.endDate);
-
-    if (dto.itinerary !== undefined) {
-      updateFields.itinerary = dto.itinerary.map((item) => sanitizeQuery(item));
-    }
-    return updateFields;
   }
 
   async updateCourse(
@@ -193,11 +143,9 @@ export class AdminCoursesService {
       );
     }
 
-    const updateFields = this.buildCourseUpdateFields(dto);
-
     const updated = await this.courseModel.findOneAndUpdate(
       { slug },
-      { $set: updateFields },
+      { $set: buildCourseUpdateFields(dto) },
       { returnDocument: "after" },
     );
     if (!updated) {
@@ -206,16 +154,11 @@ export class AdminCoursesService {
     this.logger.log(
       `Course updated: slug=${sanitizeForLog(slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
-    if (dto.alegraSyncEnabled !== false && this.inventorySyncService) {
-      const cfg = await this.inventorySyncService
-        .getSyncConfig()
-        .catch(() => null);
-      if (cfg?.syncEnabled && cfg.autoSyncCoursesToAlegra) {
-        await this.inventorySyncService
-          .syncCourseToAlegra(slug)
-          .catch(() => {});
-      }
-    }
+    await maybeSyncCourseToAlegra(
+      slug,
+      dto.alegraSyncEnabled,
+      this.inventorySyncService,
+    );
     await this.invalidateCourseCache(slug);
     return (await this.courseModel.findOne({ slug }).lean()) ?? updated;
   }
@@ -258,16 +201,7 @@ export class AdminCoursesService {
     this.logger.log(
       `Course status set: slug=${sanitizeForLog(slug)} status=${status} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
-    if (this.inventorySyncService) {
-      const cfg = await this.inventorySyncService
-        .getSyncConfig()
-        .catch(() => null);
-      if (cfg?.syncEnabled && cfg.autoSyncCoursesToAlegra) {
-        await this.inventorySyncService
-          .syncCourseToAlegra(slug)
-          .catch(() => {});
-      }
-    }
+    await maybeSyncCourseToAlegra(slug, true, this.inventorySyncService);
     await this.invalidateCourseCache(slug);
     return course;
   }
@@ -320,27 +254,15 @@ export class AdminCoursesService {
     );
     await this.invalidateCourseCache(prior.courseSlug);
 
-    if (this.inventorySyncService && prior.alegraStockSynced) {
-      const course = await this.courseModel
-        .findOne({ slug: prior.courseSlug })
-        .lean();
-      if (course?.alegraItemId && course.alegraSyncEnabled !== false) {
-        await this.inventorySyncService
-          .adjustAlegraItemStockDelta({
-            entityType: InventoryEntityType.COURSE,
-            entitySlug: course.slug,
-            entityName: course.title,
-            alegraItemId: course.alegraItemId,
-            alegraWarehouseId: course.alegraWarehouseId ?? null,
-            type: "in",
-            quantity: 1,
-            referenceType: InventoryReferenceType.COURSE_ENROLLMENT,
-            referenceId: enrollmentId,
-            notes: `Cupo liberado por cancelación administrativa curso (${course.slug})`,
-          })
-          .catch(() => {});
-      }
-    }
+    await restockCancelledCourseInAlegra(
+      this.courseModel,
+      this.inventorySyncService,
+      {
+        courseSlug: prior.courseSlug,
+        enrollmentId,
+        alegraStockSynced: prior.alegraStockSynced,
+      },
+    );
 
     this.logger.log(
       `Enrollment admin-cancelled: id=${sanitizeForLog(enrollmentId)} actor=${sanitizeForLog(actorId || "unknown")}`,

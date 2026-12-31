@@ -12,85 +12,28 @@ import {
   Headers,
   BadRequestException,
   MethodNotAllowedException,
-  UnauthorizedException,
   Query,
   Logger,
   Optional,
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import {
-  ArrayMaxSize,
-  IsArray,
-  IsNotEmpty,
-  IsNumber,
-  IsObject,
-  IsOptional,
-  IsString,
-  MaxLength,
-  ValidateNested,
-} from "class-validator";
-import { Type } from "class-transformer";
 import type { Request } from "express";
 import { PaymentsService } from "./payments.service";
 import { CreatePaymentDto } from "./dto/create-payment.dto";
 import { SubmitCompanionDto } from "./dto/submit-companion.dto";
+import { WebhookBatchPayloadDto } from "./dto/webhook-batch.dto";
 import { SessionGuard } from "../auth/session.guard";
 import { IdentityVerifiedGuard } from "../common/guards/identity-verified.guard";
 import { InternalEdgeSecretGuard } from "../common/guards/internal-edge-secret.guard";
 import { Public } from "../common/decorators";
 import { ensureString } from "../common/utils/sanitize-query.util";
-import {
-  AuditSeverity,
-  SecurityAuditService,
-} from "../common/audit/security-audit.service";
-import { sanitizeForLog } from "../common/utils/log-redact.util";
+import { SecurityAuditService } from "../common/audit/security-audit.service";
 import { ConfigService } from "@nestjs/config";
 import type { EnvironmentConfig } from "../config/config.interface";
-
-class WebhookBatchBodyDto {
-  @IsString()
-  @IsNotEmpty()
-  @MaxLength(65_536)
-  rawBody!: string;
-
-  @IsString()
-  @IsNotEmpty()
-  @MaxLength(256)
-  signature!: string;
-
-  @IsOptional()
-  @IsString()
-  @MaxLength(64)
-  source?: string;
-
-  @IsOptional()
-  @IsNumber()
-  enqueuedAt?: number;
-}
-
-class WebhookBatchItemDto {
-  @IsString()
-  @IsNotEmpty()
-  @MaxLength(128)
-  id!: string;
-
-  @IsObject()
-  @ValidateNested()
-  @Type(() => WebhookBatchBodyDto)
-  body!: WebhookBatchBodyDto;
-
-  @IsOptional()
-  timestamp?: number | string;
-}
-
-class WebhookBatchPayloadDto {
-  @IsArray()
-  @ArrayMaxSize(50)
-  @ValidateNested({ each: true })
-  @Type(() => WebhookBatchItemDto)
-  batch!: WebhookBatchItemDto[];
-}
+import {
+  assertPaymentCronOrEdgeSecret,
+  assertPaymentEdgeBatchSecret,
+} from "./payments-controller-auth.helper";
 
 interface AuthenticatedRequest extends Request {
   user: { userId: string };
@@ -163,30 +106,7 @@ export class PaymentsController {
     @Headers("x-edge-secret") edgeSecret: string | undefined,
     @Body() payload: WebhookBatchPayloadDto,
   ) {
-    const expectedSecret = this.configService
-      .get<string>("INTERNAL_EDGE_SECRET", {
-        infer: true,
-      })
-      ?.trim();
-    const providedSecret = edgeSecret?.trim() ?? "";
-
-    if (!expectedSecret || !providedSecret) {
-      throw new UnauthorizedException(
-        "Unauthorized edge webhook batch delivery",
-      );
-    }
-
-    const providedHash = createHash("sha256")
-      .update(providedSecret, "utf8")
-      .digest();
-    const expectedHash = createHash("sha256")
-      .update(expectedSecret, "utf8")
-      .digest();
-    if (!timingSafeEqual(providedHash, expectedHash)) {
-      throw new UnauthorizedException(
-        "Unauthorized edge webhook batch delivery",
-      );
-    }
+    assertPaymentEdgeBatchSecret(this.configService, edgeSecret);
 
     if (!payload?.batch || !Array.isArray(payload.batch)) {
       throw new BadRequestException("Invalid batch format");
@@ -305,67 +225,17 @@ export class PaymentsController {
     if (req.method !== "GET" && req.method !== "POST") {
       throw new MethodNotAllowedException("Only GET and POST are supported");
     }
-    this.assertCronOrEdgeSecret(req, cronHeader, authorization, edgeHeader);
+    assertPaymentCronOrEdgeSecret({
+      configService: this.configService,
+      logger: this.logger,
+      auditService: this.auditService,
+      req,
+      cronHeader,
+      authorization,
+      edgeHeader,
+    });
     const startedAt = Date.now();
     const result = await this.paymentsService.reconcilePaymentsAndInvoicing();
     return { ok: true, ...result, elapsedMs: Date.now() - startedAt };
-  }
-
-  private assertCronOrEdgeSecret(
-    req: Request,
-    cronHeader: string | undefined,
-    authorization: string | undefined,
-    edgeHeader: string | undefined,
-  ): void {
-    const expectedCron =
-      this.configService.get<string>("CRON_SECRET", { infer: true })?.trim() ??
-      "";
-    const expectedEdge =
-      this.configService
-        .get<string>("INTERNAL_EDGE_SECRET", { infer: true })
-        ?.trim() ?? "";
-
-    const bearer = authorization?.startsWith("Bearer ")
-      ? authorization.slice("Bearer ".length).trim()
-      : "";
-    const providedCron = (cronHeader?.trim() || bearer).trim();
-    const providedEdge = edgeHeader?.trim() ?? "";
-
-    const matches = (candidate: string, target: string): boolean => {
-      if (!candidate || !target) return false;
-      const a = createHash("sha256").update(candidate, "utf8").digest();
-      const b = createHash("sha256").update(target, "utf8").digest();
-      return timingSafeEqual(a, b);
-    };
-
-    if (
-      !matches(providedCron, expectedCron) &&
-      !matches(providedEdge, expectedEdge)
-    ) {
-      const clientIp = sanitizeForLog(
-        (typeof req.headers["cf-connecting-ip"] === "string"
-          ? req.headers["cf-connecting-ip"]
-          : req.ip) ?? "unknown",
-      );
-      this.logger.warn(
-        `Unauthorized cron reconcile attempt from ip=${clientIp} method=${sanitizeForLog(req.method)}`,
-      );
-      this.auditService
-        ?.recordEvent({
-          requestId: randomUUID(),
-          eventType: "UNAUTHORIZED_CRON_ACCESS",
-          severity: AuditSeverity.WARN,
-          clientIp,
-          method: req.method,
-          path: "/api/payments/internal/cron/reconcile-invoicing",
-          statusCode: HttpStatus.UNAUTHORIZED,
-          details: {
-            hasCronHeader: Boolean(providedCron),
-            hasEdgeHeader: Boolean(providedEdge),
-          },
-        })
-        .catch(() => {});
-      throw new UnauthorizedException("Invalid or missing cron/edge secret");
-    }
   }
 }

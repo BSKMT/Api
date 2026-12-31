@@ -11,303 +11,39 @@ import {
   type VerifikRuntVehicleRecord,
   type VerifikRuntLookupResult,
 } from "../verifik/verifik.service";
-import {
-  isVerifikAuthFailure,
-  type VerifikFailureReason,
-} from "../verifik/verifik-fetch.helper";
-import {
-  normalizeRuntDocumentType,
-  normalizeRuntDocumentNumber,
-  RUNT_VEHICLE_ALLOWED_DOC_TYPES,
-} from "../verifik/verifik-runt.helpers";
+import { RUNT_VEHICLE_ALLOWED_DOC_TYPES } from "../verifik/verifik-runt.helpers";
 import { sanitizeForLog } from "../common/utils/log-redact.util";
+import {
+  extractUserPrimerApellido,
+  isVerifikUpstreamFailure,
+  matchesVerifiedKycDocument,
+  resolveAuthenticatedDriverDocument,
+  resolveUserDocumentForRunt,
+  type RuntUpstreamErrorReporter,
+  type UserDocumentSource,
+} from "./garage-runt-document.helpers";
+import {
+  applyRuntSync,
+  applyVerifikDiagnosticFields,
+  buildVerifikExistingFallback,
+} from "./garage-runt-sync-fields.helpers";
 
-export type RuntUpstreamErrorReporter = (meta: {
-  plate: string;
-  reason: VerifikFailureReason;
-  upstreamStatus?: number | null;
-  upstreamCode?: string | null;
-  path: string;
-}) => void;
-
-export function isVerifikUpstreamFailure(
-  reason: VerifikFailureReason,
-): boolean {
-  return reason === "unavailable" || isVerifikAuthFailure(reason);
-}
-
-export interface UserDocumentSource {
-  identityVerification?: {
-    documentType?: string;
-    documentNumber?: string;
-    lastName?: string | null;
-  } | null;
-  profile?: Record<string, unknown>;
-}
-
-export function extractUserPrimerApellido(
-  user: UserDocumentSource,
-): string | undefined {
-  const personal = user.profile?.["datos-personales"] as
-    Record<string, unknown> | undefined;
-  const fromProfile =
-    typeof personal?.primerApellido === "string"
-      ? personal.primerApellido.trim()
-      : "";
-  if (fromProfile.length >= 2) return fromProfile;
-
-  const fromKyc = (user.identityVerification?.lastName ?? "")
-    .trim()
-    .split(/\s+/)[0];
-  return fromKyc && fromKyc.length >= 2 ? fromKyc : undefined;
-}
-
-/**
- * Resolves EXCLUSIVELY the authenticated member's own identity document for driver-license
- * lookups (`getDriverLicense`). NEVER falls back to `moto.runtDocumentHolder` or `dto`,
- * because the member riding the bike may not be its registered RUNT owner.
- */
-export function resolveAuthenticatedDriverDocument(
-  user: UserDocumentSource,
-): { documentType: string; documentNumber: string } | null {
-  const verified = user.identityVerification;
-  if (verified?.documentNumber?.trim()) {
-    const docType = normalizeRuntDocumentType(verified.documentType);
-    const docNum = normalizeRuntDocumentNumber(
-      docType,
-      verified.documentNumber,
-    );
-    if (docNum) {
-      return { documentType: docType, documentNumber: docNum };
-    }
-  }
-
-  const personal = user.profile?.["datos-personales"] as
-    Record<string, unknown> | undefined;
-  const rawNum =
-    typeof personal?.numeroDocumento === "string"
-      ? personal.numeroDocumento.trim()
-      : "";
-  if (rawNum) {
-    const rawType =
-      typeof personal?.tipoDocumento === "string"
-        ? personal.tipoDocumento
-        : "CC";
-    const docType = normalizeRuntDocumentType(rawType);
-    const docNum = normalizeRuntDocumentNumber(docType, rawNum);
-    if (docNum) {
-      return { documentType: docType, documentNumber: docNum };
-    }
-  }
-
-  return null;
-}
-
-export function resolveUserDocumentForRunt(
-  user: UserDocumentSource,
-  dto?: VerifyRuntDto,
-  moto?: GarageMotorcycleDocument,
-): { documentType: string; documentNumber: string } {
-  // 1. Explicitly provided in DTO
-  if (dto?.documentNumber?.trim()) {
-    const docType = normalizeRuntDocumentType(dto.documentType);
-    return {
-      documentType: docType,
-      documentNumber: normalizeRuntDocumentNumber(docType, dto.documentNumber),
-    };
-  }
-
-  // 2. Owner document saved on the motorcycle (Licencia de Tránsito)
-  if (moto?.runtDocumentHolder?.trim()) {
-    const docType = normalizeRuntDocumentType(moto.runtDocumentType);
-    return {
-      documentType: docType,
-      documentNumber: normalizeRuntDocumentNumber(
-        docType,
-        moto.runtDocumentHolder,
-      ),
-    };
-  }
-
-  // 3. User's officially verified identity (if user is the owner)
-  const verified = user.identityVerification;
-  if (verified?.documentNumber?.trim()) {
-    const docType = normalizeRuntDocumentType(verified.documentType);
-    return {
-      documentType: docType,
-      documentNumber: normalizeRuntDocumentNumber(
-        docType,
-        verified.documentNumber,
-      ),
-    };
-  }
-
-  // 4. User's personal profile document
-  const personal = user.profile?.["datos-personales"] as
-    Record<string, unknown> | undefined;
-  const num = personal?.numeroDocumento;
-  const tipo = personal?.tipoDocumento;
-
-  if (typeof num === "string" && num.trim()) {
-    const docType = normalizeRuntDocumentType(
-      typeof tipo === "string" ? tipo : "CC",
-    );
-    return {
-      documentType: docType,
-      documentNumber: normalizeRuntDocumentNumber(docType, num),
-    };
-  }
-
-  // 5. Default fallback (plate-only search will take over)
-  return {
-    documentType: "CC",
-    documentNumber: "",
-  };
-}
-
-export function matchesVerifiedKycDocument(
-  user: UserDocumentSource,
-  documentType: string,
-  documentNumber: string,
-): boolean {
-  const kycRaw = user.identityVerification?.documentNumber?.trim();
-  if (!kycRaw || !documentNumber) {
-    return false;
-  }
-  const kycType = normalizeRuntDocumentType(
-    user.identityVerification?.documentType,
-  );
-  const kycNumber = normalizeRuntDocumentNumber(kycType, kycRaw);
-  const queryType = normalizeRuntDocumentType(documentType);
-  const queryNumber = normalizeRuntDocumentNumber(queryType, documentNumber);
-  return (
-    Boolean(kycNumber) && queryType === kycType && queryNumber === kycNumber
-  );
-}
-
-export function syncRuntSoat(
-  moto: GarageMotorcycleDocument,
-  soat: VerifikRuntVehicleRecord["soat"],
-  updatedFields: string[],
-  discrepancies: string[],
-): void {
-  if (soat?.expiryDate) {
-    const newDate = new Date(soat.expiryDate);
-    if (!Number.isNaN(newDate.getTime())) {
-      if (
-        moto.soatExpiryDate &&
-        moto.soatExpiryDate.toISOString().slice(0, 10) !==
-          newDate.toISOString().slice(0, 10)
-      ) {
-        discrepancies.push(
-          `Fecha SOAT previa (${moto.soatExpiryDate.toISOString().slice(0, 10)}) actualizada con RUNT (${newDate.toISOString().slice(0, 10)})`,
-        );
-      }
-      moto.soatExpiryDate = newDate;
-      updatedFields.push("soatExpiryDate");
-    }
-  }
-  if (soat?.insuranceCompany) {
-    moto.insuranceCompany = soat.insuranceCompany;
-    updatedFields.push("insuranceCompany");
-  }
-  if (soat?.policyNumber) {
-    moto.policyNumber = soat.policyNumber;
-    updatedFields.push("policyNumber");
-  }
-  if (soat?.status) {
-    moto.runtSoatStatus = soat.status;
-  } else if (soat === null) {
-    moto.runtSoatStatus = null;
-  }
-}
-
-export function syncRuntRtm(
-  moto: GarageMotorcycleDocument,
-  rtm: VerifikRuntVehicleRecord["rtm"],
-  updatedFields: string[],
-  discrepancies: string[],
-): void {
-  if (rtm?.expiryDate) {
-    const newDate = new Date(rtm.expiryDate);
-    if (!Number.isNaN(newDate.getTime())) {
-      if (
-        moto.rtmExpiryDate &&
-        moto.rtmExpiryDate.toISOString().slice(0, 10) !==
-          newDate.toISOString().slice(0, 10)
-      ) {
-        discrepancies.push(
-          `Fecha RTM previa (${moto.rtmExpiryDate.toISOString().slice(0, 10)}) actualizada con RUNT (${newDate.toISOString().slice(0, 10)})`,
-        );
-      }
-      moto.rtmExpiryDate = newDate;
-      updatedFields.push("rtmExpiryDate");
-    }
-  }
-  if (rtm?.cdaName) {
-    moto.runtCdaName = rtm.cdaName;
-    updatedFields.push("runtCdaName");
-  }
-  if (rtm?.status) {
-    moto.runtRtmStatus = rtm.status;
-  } else if (rtm === null) {
-    moto.runtRtmStatus = null;
-  }
-}
-
-export function applyRuntSync(
-  moto: GarageMotorcycleDocument,
-  runtRecord: VerifikRuntVehicleRecord,
-  documentNumber: string,
-  runtDocumentMatched: boolean,
-  documentType?: string,
-): { updatedFields: string[]; discrepancies: string[] } {
-  const updatedFields: string[] = [];
-  const discrepancies: string[] = [];
-
-  syncRuntSoat(moto, runtRecord.soat, updatedFields, discrepancies);
-  syncRuntRtm(moto, runtRecord.rtm, updatedFields, discrepancies);
-
-  if (!moto.vinOrEngineNumber && runtRecord.vinOrChassis) {
-    moto.vinOrEngineNumber = runtRecord.vinOrChassis;
-    updatedFields.push("vinOrEngineNumber");
-  }
-  if (
-    runtRecord.vinOrChassis &&
-    moto.chassisNumber !== runtRecord.vinOrChassis
-  ) {
-    moto.chassisNumber = runtRecord.vinOrChassis;
-    updatedFields.push("chassisNumber");
-  }
-  if (
-    runtRecord.engineNumber &&
-    moto.engineNumber !== runtRecord.engineNumber
-  ) {
-    moto.engineNumber = runtRecord.engineNumber;
-    updatedFields.push("engineNumber");
-  }
-  if (
-    (!moto.displacementCc || moto.displacementCc === 250) &&
-    runtRecord.displacementCc
-  ) {
-    moto.displacementCc = runtRecord.displacementCc;
-    updatedFields.push("displacementCc");
-  }
-
-  // H-03: Only mark motorcycle as RUNT verified when document+plate matched (never plate-only).
-  if (runtDocumentMatched) {
-    moto.isRuntVerified = true;
-    moto.runtVerifiedAt = new Date();
-    if (documentNumber) {
-      moto.runtDocumentHolder = documentNumber;
-    }
-    if (documentType) {
-      moto.runtDocumentType = normalizeRuntDocumentType(documentType);
-    }
-  }
-
-  return { updatedFields, discrepancies };
-}
+export type {
+  RuntUpstreamErrorReporter,
+  UserDocumentSource,
+} from "./garage-runt-document.helpers";
+export {
+  isVerifikUpstreamFailure,
+  extractUserPrimerApellido,
+  resolveAuthenticatedDriverDocument,
+  resolveUserDocumentForRunt,
+  matchesVerifiedKycDocument,
+} from "./garage-runt-document.helpers";
+export {
+  syncRuntSoat,
+  syncRuntRtm,
+  applyRuntSync,
+} from "./garage-runt-sync-fields.helpers";
 
 async function queryRuntForMotorcycle(
   verifikService: VerifikService,
@@ -489,57 +225,6 @@ async function ensureMotorcycleRuntVerified(
   return { record: runtCheck.record, ownershipVerified: true };
 }
 
-function buildVerifikExistingFallback(
-  moto: GarageMotorcycleDocument,
-): Partial<VerifikRuntVehicleRecord> {
-  return {
-    plate: moto.plate,
-    brand: moto.brand,
-    modelLine: moto.modelLine,
-    year: moto.year,
-    displacementCc: moto.displacementCc,
-    color: moto.color,
-    vinOrChassis: moto.vinOrEngineNumber,
-    classType: moto.motorcycleType,
-    soat: moto.soatExpiryDate
-      ? {
-          status: moto.runtSoatStatus ?? null,
-          policyNumber: moto.policyNumber || null,
-          insuranceCompany: moto.insuranceCompany || null,
-          startDate: null,
-          expiryDate: moto.soatExpiryDate.toISOString().slice(0, 10),
-        }
-      : null,
-    rtm: moto.rtmExpiryDate
-      ? {
-          status: moto.runtRtmStatus ?? null,
-          certificateNumber: null,
-          cdaName: moto.runtCdaName || null,
-          expeditionDate: null,
-          expiryDate: moto.rtmExpiryDate.toISOString().slice(0, 10),
-        }
-      : null,
-  };
-}
-
-function applyDiagnosticLicenseExpiry(
-  moto: GarageMotorcycleDocument,
-  license?: { status?: string | null; expiryDate?: string | null } | null,
-): void {
-  if (!license) return;
-  if (license.status === "NO_REGISTRA") {
-    moto.licenseExpiryDate = null;
-    return;
-  }
-  if (license.status === "DESCONOCIDO" || !license.expiryDate) {
-    return;
-  }
-  const parsedLicExpiry = new Date(license.expiryDate);
-  if (!Number.isNaN(parsedLicExpiry.getTime())) {
-    moto.licenseExpiryDate = parsedLicExpiry;
-  }
-}
-
 export async function executeSyncMotorcycleWithVerifik(
   verifikService: VerifikService,
   user: UserDocumentSource,
@@ -610,46 +295,7 @@ export async function executeSyncMotorcycleWithVerifik(
     discrepancies = syncRes.discrepancies;
   }
 
-  moto.fasecoldaCode = diagnostic.valuation.fasecoldaCode ?? moto.fasecoldaCode;
-  moto.fasecoldaValue =
-    diagnostic.valuation.fasecoldaValue ?? moto.fasecoldaValue;
-  moto.sibgaValuation =
-    diagnostic.valuation.sibgaValuation ?? moto.sibgaValuation;
-  if (diagnostic.valuation.details) {
-    moto.valuationDetails = diagnostic.valuation.details as unknown as Record<
-      string,
-      unknown
-    >;
-  }
-  if (diagnostic.fines.status !== "DESCONOCIDO") {
-    moto.finesCount = diagnostic.fines.totalFines;
-    moto.finesTotalAmount = diagnostic.fines.totalAmount;
-    moto.finesStatus = diagnostic.fines.status ?? null;
-    moto.finesLastCheckedAt = new Date(diagnostic.fines.lastCheckedAt);
-    moto.finesDetails = diagnostic.fines.fines as unknown as Record<
-      string,
-      unknown
-    >[];
-  } else if (!moto.finesStatus) {
-    moto.finesStatus = "DESCONOCIDO";
-  }
-  if (diagnostic.taxes.status !== "DESCONOCIDO") {
-    moto.taxesStatus = diagnostic.taxes.status;
-    moto.taxesPendingYears = diagnostic.taxes.pendingYears;
-  } else if (!moto.taxesStatus) {
-    moto.taxesStatus = "DESCONOCIDO";
-  }
-  if (diagnostic.sinister.status !== "DESCONOCIDO") {
-    moto.sinisterCount = diagnostic.sinister.sinisterCount;
-    moto.sinisterStatus = diagnostic.sinister.status;
-    moto.sinisterDetails = diagnostic.sinister.records;
-  } else if (!moto.sinisterStatus) {
-    moto.sinisterStatus = "DESCONOCIDO";
-  }
-  applyDiagnosticLicenseExpiry(moto, diagnostic.license);
-  moto.picoYPlacaRestrictedToday = diagnostic.picoYPlaca.hasRestrictionToday;
-  moto.fullDiagnosticLastSyncedAt = new Date();
-
+  applyVerifikDiagnosticFields(moto, diagnostic);
   await moto.save();
 
   logger.log(

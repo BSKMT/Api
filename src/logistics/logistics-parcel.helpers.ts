@@ -1,4 +1,4 @@
-import { randomInt } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import type { Request } from "express";
 import type { BranchDocument } from "../inventory/schemas/branch.schema";
 import type {
@@ -6,14 +6,14 @@ import type {
   SkydropxIntegrationConfigDocument,
 } from "./schemas/skydropx-integration-config.schema";
 import {
-  type QuotedRateView,
   type ShipmentOriginSnapshot,
   type ShipmentParcelSnapshot,
   type ShipmentRecipientSummary,
   type SkydropxAuditContext,
-  type SkydropxRawRate,
   type StructuredShippingAddress,
 } from "./skydropx.types";
+
+export { mapAndRankSkydropxRates } from "./logistics-rates.helpers";
 
 function extractSingleHeader(value: unknown): string | null {
   if (typeof value === "string") return value;
@@ -28,6 +28,28 @@ function resolvePositiveDimension(
   fallback: number,
 ): number {
   return typeof value === "number" && value > 0 ? value : fallback;
+}
+
+export function computeCartQuoteFingerprint(
+  items: Array<{ productSlug: string; quantity: number }>,
+  itemsSubtotal: number,
+): string {
+  const bySlug = new Map<string, number>();
+  for (const item of items) {
+    const slug = item.productSlug?.trim();
+    if (!slug) continue;
+    bySlug.set(
+      slug,
+      (bySlug.get(slug) ?? 0) + Math.max(0, Math.trunc(item.quantity)),
+    );
+  }
+  const canonical = Array.from(bySlug.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([slug, qty]) => `${slug}:${qty}`)
+    .join("|");
+  return createHash("sha256")
+    .update(`${canonical}#${Math.round(itemsSubtotal)}`)
+    .digest("hex");
 }
 
 export function generateShipmentCode(): string {
@@ -227,105 +249,6 @@ export function computeParcelFromProducts(
       itemsCount: Math.max(1, totalUnits),
     },
   };
-}
-
-function mapSingleSkydropxRate(
-  r: SkydropxRawRate,
-  allowedSet: Set<string>,
-  options: {
-    handlingFeeCop: number;
-    freeShippingApplied: boolean;
-    hasOriginTemplate: boolean;
-  },
-): QuotedRateView | null {
-  if (!r.id || !r.provider_name) return null;
-  const carrierKey = r.provider_name.toLowerCase().trim();
-  if (allowedSet.size > 0 && !allowedSet.has(carrierKey)) return null;
-
-  const totalNum = Number(r.total ?? r.amount ?? Number.NaN);
-  if (!Number.isFinite(totalNum) || totalNum <= 0) return null;
-
-  const requiresOriginVer = Boolean(r.requires_origin_verification);
-  const purchasable =
-    r.success === true &&
-    r.mcp_purchasable !== false &&
-    (!requiresOriginVer || options.hasOriginTemplate);
-  if (!purchasable) return null;
-
-  const basePrice = Math.ceil(totalNum);
-  const finalPriceCop = options.freeShippingApplied
-    ? 0
-    : Math.ceil(basePrice + Math.max(0, options.handlingFeeCop));
-  const protectionVal = Number(r.protection_value_total ?? 0);
-  const totalWithProt = Number(r.total_value_with_protection ?? basePrice);
-
-  return {
-    rateId: r.id,
-    carrierName: carrierKey,
-    carrierDisplayName: r.provider_display_name || r.provider_name,
-    serviceName:
-      r.provider_service_name || r.provider_service_code || "Standard",
-    serviceCode: r.provider_service_code || "standard",
-    currency: r.currency_code || "COP",
-    basePrice,
-    finalPriceCop,
-    days: typeof r.days === "number" && r.days >= 0 ? r.days : null,
-    pickup: Boolean(r.pickup),
-    pickupAutomatic: Boolean(r.pickup_automatic),
-    officeDelivery: Boolean(r.office_delivery),
-    officeDeliveryOnly: Boolean(r.office_delivery_only),
-    requiresOriginVerification: requiresOriginVer,
-    purchasable: true,
-    protectionValueTotal: Number.isFinite(protectionVal)
-      ? Math.ceil(protectionVal)
-      : 0,
-    totalWithProtection: Number.isFinite(totalWithProt)
-      ? Math.ceil(totalWithProt)
-      : basePrice,
-  };
-}
-
-function flagCheapestAndFastest(mapped: QuotedRateView[]): void {
-  if (mapped.length === 0) return;
-  mapped[0].isCheapest = true;
-  let fastest: QuotedRateView | null = null;
-  for (const curr of mapped) {
-    if (curr.days === null) continue;
-    if (!fastest || (fastest.days !== null && curr.days < fastest.days)) {
-      fastest = curr;
-    }
-  }
-  if (fastest) {
-    fastest.isFastest = true;
-  }
-}
-
-export function mapAndRankSkydropxRates(
-  rawRates: SkydropxRawRate[],
-  options: {
-    allowedCarriers: string[];
-    handlingFeeCop: number;
-    freeShippingApplied: boolean;
-    hasOriginTemplate: boolean;
-  },
-): QuotedRateView[] {
-  const allowedSet = new Set(
-    options.allowedCarriers.map((c) => c.toLowerCase().trim()).filter(Boolean),
-  );
-
-  const mapped: QuotedRateView[] = [];
-  for (const raw of rawRates) {
-    const view = mapSingleSkydropxRate(raw, allowedSet, options);
-    if (view) mapped.push(view);
-  }
-
-  mapped.sort((a, b) =>
-    a.finalPriceCop !== b.finalPriceCop
-      ? a.finalPriceCop - b.finalPriceCop
-      : (a.days ?? 99) - (b.days ?? 99),
-  );
-  flagCheapestAndFastest(mapped);
-  return mapped;
 }
 
 export function buildSkydropxAddressPayload(

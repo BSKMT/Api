@@ -11,10 +11,6 @@ import { Model } from "mongoose";
 import { KvCacheService } from "../../kv/kv-cache.service";
 import { InventorySyncService } from "../../inventory/inventory-sync.service";
 import {
-  InventoryEntityType,
-  InventoryReferenceType,
-} from "../../inventory/schemas/inventory-movement.schema";
-import {
   Event,
   EventDocument,
   EventStatus,
@@ -33,9 +29,12 @@ import {
   executeAdminCancelRegistration,
 } from "./admin-events.helpers";
 import {
-  ensureString,
-  sanitizeQuery,
-} from "../../common/utils/sanitize-query.util";
+  buildEventCreatePayload,
+  buildEventUpdateFields,
+  maybeSyncEventToAlegra,
+  restockCancelledEventInAlegra,
+} from "./admin-events-sync.helpers";
+import { ensureString } from "../../common/utils/sanitize-query.util";
 import { sanitizeForLog } from "../../common/utils/log-redact.util";
 
 @Injectable()
@@ -105,40 +104,16 @@ export class AdminEventsService {
       throw new ConflictException("Ya existe un evento con ese slug");
     }
 
-    const sanitizedPayload: Record<string, unknown> = { ...dto };
-    delete sanitizedPayload._id;
-    if (dto.routeData) {
-      sanitizedPayload.routeData = sanitizeQuery(dto.routeData);
-    }
-    if (dto.metadata) {
-      sanitizedPayload.metadata = sanitizeQuery(dto.metadata);
-    }
-    const sanitizedItinerary = dto.itinerary
-      ? dto.itinerary.map((item) => sanitizeQuery(item))
-      : [];
-
-    const created = await this.eventModel.create({
-      ...sanitizedPayload,
-      date: new Date(dto.date),
-      endDate: dto.endDate ? new Date(dto.endDate) : null,
-      itinerary: sanitizedItinerary,
-      status: dto.status ?? EventStatus.DRAFT,
-      registeredCount: 0,
-    });
+    const created = await this.eventModel.create(buildEventCreatePayload(dto));
 
     this.logger.log(
       `Event created: slug=${sanitizeForLog(dto.slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
-    if (dto.alegraSyncEnabled !== false && this.inventorySyncService) {
-      const cfg = await this.inventorySyncService
-        .getSyncConfig()
-        .catch(() => null);
-      if (cfg?.syncEnabled && cfg.autoSyncEventsToAlegra) {
-        await this.inventorySyncService
-          .syncEventToAlegra(dto.slug)
-          .catch(() => {});
-      }
-    }
+    await maybeSyncEventToAlegra(
+      dto.slug,
+      dto.alegraSyncEnabled,
+      this.inventorySyncService,
+    );
     await invalidateEventCacheHelper(this.kvCache);
     return (
       (await this.eventModel.findOne({ slug: dto.slug }).lean()) ?? created
@@ -166,41 +141,20 @@ export class AdminEventsService {
       );
     }
 
-    const update: Record<string, unknown> = { ...dto };
-    delete update._id;
-    delete update.slug;
-    if (dto.routeData) {
-      update.routeData = sanitizeQuery(dto.routeData);
-    }
-    if (dto.metadata) {
-      update.metadata = sanitizeQuery(dto.metadata);
-    }
-    if (dto.date) update.date = new Date(dto.date);
-    if (dto.endDate) update.endDate = new Date(dto.endDate);
-    else if (dto.endDate === null || (dto.endDate as unknown) === "")
-      update.endDate = null;
-    else if (dto.endDate === undefined) delete update.endDate;
-    if (dto.itinerary !== undefined) {
-      update.itinerary = dto.itinerary.map((item) => sanitizeQuery(item));
-    }
-
     const updated = await this.eventModel.findOneAndUpdate(
       { slug },
-      { $set: update },
+      { $set: buildEventUpdateFields(dto) },
       { returnDocument: "after" },
     );
 
     this.logger.log(
       `Event updated: slug=${sanitizeForLog(slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
-    if (dto.alegraSyncEnabled !== false && this.inventorySyncService) {
-      const cfg = await this.inventorySyncService
-        .getSyncConfig()
-        .catch(() => null);
-      if (cfg?.syncEnabled && cfg.autoSyncEventsToAlegra) {
-        await this.inventorySyncService.syncEventToAlegra(slug).catch(() => {});
-      }
-    }
+    await maybeSyncEventToAlegra(
+      slug,
+      dto.alegraSyncEnabled,
+      this.inventorySyncService,
+    );
     await invalidateEventCacheHelper(this.kvCache, slug);
     return (
       ((await this.eventModel.findOne({ slug }).lean()) as EventDocument) ??
@@ -245,14 +199,7 @@ export class AdminEventsService {
     this.logger.log(
       `Event status set: slug=${sanitizeForLog(slug)} status=${status} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
-    if (this.inventorySyncService) {
-      const cfg = await this.inventorySyncService
-        .getSyncConfig()
-        .catch(() => null);
-      if (cfg?.syncEnabled && cfg.autoSyncEventsToAlegra) {
-        await this.inventorySyncService.syncEventToAlegra(slug).catch(() => {});
-      }
-    }
+    await maybeSyncEventToAlegra(slug, true, this.inventorySyncService);
     await invalidateEventCacheHelper(this.kvCache, slug);
     return event;
   }
@@ -332,27 +279,16 @@ export class AdminEventsService {
       );
     await invalidateEventCacheHelper(this.kvCache, cancelled.eventSlug);
 
-    if (this.inventorySyncService && hadAlegraStockSynced) {
-      const event = await this.eventModel
-        .findOne({ slug: cancelled.eventSlug })
-        .lean();
-      if (event?.alegraItemId && event.alegraSyncEnabled !== false) {
-        await this.inventorySyncService
-          .adjustAlegraItemStockDelta({
-            entityType: InventoryEntityType.EVENT,
-            entitySlug: event.slug,
-            entityName: event.title,
-            alegraItemId: event.alegraItemId,
-            alegraWarehouseId: event.alegraWarehouseId ?? null,
-            type: "in",
-            quantity: cancelled.seatCount ?? 1,
-            referenceType: InventoryReferenceType.EVENT_REGISTRATION,
-            referenceId: registrationId,
-            notes: `Cupo liberado por cancelación administrativa (${event.slug})`,
-          })
-          .catch(() => {});
-      }
-    }
+    await restockCancelledEventInAlegra(
+      this.eventModel,
+      this.inventorySyncService,
+      {
+        eventSlug: cancelled.eventSlug,
+        seatCount: cancelled.seatCount,
+        registrationId,
+        hadAlegraStockSynced,
+      },
+    );
     return cancelled;
   }
 }

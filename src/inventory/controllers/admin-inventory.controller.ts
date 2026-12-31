@@ -197,7 +197,8 @@ export class AdminInventoryController {
     @Param("code") code: string,
   ) {
     assertEntityPermission(req.user, InventoryEntityType.PRODUCT);
-    return this.operationsService.findByBarcodeOrSku(code);
+    const scopedBranchId = resolveScopedBranchId(req.user);
+    return this.operationsService.findByBarcodeOrSku(code, scopedBranchId);
   }
 
   @Post("adjustments")
@@ -323,6 +324,11 @@ export class AdminInventoryController {
     @Body() dto: LinkAlegraItemDto,
   ) {
     assertEntityPermission(req.user, dto.entityType);
+    if (!isUnrestrictedAdmin(req.user) && req.user.assignedBranchId?.trim()) {
+      throw new ForbiddenException(
+        "Solo administradores sin restricción de sucursal pueden vincular ítems globales con Alegra.",
+      );
+    }
     return this.syncService.linkAlegraItem(dto, req.user.userId);
   }
 }

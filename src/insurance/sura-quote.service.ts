@@ -1,7 +1,6 @@
 import {
   BadRequestException,
   HttpException,
-  HttpStatus,
   Injectable,
   NotFoundException,
   ServiceUnavailableException,
@@ -13,7 +12,6 @@ import {
   GarageMotorcycle,
   GarageMotorcycleDocument,
 } from "../garage/schemas/garage-motorcycle.schema";
-import { encryptSensitiveField } from "../common/crypto/field-encryption.helper";
 import {
   AuditSeverity,
   SecurityAuditService,
@@ -28,10 +26,7 @@ import {
   type SuraAuditContext,
 } from "./sura-config.service";
 import { SuraHttpClient } from "./sura-http.client";
-import { findDaneCityByCode } from "./sura-dane-catalog";
 import {
-  formatSuraLocalDateTime,
-  mapDocumentTypeToSura,
   normalizeSuraQuoteNodes,
   validateQuoteVehicleRules,
 } from "./sura-mappers.helper";
@@ -39,13 +34,20 @@ import {
   buildSuraQuoteContact,
   extractVerifiedUserInsuranceIdentity,
 } from "./sura-user-context.helper";
+import {
+  buildMemberPrefillResponse,
+  buildSearchQuotationPayload,
+  buildSuraQuoteDocumentInput,
+  buildSuraQuotePayload,
+  mapQuoteUpstreamFailureException,
+} from "./sura-quote.helper";
+import {
+  claimDailyQuoteLease,
+  releaseQuoteLease,
+  resolveQuoteVehicleInput,
+} from "./sura-quote-quota.helper";
 import type { CreateSuraQuoteDto } from "./dto/create-sura-quote.dto";
 import type { SearchSuraQuotationDto } from "./dto/sura-ops.dto";
-import type {
-  SuraQuotePolicyPayload,
-  SuraQuoteRequestPayload,
-  SuraSearchQuotationPayload,
-} from "./sura.types";
 
 const MAX_QUOTES_LIST_LIMIT = 50;
 
@@ -79,220 +81,7 @@ export class SuraQuoteService {
       throw new NotFoundException("Usuario no encontrado.");
     }
 
-    let insuredPrefill: Record<string, unknown> | null = null;
-    let prefillWarning: string | null = null;
-    try {
-      const identity = extractVerifiedUserInsuranceIdentity(user);
-      insuredPrefill = {
-        bskDocumentType: identity.bskDocumentType,
-        suraDocumentType: identity.suraDocumentType,
-        documentNumber: identity.documentNumber,
-        primerNombre: identity.primerNombre,
-        segundoNombre: identity.segundoNombre ?? null,
-        primerApellido: identity.primerApellido,
-        segundoApellido: identity.segundoApellido ?? null,
-        fechaNacimiento: identity.fechaNacimiento ?? null,
-        fechaExpedicionDocumento: identity.fechaExpedicionDocumento ?? null,
-        celular: identity.celular,
-        correoElectronico: identity.correoElectronico,
-        defaultAddress: identity.defaultAddress ?? null,
-        defaultCityCode: identity.defaultCityCode,
-        defaultDepartmentCode: identity.defaultDepartmentCode,
-      };
-    } catch (err: unknown) {
-      prefillWarning =
-        err instanceof Error
-          ? err.message
-          : "Completa los datos de tu perfil para cotizar.";
-    }
-
-    return {
-      status: publicStatus,
-      insured: insuredPrefill,
-      prefillWarning,
-      motorcycles: motorcycles.map((m) => ({
-        id: String(m._id),
-        plate: m.plate,
-        brand: m.brand,
-        modelLine: m.modelLine,
-        year: m.year,
-        displacementCc: m.displacementCc,
-        fasecoldaCode: m.fasecoldaCode ?? null,
-        fasecoldaValue: m.fasecoldaValue ?? null,
-        chassisNumber: m.chassisNumber ?? null,
-        engineNumber: m.engineNumber ?? null,
-        vinOrEngineNumber: m.vinOrEngineNumber ?? null,
-        isRuntVerified: Boolean(m.isRuntVerified),
-        allRiskInsurer: m.allRiskInsurer ?? null,
-        allRiskPolicyNumber: m.allRiskPolicyNumber ?? null,
-        allRiskExpiryDate: m.allRiskExpiryDate ?? null,
-      })),
-    };
-  }
-
-  private async claimDailyQuoteLease(
-    userId: string,
-    maxPerDay: number,
-  ): Promise<string> {
-    const now = new Date();
-    const dayKey = now.toISOString().slice(0, 10);
-    const leaseUntil = new Date(now.getTime() + 60_000);
-
-    // Ensure quota row exists atomically without failing concurrent first-time requests
-    try {
-      await this.quotaModel.updateOne(
-        { userId, dayKey },
-        {
-          $setOnInsert: {
-            userId,
-            dayKey,
-            count: 0,
-            inflightUntil: null,
-            expiresAt: now,
-          },
-        },
-        { upsert: true },
-      );
-    } catch {
-      // Concurrent upsert race on unique (userId, dayKey) is safe to proceed
-    }
-
-    const claimed = await this.quotaModel.findOneAndUpdate(
-      {
-        userId,
-        dayKey,
-        count: { $lt: maxPerDay },
-        $or: [{ inflightUntil: null }, { inflightUntil: { $lte: now } }],
-      },
-      {
-        $inc: { count: 1 },
-        $set: { inflightUntil: leaseUntil, expiresAt: now },
-      },
-      { new: true },
-    );
-
-    if (!claimed) {
-      const current = await this.quotaModel.findOne({ userId, dayKey }).lean();
-      if (current && current.count >= maxPerDay) {
-        throw new HttpException(
-          `Has alcanzado el límite diario de ${maxPerDay} cotizaciones SURA. Intenta nuevamente mañana.`,
-          HttpStatus.TOO_MANY_REQUESTS,
-        );
-      }
-      throw new HttpException(
-        "Ya tienes una cotización SURA en proceso. Espera unos segundos.",
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
-
-    return dayKey;
-  }
-
-  private async releaseQuoteLease(
-    userId: string,
-    dayKey: string,
-  ): Promise<void> {
-    await this.quotaModel.updateOne(
-      { userId, dayKey },
-      { $set: { inflightUntil: null } },
-    );
-  }
-
-  private async resolveVehicleInput(
-    userId: string,
-    dto: CreateSuraQuoteDto,
-  ): Promise<{
-    motorcycleId: string | null;
-    plate: string | null;
-    fasecoldaCode: string | null;
-    modelYear: number | null;
-  }> {
-    let plate = dto.plate?.trim().toUpperCase() || null;
-    let fasecoldaCode = dto.fasecoldaCode?.trim() || null;
-    let modelYear = dto.modelYear ?? null;
-    let motorcycleId: string | null = null;
-
-    if (dto.motorcycleId) {
-      if (!Types.ObjectId.isValid(dto.motorcycleId)) {
-        throw new BadRequestException("Identificador de motocicleta inválido.");
-      }
-      const moto = await this.motoModel
-        .findOne({ _id: dto.motorcycleId, userId })
-        .lean();
-      if (!moto) {
-        throw new NotFoundException(
-          "Motocicleta no encontrada en tu Garaje Digital.",
-        );
-      }
-      motorcycleId = String(moto._id);
-      if (!plate && moto.plate) {
-        plate = moto.plate.trim().toUpperCase();
-      }
-      if (!fasecoldaCode && moto.fasecoldaCode) {
-        fasecoldaCode = moto.fasecoldaCode.replace(/\D/g, "");
-      }
-      if (!modelYear && moto.year) {
-        modelYear = moto.year;
-      }
-    }
-
-    return { motorcycleId, plate, fasecoldaCode, modelYear };
-  }
-
-  private buildSuraQuotePayload(params: {
-    dto: CreateSuraQuoteDto;
-    vehicleInput: {
-      plate: string | null;
-      fasecoldaCode: string | null;
-      modelYear: number | null;
-    };
-    suraContact: ReturnType<typeof buildSuraQuoteContact>;
-    producer: SuraQuoteRequestPayload["asesor"];
-    policyNumber: string | null;
-  }): SuraQuoteRequestPayload {
-    const { dto, vehicleInput, suraContact, producer, policyNumber } = params;
-    let policyPayload: SuraQuotePolicyPayload | null = null;
-    if (policyNumber || dto.policyStartDate) {
-      policyPayload = {
-        ...(policyNumber ? { numeroPoliza: policyNumber } : {}),
-        ...(dto.policyStartDate
-          ? {
-              fechaInicioVigencia: formatSuraLocalDateTime(dto.policyStartDate),
-            }
-          : {}),
-      };
-    }
-
-    return {
-      vehiculo: {
-        placa: vehicleInput.plate,
-        ...(vehicleInput.fasecoldaCode
-          ? { cdFasecolda: vehicleInput.fasecoldaCode }
-          : {}),
-        ...(vehicleInput.modelYear
-          ? { modelo: String(vehicleInput.modelYear) }
-          : {}),
-        cdCiudadCirculacion: dto.circulationCityCode.trim(),
-        esCeroKm: Boolean(dto.isZeroKm),
-        esBlindado: Boolean(dto.isArmored),
-        tieneThermoKing: Boolean(dto.hasThermoKing),
-        tieneGasVehicular: Boolean(dto.hasVehicularGas),
-        valorAccesorios: Number(dto.accessoriesValue ?? 0),
-        valorAccesoriosEspeciales: Number(dto.specialAccessoriesValue ?? 0),
-      },
-      asegurado: suraContact,
-      asesor: producer,
-      poliza: policyPayload,
-    };
-  }
-
-  private resolveQuoteResultStatus(
-    successCount: number,
-    totalPlans: number,
-  ): "quoted" | "partially_quoted" | "business_error" {
-    if (successCount === 0) return "business_error";
-    if (successCount === totalPlans) return "quoted";
-    return "partially_quoted";
+    return buildMemberPrefillResponse(user, motorcycles, publicStatus);
   }
 
   private async handleQuoteUpstreamFailure(params: {
@@ -327,13 +116,7 @@ export class SuraQuoteService {
       },
     });
 
-    if (upstream.kind === "business_error") {
-      return new BadRequestException(upstream.message);
-    }
-    if (upstream.kind === "rate_limited") {
-      return new HttpException(upstream.message, HttpStatus.TOO_MANY_REQUESTS);
-    }
-    return new ServiceUnavailableException(upstream.message);
+    return mapQuoteUpstreamFailureException(upstream);
   }
 
   async createQuote(
@@ -350,7 +133,11 @@ export class SuraQuoteService {
     }
 
     const identity = extractVerifiedUserInsuranceIdentity(user);
-    const vehicleInput = await this.resolveVehicleInput(userId, dto);
+    const vehicleInput = await resolveQuoteVehicleInput(
+      this.motoModel,
+      userId,
+      dto,
+    );
     validateQuoteVehicleRules({
       plate: vehicleInput.plate,
       fasecoldaCode: vehicleInput.fasecoldaCode,
@@ -362,14 +149,15 @@ export class SuraQuoteService {
       specialAccessoriesValue: dto.specialAccessoriesValue,
     });
 
-    const dayKey = await this.claimDailyQuoteLease(
+    const dayKey = await claimDailyQuoteLease(
+      this.quotaModel,
       userId,
       config.maxQuotesPerUserPerDay,
     );
 
     try {
       const suraContact = buildSuraQuoteContact(identity);
-      const suraPayload = this.buildSuraQuotePayload({
+      const suraPayload = buildSuraQuotePayload({
         dto,
         vehicleInput,
         suraContact,
@@ -394,49 +182,20 @@ export class SuraQuoteService {
       const rawNodes = Array.isArray(upstream.data) ? upstream.data : [];
       const plans = normalizeSuraQuoteNodes(rawNodes);
       const successCount = plans.filter((p) => p.isSuccess).length;
-      const firstSuccess = plans.find((p) => p.isSuccess);
-      const status = this.resolveQuoteResultStatus(successCount, plans.length);
 
-      const city = findDaneCityByCode(dto.circulationCityCode);
-      const expiresAt = new Date(
-        Date.now() + config.quoteValidityDays * 24 * 60 * 60 * 1000,
+      const created = await this.quoteModel.create(
+        buildSuraQuoteDocumentInput({
+          userId,
+          dto,
+          vehicleInput,
+          modality,
+          environment: config.environment,
+          quoteValidityDays: config.quoteValidityDays,
+          suraContact,
+          plans,
+          upstreamRequestId: upstream.requestId,
+        }),
       );
-
-      const created = await this.quoteModel.create({
-        userId,
-        motorcycleId: vehicleInput.motorcycleId,
-        modality,
-        environment: config.environment,
-        status,
-        suraRequestId: firstSuccess?.requestId ?? upstream.requestId ?? null,
-        vehicleSnapshot: {
-          plate: vehicleInput.plate,
-          fasecoldaCode: vehicleInput.fasecoldaCode,
-          modelYear: vehicleInput.modelYear
-            ? String(vehicleInput.modelYear)
-            : null,
-          circulationCityCode: dto.circulationCityCode.trim(),
-          circulationCityName: city
-            ? `${city.cityName}, ${city.departmentName}`
-            : null,
-          isZeroKm: Boolean(dto.isZeroKm),
-          isArmored: Boolean(dto.isArmored),
-          hasThermoKing: Boolean(dto.hasThermoKing),
-          hasVehicularGas: Boolean(dto.hasVehicularGas),
-          accessoriesValue: Number(dto.accessoriesValue ?? 0),
-          specialAccessoriesValue: Number(dto.specialAccessoriesValue ?? 0),
-          brand: firstSuccess?.vehicleBrand ?? null,
-          line: firstSuccess?.vehicleLine ?? null,
-          vehicleClass: firstSuccess?.vehicleClass ?? null,
-          insuredValue: firstSuccess?.insuredValue ?? null,
-        },
-        insuredPiiEncrypted: encryptSensitiveField(suraContact) ?? null,
-        plans,
-        businessMessages: plans
-          .filter((p) => !p.isSuccess)
-          .flatMap((p) => p.messages),
-        expiresAt,
-      });
 
       await this.securityAudit.recordEvent({
         requestId: auditCtx.requestId,
@@ -459,7 +218,7 @@ export class SuraQuoteService {
 
       return created.toJSON() as unknown as Record<string, unknown>;
     } finally {
-      await this.releaseQuoteLease(userId, dayKey);
+      await releaseQuoteLease(this.quotaModel, userId, dayKey);
     }
   }
 
@@ -500,23 +259,7 @@ export class SuraQuoteService {
     const { producer } =
       await this.suraConfigService.assertOperationalForModality();
 
-    const payload: SuraSearchQuotationPayload = {};
-    if (dto.idCotizacion?.trim())
-      payload.idCotizacion = dto.idCotizacion.trim();
-    if (dto.idSolicitud?.trim()) payload.idSolicitud = dto.idSolicitud.trim();
-    if (dto.plate?.trim()) {
-      payload.vehiculo = { placa: dto.plate.trim().toUpperCase() };
-    }
-    if (dto.documentType?.trim() && dto.documentNumber?.trim()) {
-      payload.asegurado = {
-        tipoIdentificacion: mapDocumentTypeToSura(dto.documentType),
-        numeroIdentificacion: dto.documentNumber.trim().toUpperCase(),
-      };
-    }
-
-    if (Object.keys(payload).length === 0) {
-      payload.asesor = { cdAsesor: producer.cdAsesor };
-    }
+    const payload = buildSearchQuotationPayload(dto, producer);
 
     const upstream = await this.suraHttpClient.searchQuotation(payload);
     if (!upstream.ok) {

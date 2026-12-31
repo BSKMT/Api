@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
   HttpCode,
   HttpStatus,
@@ -22,15 +23,66 @@ import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe";
 import { InventoryBranchesService } from "../inventory-branches.service";
 import { CreateBranchDto, UpdateBranchDto } from "../dto/inventory.dto";
 
+interface AuthenticatedBranchAdminUser {
+  userId: string;
+  email?: string;
+  name?: string | null;
+  role?: string;
+  adminPermissions?: string[];
+  assignedBranchId?: string | null;
+}
+
 interface AuthenticatedRequest extends Request {
-  user: {
-    userId: string;
-    email?: string;
-    name?: string | null;
-    role?: string;
-    adminPermissions?: string[];
-    assignedBranchId?: string | null;
-  };
+  user: AuthenticatedBranchAdminUser;
+}
+
+function getScopedBranchId(user: AuthenticatedBranchAdminUser): string | null {
+  if (user.role === (Role.SUPERADMIN as string)) return null;
+  const perms = Array.isArray(user.adminPermissions)
+    ? user.adminPermissions
+    : [];
+  if (perms.includes("*")) return null;
+  const assigned = user.assignedBranchId?.trim();
+  return assigned || null;
+}
+
+function assertUnrestrictedBranchAdmin(
+  user: AuthenticatedBranchAdminUser,
+  action: string,
+): void {
+  if (getScopedBranchId(user)) {
+    throw new ForbiddenException(
+      `Tu cuenta está restringida a su sucursal asignada y no puede ${action}.`,
+    );
+  }
+}
+
+async function assertCanUpdateBranch(
+  branchesService: InventoryBranchesService,
+  user: AuthenticatedBranchAdminUser,
+  branchId: string,
+  dto: UpdateBranchDto,
+): Promise<void> {
+  const scopedBranchId = getScopedBranchId(user);
+  if (!scopedBranchId) return;
+  if (branchId !== scopedBranchId) {
+    throw new ForbiddenException(
+      "Tu cuenta está restringida a su sucursal asignada.",
+    );
+  }
+  if (dto.isDefault === undefined && dto.status === undefined) {
+    return;
+  }
+  const current = await branchesService.getBranchById(branchId);
+  const changesDefault =
+    dto.isDefault !== undefined && dto.isDefault !== Boolean(current.isDefault);
+  const changesStatus =
+    dto.status !== undefined && dto.status !== current.status;
+  if (changesDefault || changesStatus) {
+    throw new ForbiddenException(
+      "Solo un administrador sin restricción de sucursal puede cambiar la sucursal predeterminada o el estado global.",
+    );
+  }
 }
 
 @Controller("admin/branches")
@@ -40,11 +92,18 @@ export class AdminBranchesController {
   constructor(private readonly branchesService: InventoryBranchesService) {}
 
   @Get()
-  async list(@Query("includeInactive") includeInactive?: string) {
+  async list(
+    @Req() req: AuthenticatedRequest,
+    @Query("includeInactive") includeInactive?: string,
+  ) {
     const branches = await this.branchesService.listBranches(
       includeInactive !== "false",
     );
-    return { branches, total: branches.length };
+    const scopedBranchId = getScopedBranchId(req.user);
+    const visible = scopedBranchId
+      ? branches.filter((b) => String(b._id) === scopedBranchId)
+      : branches;
+    return { branches: visible, total: visible.length };
   }
 
   @Post("sync-alegra")
@@ -56,17 +115,28 @@ export class AdminBranchesController {
   })
   @HttpCode(HttpStatus.OK)
   async syncFromAlegra(@Req() req: AuthenticatedRequest) {
+    assertUnrestrictedBranchAdmin(req.user, "sincronizar bodegas de Alegra");
     return this.branchesService.syncWarehousesFromAlegra(req.user.userId);
   }
 
   @Get(":id")
-  async getOne(@Param("id", ParseObjectIdPipe) id: string) {
+  async getOne(
+    @Req() req: AuthenticatedRequest,
+    @Param("id", ParseObjectIdPipe) id: string,
+  ) {
+    const scopedBranchId = getScopedBranchId(req.user);
+    if (scopedBranchId && id !== scopedBranchId) {
+      throw new ForbiddenException(
+        "Tu cuenta está restringida a su sucursal asignada.",
+      );
+    }
     return this.branchesService.getBranchById(id);
   }
 
   @Post()
   @HttpCode(HttpStatus.CREATED)
   async create(@Req() req: AuthenticatedRequest, @Body() dto: CreateBranchDto) {
+    assertUnrestrictedBranchAdmin(req.user, "crear nuevas sucursales");
     return this.branchesService.createBranch(dto, req.user.userId);
   }
 
@@ -76,6 +146,7 @@ export class AdminBranchesController {
     @Param("id", ParseObjectIdPipe) id: string,
     @Body() dto: UpdateBranchDto,
   ) {
+    await assertCanUpdateBranch(this.branchesService, req.user, id, dto);
     return this.branchesService.updateBranch(id, dto, req.user.userId);
   }
 
@@ -85,6 +156,7 @@ export class AdminBranchesController {
     @Param("id", ParseObjectIdPipe) id: string,
     @Body() dto: UpdateBranchDto,
   ) {
+    await assertCanUpdateBranch(this.branchesService, req.user, id, dto);
     return this.branchesService.updateBranch(id, dto, req.user.userId);
   }
 
@@ -93,6 +165,7 @@ export class AdminBranchesController {
     @Req() req: AuthenticatedRequest,
     @Param("id", ParseObjectIdPipe) id: string,
   ) {
+    assertUnrestrictedBranchAdmin(req.user, "desactivar sucursales");
     return this.branchesService.deleteBranch(id, req.user.userId);
   }
 }

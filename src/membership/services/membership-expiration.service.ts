@@ -19,6 +19,11 @@ import {
   executeRevokeWithoutCredit,
   executeRevokeWithPartialCredit,
 } from "./membership-expiration.helpers";
+import {
+  computeApprovedRenewalCreditAmount,
+  processItemsInBatches,
+  queryWorkflowActivationState,
+} from "./membership-expiration-query.helpers";
 
 @Injectable()
 export class MembershipExpirationService {
@@ -46,27 +51,6 @@ export class MembershipExpirationService {
   ): Promise<void> {
     if (!betterAuthId || !this.kvCache) return;
     await this.kvCache.delete(`user:ba:${betterAuthId}`, true).catch(() => {});
-  }
-
-  private processInBatches<T>(
-    items: T[],
-    processor: (item: T) => Promise<void>,
-  ): Promise<void> {
-    const batches: T[][] = [];
-    for (
-      let i = 0;
-      i < items.length;
-      i += MembershipExpirationService.BATCH_SIZE
-    ) {
-      batches.push(items.slice(i, i + MembershipExpirationService.BATCH_SIZE));
-    }
-    return batches.reduce<Promise<void>>(
-      (chain, batch) =>
-        chain.then(async () => {
-          await Promise.all(batch.map((item) => processor(item)));
-        }),
-      Promise.resolve(),
-    );
   }
 
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT)
@@ -102,8 +86,10 @@ export class MembershipExpirationService {
     const gracePeriodEnd = new Date(now);
     gracePeriodEnd.setMonth(gracePeriodEnd.getMonth() + 1);
 
-    await this.processInBatches(expiredMembers, (member) =>
-      this.startGracePeriodFor(member, now, gracePeriodEnd),
+    await processItemsInBatches(
+      expiredMembers,
+      MembershipExpirationService.BATCH_SIZE,
+      (member) => this.startGracePeriodFor(member, now, gracePeriodEnd),
     );
   }
 
@@ -170,8 +156,10 @@ export class MembershipExpirationService {
       `Found ${gracePeriodExpired.length} members with expired grace period. Reverting to user role...`,
     );
 
-    await this.processInBatches(gracePeriodExpired, (member) =>
-      this.revokeExpiredMember(member, now),
+    await processItemsInBatches(
+      gracePeriodExpired,
+      MembershipExpirationService.BATCH_SIZE,
+      (member) => this.revokeExpiredMember(member, now),
     );
   }
 
@@ -182,78 +170,35 @@ export class MembershipExpirationService {
   ): Promise<void> {
     const partialRenewalCount = member.renewalInstallmentsPaid ?? 0;
     if (partialRenewalCount > 0) {
-      await this.revokeWithPartialCredit(member, now, partialRenewalCount);
+      const computedCreditAmount = await computeApprovedRenewalCreditAmount(
+        this.membershipTxModel,
+        member,
+        partialRenewalCount,
+      );
+      await executeRevokeWithPartialCredit(
+        this.userModel,
+        this.notificationsService,
+        member,
+        now,
+        partialRenewalCount,
+        this.logger,
+        {
+          computedCreditAmount,
+          onUserDemoted: (baId) => this.invalidateUserAuthCache(baId),
+          auditService: this.auditService,
+        },
+      );
     } else {
-      await this.revokeWithoutCredit(member, now);
+      await executeRevokeWithoutCredit(
+        this.userModel,
+        this.notificationsService,
+        member,
+        now,
+        this.logger,
+        (baId) => this.invalidateUserAuthCache(baId),
+      );
     }
     this.birdContactService?.syncUser(member).catch(() => {});
-  }
-
-  private async computeApprovedRenewalCreditAmount(
-    member: UserDocument,
-    partialRenewalCount: number,
-  ): Promise<number | undefined> {
-    if (!this.membershipTxModel || partialRenewalCount <= 0) return undefined;
-    try {
-      const startWindow = member.membershipStartDate ?? new Date(0);
-      const txs = await this.membershipTxModel
-        .find({
-          userId: String(member._id),
-          isRenewal: true,
-          status: "APPROVED",
-          createdAt: { $gte: startWindow },
-        })
-        .sort({ createdAt: -1 })
-        .limit(partialRenewalCount)
-        .select("amount")
-        .lean();
-      if (txs.length === 0) return undefined;
-      const sum = txs.reduce(
-        (acc, tx) => acc + (typeof tx.amount === "number" ? tx.amount : 0),
-        0,
-      );
-      return sum > 0 ? sum : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  private async revokeWithPartialCredit(
-    member: UserDocument,
-    now: Date,
-    partialRenewalCount: number,
-  ): Promise<void> {
-    const computedCreditAmount = await this.computeApprovedRenewalCreditAmount(
-      member,
-      partialRenewalCount,
-    );
-    return executeRevokeWithPartialCredit(
-      this.userModel,
-      this.notificationsService,
-      member,
-      now,
-      partialRenewalCount,
-      this.logger,
-      {
-        computedCreditAmount,
-        onUserDemoted: (baId) => this.invalidateUserAuthCache(baId),
-        auditService: this.auditService,
-      },
-    );
-  }
-
-  private async revokeWithoutCredit(
-    member: UserDocument,
-    now: Date,
-  ): Promise<void> {
-    return executeRevokeWithoutCredit(
-      this.userModel,
-      this.notificationsService,
-      member,
-      now,
-      this.logger,
-      (baId) => this.invalidateUserAuthCache(baId),
-    );
   }
 
   /**
@@ -269,31 +214,7 @@ export class MembershipExpirationService {
     membershipLevel: string | null;
     membershipExpiryDate: string | null;
   }> {
-    const user = await this.userModel
-      .findById(userId)
-      .select("role membershipLevel membershipExpired membershipExpiryDate")
-      .lean();
-    if (!user) {
-      return {
-        active: false,
-        membershipId,
-        membershipLevel: null,
-        membershipExpiryDate: null,
-      };
-    }
-    const expiry = user.membershipExpiryDate
-      ? new Date(user.membershipExpiryDate)
-      : null;
-    const isActive =
-      Boolean(user.membershipLevel) &&
-      user.membershipExpired !== true &&
-      Boolean(expiry && expiry.getTime() > Date.now());
-    return {
-      active: isActive,
-      membershipId,
-      membershipLevel: user.membershipLevel ?? null,
-      membershipExpiryDate: expiry ? expiry.toISOString() : null,
-    };
+    return queryWorkflowActivationState(this.userModel, userId, membershipId);
   }
 
   /**

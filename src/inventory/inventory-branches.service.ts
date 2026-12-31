@@ -27,6 +27,12 @@ import {
   AuditSeverity,
   SecurityAuditService,
 } from "../common/audit/security-audit.service";
+import {
+  assertBranchUpdateInvariants,
+  buildCreateBranchPayload,
+  executeSyncWarehousesFromAlegra,
+  mapPublicBranch,
+} from "./inventory-branches-sync.helpers";
 
 @Injectable()
 export class InventoryBranchesService {
@@ -84,25 +90,7 @@ export class InventoryBranchesService {
       .sort({ isDefault: -1, createdAt: 1 })
       .lean();
 
-    const mapped = branches.map((b) => ({
-      id: String(b._id),
-      code: b.code,
-      slug: b.slug,
-      name: b.name,
-      type: b.type,
-      isDefault: Boolean(b.isDefault),
-      isOnlineFulfillmentEnabled: Boolean(b.isOnlineFulfillmentEnabled),
-      allowsPickup: Boolean(b.allowsPickup),
-      allowsPosSales: Boolean(b.allowsPosSales),
-      address: b.address ?? null,
-      city: b.city ?? null,
-      department: b.department ?? null,
-      postalCode: b.postalCode ?? null,
-      phone: b.phone ?? null,
-      schedule: b.schedule ?? null,
-      coordinates: b.coordinates ?? null,
-    }));
-
+    const mapped = branches.map((b) => mapPublicBranch(b));
     await this.kvCache.set("branches:public", mapped, 60);
     return mapped;
   }
@@ -172,37 +160,17 @@ export class InventoryBranchesService {
       );
     }
 
-    const created = await this.branchModel.create({
-      code,
-      slug,
-      name: dto.name.trim(),
-      type: dto.type ?? BranchType.STORE,
-      status: effectiveStatus,
-      isDefault: shouldBeDefault,
-      isOnlineFulfillmentEnabled: dto.isOnlineFulfillmentEnabled ?? true,
-      allowsPickup: dto.allowsPickup ?? true,
-      allowsPosSales: dto.allowsPosSales ?? true,
-      address: dto.address?.trim() || null,
-      city: dto.city?.trim() || null,
-      department: dto.department?.trim() || null,
-      postalCode: dto.postalCode?.replace(/\D/g, "") || null,
-      countryCode: (dto.countryCode || "CO").toUpperCase(),
-      addressReference: dto.addressReference?.trim() || null,
-      contactName: dto.contactName?.trim() || null,
-      skydropxAddressTemplateId: dto.skydropxAddressTemplateId?.trim() || null,
-      phone: dto.phone?.trim() || null,
-      email: dto.email?.trim() || null,
-      schedule: dto.schedule?.trim() || null,
-      coordinates: dto.coordinates ?? null,
-      alegraWarehouseId,
-      alegraWarehouseName,
-      alegraSellerId: dto.alegraSellerId?.trim() || null,
-      alegraBankAccountId: dto.alegraBankAccountId?.trim() || null,
-      alegraNumberTemplateId: dto.alegraNumberTemplateId?.trim() || null,
-      lastSyncedAt: alegraWarehouseId ? new Date() : null,
-      managerUserId: dto.managerUserId?.trim() || null,
-      managerName: dto.managerName?.trim() || null,
-    });
+    const created = await this.branchModel.create(
+      buildCreateBranchPayload({
+        dto,
+        code,
+        slug,
+        effectiveStatus,
+        shouldBeDefault,
+        alegraWarehouseId,
+        alegraWarehouseName,
+      }),
+    );
 
     if (shouldBeDefault) {
       await this.branchModel.updateMany(
@@ -234,24 +202,7 @@ export class InventoryBranchesService {
       throw new NotFoundException("Sucursal no encontrada");
     }
 
-    const nextStatus = dto.status ?? existing.status;
-    if (existing.isDefault) {
-      if (dto.status === BranchStatus.INACTIVE) {
-        throw new BadRequestException(
-          "No puedes desactivar la sucursal principal. Designa otra sucursal activa como principal primero.",
-        );
-      }
-      if (dto.isDefault === false) {
-        throw new BadRequestException(
-          "No puedes quitar el rol de sucursal principal directamente. Marca otra sucursal activa como principal.",
-        );
-      }
-    }
-    if (dto.isDefault === true && nextStatus !== BranchStatus.ACTIVE) {
-      throw new BadRequestException(
-        "Solo una sucursal en estado ACTIVE puede ser marcada como principal.",
-      );
-    }
+    assertBranchUpdateInvariants(existing, dto);
 
     const patch: Record<string, unknown> = { ...dto };
     delete patch._id;
@@ -308,187 +259,15 @@ export class InventoryBranchesService {
     return updated;
   }
 
-  private buildNewBranchFromWarehouse(
-    wh: {
-      id: string;
-      name: string;
-      address?: string | null;
-      status?: string;
-      isDefault?: boolean;
-    },
-    whId: string,
-    state: {
-      usedCodes: Set<string>;
-      usedSlugs: Set<string>;
-      hasDefault: boolean;
-    },
-  ): Record<string, unknown> {
-    const baseSlug = slugifyBranchName(wh.name || `bodega-${whId}`);
-    const baseCode = baseSlug.replaceAll("-", "_").toUpperCase().slice(0, 24);
-    const uniqueCode = state.usedCodes.has(baseCode)
-      ? `${baseCode.slice(0, 18)}_${whId}`
-      : baseCode;
-    const uniqueSlug = state.usedSlugs.has(baseSlug)
-      ? `${baseSlug}-${whId}`
-      : baseSlug;
-    state.usedCodes.add(uniqueCode);
-    state.usedSlugs.add(uniqueSlug);
-
-    const isInitialBootstrapDefault = !state.hasDefault;
-    const isDefault = isInitialBootstrapDefault;
-    if (isDefault) state.hasDefault = true;
-
-    return {
-      code: uniqueCode,
-      slug: uniqueSlug,
-      name: wh.name || `Bodega ${whId}`,
-      type: isInitialBootstrapDefault ? BranchType.STORE : BranchType.WAREHOUSE,
-      status:
-        wh.status === "inactive" ? BranchStatus.INACTIVE : BranchStatus.ACTIVE,
-      isDefault,
-      // Fail-closed: newly discovered secondary Alegra warehouses require explicit admin opt-in
-      // before being exposed for public online fulfillment or store pickup.
-      isOnlineFulfillmentEnabled: isInitialBootstrapDefault,
-      allowsPickup: isInitialBootstrapDefault,
-      allowsPosSales: true,
-      address: wh.address ?? null,
-      alegraWarehouseId: whId,
-      alegraWarehouseName: wh.name,
-      lastSyncedAt: new Date(),
-    };
-  }
-
-  private indexExistingBranches(existingBranches: BranchDocument[]) {
-    const byAlegraId = new Map<string, BranchDocument>();
-    const state = {
-      usedCodes: new Set<string>(),
-      usedSlugs: new Set<string>(),
-      hasDefault: false,
-    };
-
-    for (const branch of existingBranches) {
-      if (branch.alegraWarehouseId) {
-        byAlegraId.set(String(branch.alegraWarehouseId), branch);
-      }
-      if (branch.code) state.usedCodes.add(branch.code);
-      if (branch.slug) state.usedSlugs.add(branch.slug);
-      if (branch.isDefault) state.hasDefault = true;
-    }
-
-    return { byAlegraId, state };
-  }
-
-  private planWarehouseBranchChanges(
-    alegraWarehouses: Array<{
-      id: string;
-      name: string;
-      address?: string | null;
-      status?: string;
-      isDefault?: boolean;
-    }>,
-    byAlegraId: Map<string, BranchDocument>,
-    state: {
-      usedCodes: Set<string>;
-      usedSlugs: Set<string>;
-      hasDefault: boolean;
-    },
-  ) {
-    const toUpdate: Array<{
-      whId: string;
-      name: string;
-      branch: BranchDocument;
-    }> = [];
-    const toCreate: Array<{
-      whId: string;
-      name: string;
-      payload: Record<string, unknown>;
-    }> = [];
-
-    for (const wh of alegraWarehouses) {
-      if (!wh?.id) continue;
-      const whId = String(wh.id);
-      const existing = byAlegraId.get(whId);
-      if (existing) {
-        existing.alegraWarehouseName = wh.name;
-        if (!existing.address && wh.address) existing.address = wh.address;
-        existing.lastSyncedAt = new Date();
-        toUpdate.push({ whId, name: wh.name, branch: existing });
-      } else {
-        toCreate.push({
-          whId,
-          name: wh.name,
-          payload: this.buildNewBranchFromWarehouse(wh, whId, state),
-        });
-      }
-    }
-
-    return { toUpdate, toCreate };
-  }
-
-  async syncWarehousesFromAlegra(actorId = ""): Promise<{
-    synced: number;
-    created: number;
-    updated: number;
-    warehouses: Array<{ id: string; name: string; branchId: string }>;
-  }> {
-    if (!this.alegraService.isAlegraEnabled()) {
-      return { synced: 0, created: 0, updated: 0, warehouses: [] };
-    }
-    const [alegraWarehouses, existingBranches] = await Promise.all([
-      this.alegraService.listWarehouses(),
-      this.branchModel.find(),
-    ]);
-
-    const { byAlegraId, state } = this.indexExistingBranches(existingBranches);
-    const { toUpdate, toCreate } = this.planWarehouseBranchChanges(
-      alegraWarehouses,
-      byAlegraId,
-      state,
-    );
-
-    const [updatedSummaries, createdSummaries] = await Promise.all([
-      Promise.all(
-        toUpdate.map(async (item) => {
-          await item.branch.save();
-          return {
-            id: item.whId,
-            name: item.name,
-            branchId: String(item.branch._id),
-          };
-        }),
-      ),
-      Promise.all(
-        toCreate.map(async (item) => {
-          const newBranch = await this.branchModel.create(item.payload);
-          return {
-            id: item.whId,
-            name: item.name,
-            branchId: String(newBranch._id),
-          };
-        }),
-      ),
-    ]);
-
-    const summary = [...updatedSummaries, ...createdSummaries];
-    if (actorId) {
-      this.emitBranchAudit(
-        "BRANCHES_SYNCED_FROM_ALEGRA",
-        actorId,
-        "/api/admin/branches/sync-alegra",
-        {
-          synced: summary.length,
-          created: createdSummaries.length,
-          updated: updatedSummaries.length,
-        },
-      );
-    }
-    await invalidateBranchesCache(this.kvCache);
-    return {
-      synced: summary.length,
-      created: createdSummaries.length,
-      updated: updatedSummaries.length,
-      warehouses: summary,
-    };
+  async syncWarehousesFromAlegra(actorId = "") {
+    return executeSyncWarehousesFromAlegra({
+      branchModel: this.branchModel,
+      alegraService: this.alegraService,
+      kvCache: this.kvCache,
+      emitBranchAudit: (eventType, actor, path, details) =>
+        this.emitBranchAudit(eventType, actor, path, details),
+      actorId,
+    });
   }
 
   async deleteBranch(id: string, actorId = ""): Promise<{ message: string }> {

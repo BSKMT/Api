@@ -1,21 +1,13 @@
-import {
-  Injectable,
-  Logger,
-  NotFoundException,
-  ForbiddenException,
-  BadRequestException,
-} from "@nestjs/common";
+import { Injectable, Logger, NotFoundException } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
-import { Model, Types } from "mongoose";
+import { Model } from "mongoose";
 import {
   User,
   UserDocument,
-  UserRole,
   UserSubrole,
   CreditType,
   PartialPaymentCredit,
   FriendRequest,
-  REQUIRED_PROFILE_SECTIONS,
 } from "./schemas/user.schema";
 import { executeCreateUser } from "./users-create.helper";
 import * as credit from "./users-credit.helper";
@@ -23,18 +15,21 @@ import {
   executeEnsureOfficialNumber,
   executeUpdateProfileSection,
   executeDeleteProfileSection,
-  isSectionValid,
 } from "./users-profile.helper";
 import {
   executeListUsers,
   executeFindStaffBySubroles,
 } from "./users-query.helper";
+import {
+  executeAddFriendRequest,
+  executeFindByPhone,
+  executeFindByVerifiedPhone,
+  executeRespondToFriendRequest,
+  executeSaveProfileMotorcycleSection,
+  executeUpdateSubrol,
+} from "./users-social.helper";
 import { KvCacheService } from "../kv/kv-cache.service";
 import { BirdContactService } from "../bird/bird-contact.service";
-import { maskUserId, sanitizeForLog } from "../common/utils/log-redact.util";
-
-const STRICT_E164_REGEX = /^\+[1-9]\d{6,14}$/;
-const OBJECT_ID_HEX_REGEX = /^[a-fA-F0-9]{24}$/;
 
 @Injectable()
 export class UsersService {
@@ -71,34 +66,11 @@ export class UsersService {
   }
 
   async findByPhone(phone: string): Promise<UserDocument | null> {
-    if (typeof phone !== "string") return null;
-    const trimmed = phone.trim();
-    const raw = trimmed.replace(/\D/g, "");
-    if (raw.length < 7) return null;
-    const last10 = raw.slice(-10);
-    return this.userModel
-      .findOne({
-        $or: [
-          { phone: trimmed },
-          { pendingPhone: trimmed },
-          { "profile.contacto.celular": trimmed },
-          { "profile.contacto.celular": last10 },
-          { phone: last10 },
-        ],
-      })
-      .lean();
+    return executeFindByPhone(this.userModel, phone);
   }
 
   async findByVerifiedPhone(e164Phone: string): Promise<UserDocument | null> {
-    if (typeof e164Phone !== "string") return null;
-    const normalized = e164Phone.trim();
-    if (!STRICT_E164_REGEX.test(normalized)) return null;
-    return this.userModel
-      .findOne({
-        phone: normalized,
-        phoneVerified: true,
-      })
-      .lean();
+    return executeFindByVerifiedPhone(this.userModel, e164Phone);
   }
 
   async findByMemberNumber(
@@ -119,22 +91,7 @@ export class UsersService {
     targetUserId: string,
     request: FriendRequest,
   ): Promise<boolean> {
-    const res = await this.userModel.updateOne(
-      {
-        _id: targetUserId,
-        "friendRequests.29": { $exists: false },
-        friendRequests: {
-          $not: {
-            $elemMatch: {
-              fromUserId: request.fromUserId,
-              status: { $in: ["pending", "accepted"] },
-            },
-          },
-        },
-      },
-      { $push: { friendRequests: request } },
-    );
-    return res.modifiedCount > 0;
+    return executeAddFriendRequest(this.userModel, targetUserId, request);
   }
 
   async respondToFriendRequest(
@@ -142,29 +99,12 @@ export class UsersService {
     requestId: string,
     status: "accepted" | "declined",
   ): Promise<void> {
-    if (
-      !OBJECT_ID_HEX_REGEX.test(requestId) ||
-      !Types.ObjectId.isValid(requestId)
-    ) {
-      throw new BadRequestException("ID de solicitud inválido");
-    }
-    const res = await this.userModel.updateOne(
-      {
-        _id: userId,
-        friendRequests: {
-          $elemMatch: {
-            _id: new Types.ObjectId(requestId),
-            status: "pending",
-          },
-        },
-      },
-      { $set: { "friendRequests.$.status": status } },
+    return executeRespondToFriendRequest(
+      this.userModel,
+      userId,
+      requestId,
+      status,
     );
-    if (res.matchedCount === 0) {
-      throw new NotFoundException(
-        "Solicitud de amistad no encontrada o ya procesada",
-      );
-    }
   }
 
   async create(betterAuthId: string, email: string): Promise<UserDocument> {
@@ -319,31 +259,15 @@ export class UsersService {
     actorId?: string,
     actorRole?: string,
   ): Promise<UserDocument> {
-    const user = await this.userModel.findById(userId);
-    if (!user) {
-      throw new NotFoundException("Usuario no encontrado");
-    }
-    const targetRole = user.role as UserRole;
-    if (targetRole === UserRole.SUPERADMIN) {
-      throw new ForbiddenException(
-        "No se puede modificar el subrol de una cuenta de Superadministrador.",
-      );
-    }
-    if (
-      targetRole === UserRole.ADMIN &&
-      actorRole !== (UserRole.SUPERADMIN as string)
-    ) {
-      throw new ForbiddenException(
-        "Solo un Superadministrador puede modificar el subrol de una cuenta de Administrador.",
-      );
-    }
-    const previousSubrol = user.subrol ?? null;
-    user.subrol = subrol ?? null;
-    const saved = await user.save();
-    await this.invalidateUserCache(user.betterAuthId);
-    this.logger.log(
-      `Subrol actualizado para usuario ${maskUserId(userId)} por actor ${maskUserId(actorId ?? "unknown")}: ${sanitizeForLog(String(previousSubrol ?? "none"))} -> ${sanitizeForLog(String(user.subrol ?? "none"))}`,
+    const saved = await executeUpdateSubrol(
+      this.userModel,
+      this.logger,
+      userId,
+      subrol,
+      actorId,
+      actorRole,
     );
+    await this.invalidateUserCache(saved.betterAuthId);
     this.birdContactService?.syncUser(saved).catch(() => {});
     return saved;
   }
@@ -352,30 +276,11 @@ export class UsersService {
     userId: string,
     motoProfile: Record<string, unknown>,
   ): Promise<UserDocument> {
-    const user = await this.userModel.findById(userId);
-    if (!user) {
-      throw new NotFoundException("Usuario no encontrado.");
-    }
-    const profile = user.profile ?? {};
-    profile["motocicleta"] = motoProfile;
-    user.profile = profile;
-
-    const isComplete = isSectionValid(
-      "motocicleta",
+    const saved = await executeSaveProfileMotorcycleSection(
+      this.userModel,
+      userId,
       motoProfile,
-      Boolean(user.identityVerified),
     );
-    const completedSections = [...(user.completedSections ?? [])];
-    if (isComplete && !completedSections.includes("motocicleta")) {
-      completedSections.push("motocicleta");
-    }
-    user.completedSections = completedSections;
-    user.profileCompleted =
-      REQUIRED_PROFILE_SECTIONS.every((s) => completedSections.includes(s)) &&
-      Boolean(user.identityVerified);
-
-    user.markModified("profile");
-    const saved = await user.save();
     await this.invalidateUserCache(saved.betterAuthId);
     this.birdContactService?.syncUser(saved).catch(() => {});
     return saved;

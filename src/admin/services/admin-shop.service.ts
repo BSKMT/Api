@@ -12,7 +12,6 @@ import { KvCacheService } from "../../kv/kv-cache.service";
 import { InventorySyncService } from "../../inventory/inventory-sync.service";
 import { InventoryBranchesService } from "../../inventory/inventory-branches.service";
 import { LogisticsService } from "../../logistics/logistics.service";
-import { normalizeBranchStockEntry } from "../../inventory/inventory-stock.helpers";
 import {
   Product,
   ProductDocument,
@@ -36,6 +35,12 @@ import {
   executeUpdateOrderStatus,
   type AdminListProductsFilters,
 } from "./admin-shop.helpers";
+import {
+  buildInitialProductDocument,
+  buildProductUpdateFields,
+  enrichAdminOrdersWithUsers,
+  maybeSyncProductToAlegra,
+} from "./admin-shop-product.helpers";
 
 @Injectable()
 export class AdminShopService {
@@ -103,124 +108,24 @@ export class AdminShopService {
       throw new ConflictException("Ya existe un producto con ese slug");
     }
 
-    const collectionName = dto.collectionName ?? dto.collection ?? "General";
-    const isNewProduct = dto.isNewProduct ?? dto.isNew ?? false;
-    const initialStock = dto.stock ?? 0;
-
-    let initialBranchStocks: unknown[] = [];
-    if (this.branchesService) {
-      const defBranch = await this.branchesService
-        .getDefaultBranch()
-        .catch(() => null);
-      if (defBranch) {
-        initialBranchStocks = [
-          normalizeBranchStockEntry(
-            defBranch,
-            initialStock,
-            0,
-            dto.lowStockThreshold ?? 3,
-          ),
-        ];
-      }
-    }
-
-    const createPayload: Record<string, unknown> = { ...dto };
-    delete createPayload.syncToAlegra;
-
+    const doc = await buildInitialProductDocument(dto, this.branchesService);
     const created = (
-      await this.productModel.insertMany([
-        {
-          ...createPayload,
-          collectionName,
-          isNewProduct,
-          sku: dto.sku?.trim() || dto.slug.slice(0, 45),
-          barcode: dto.barcode?.trim() || null,
-          unitCost: dto.unitCost ?? 0,
-          lowStockThreshold: dto.lowStockThreshold ?? 3,
-          status: dto.status ?? ProductStatus.DRAFT,
-          stock: initialStock,
-          branchStocks: initialBranchStocks,
-          memberDiscountPercent: dto.memberDiscountPercent ?? 15,
-          featured: dto.featured ?? true,
-        },
-      ])
+      await this.productModel.insertMany([doc])
     )[0] as unknown as ProductDocument;
 
     this.logger.log(
       `Product created: slug=${sanitizeForLog(dto.slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
 
-    if (dto.syncToAlegra !== false && this.inventorySyncService) {
-      const cfg = await this.inventorySyncService
-        .getSyncConfig()
-        .catch(() => null);
-      if (cfg?.syncEnabled && cfg.autoSyncProductsToAlegra) {
-        await this.inventorySyncService
-          .syncProductToAlegra(dto.slug)
-          .catch(() => {});
-      }
-    }
-
+    await maybeSyncProductToAlegra(
+      dto.slug,
+      dto.syncToAlegra,
+      this.inventorySyncService,
+    );
     await invalidateProductCacheHelper(this.kvCache);
     return (
       (await this.productModel.findOne({ slug: dto.slug }).lean()) ?? created
     );
-  }
-
-  private buildProductUpdateFields(
-    existing: Product,
-    dto: UpdateProductDto,
-  ): Record<string, unknown> {
-    const updateFields: Record<string, unknown> = { ...dto };
-    delete updateFields._id;
-    delete updateFields.slug;
-    delete updateFields.syncToAlegra;
-
-    // Prevent bypassing multi-branch inventory kardex / Alegra sync via raw catalog PUT.
-    const hasBranchStocks =
-      Array.isArray(existing.branchStocks) && existing.branchStocks.length > 0;
-    if (hasBranchStocks && dto.stock !== undefined) {
-      if (dto.stock !== existing.stock) {
-        throw new BadRequestException(
-          "Este producto usa inventario multisede. Modifica el stock desde el módulo de Inventario (Ajustes/Traslados) para preservar el kardex y Alegra POS.",
-        );
-      }
-      delete updateFields.stock;
-    }
-    if (
-      dto.alegraItemId !== undefined &&
-      dto.alegraItemId !== existing.alegraItemId
-    ) {
-      throw new BadRequestException(
-        "Usa el módulo de Inventario (Vincular con Alegra) para cambiar el ítem de Alegra asociado.",
-      );
-    }
-    delete updateFields.alegraItemId;
-
-    if (dto.collectionName !== undefined || dto.collection !== undefined) {
-      updateFields.collectionName = dto.collectionName ?? dto.collection;
-      delete updateFields.collection;
-    }
-    if (dto.isNewProduct !== undefined || dto.isNew !== undefined) {
-      updateFields.isNewProduct = dto.isNewProduct ?? dto.isNew;
-      delete updateFields.isNew;
-    }
-    return updateFields;
-  }
-
-  private async maybeSyncUpdatedProductToAlegra(
-    slug: string,
-    dto: UpdateProductDto,
-  ): Promise<void> {
-    if (dto.syncToAlegra === false || !this.inventorySyncService) {
-      return;
-    }
-    const cfg = await this.inventorySyncService
-      .getSyncConfig()
-      .catch(() => null);
-    if (cfg?.syncEnabled && cfg.autoSyncProductsToAlegra) {
-      await this.inventorySyncService.syncProductToAlegra(slug).catch(() => {});
-    }
   }
 
   async updateProduct(
@@ -233,7 +138,7 @@ export class AdminShopService {
       throw new NotFoundException("Producto no encontrado");
     }
 
-    const updateFields = this.buildProductUpdateFields(existing, dto);
+    const updateFields = buildProductUpdateFields(existing, dto);
     const updated = await this.productModel.findOneAndUpdate(
       { slug },
       { $set: updateFields },
@@ -246,7 +151,11 @@ export class AdminShopService {
       `Product updated: slug=${sanitizeForLog(slug)} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
 
-    await this.maybeSyncUpdatedProductToAlegra(slug, dto);
+    await maybeSyncProductToAlegra(
+      slug,
+      dto.syncToAlegra,
+      this.inventorySyncService,
+    );
     await invalidateProductCacheHelper(this.kvCache, slug);
     return (await this.productModel.findOne({ slug }).lean()) ?? updated;
   }
@@ -292,16 +201,7 @@ export class AdminShopService {
     this.logger.log(
       `Product status set: slug=${sanitizeForLog(slug)} status=${status} actor=${sanitizeForLog(actorId || "unknown")}`,
     );
-    if (this.inventorySyncService) {
-      const cfg = await this.inventorySyncService
-        .getSyncConfig()
-        .catch(() => null);
-      if (cfg?.syncEnabled && cfg.autoSyncProductsToAlegra) {
-        await this.inventorySyncService
-          .syncProductToAlegra(slug)
-          .catch(() => {});
-      }
-    }
+    await maybeSyncProductToAlegra(slug, true, this.inventorySyncService);
     await invalidateProductCacheHelper(this.kvCache, slug);
     return product;
   }
@@ -328,41 +228,7 @@ export class AdminShopService {
       this.orderModel.countDocuments(filter),
     ]);
 
-    const userIds = Array.from(
-      new Set(
-        rawItems
-          .map((o) => o.userId)
-          .filter(
-            (id): id is string => typeof id === "string" && id.length > 0,
-          ),
-      ),
-    );
-    const users =
-      userIds.length > 0
-        ? await this.userModel
-            .find({ _id: { $in: userIds } })
-            .select("email profile.datos-personales")
-            .lean()
-        : [];
-    const userMap = new Map(users.map((u) => [String(u._id), u]));
-
-    const items = rawItems.map((order) => {
-      const user = userMap.get(String(order.userId));
-      const personal = user?.profile?.["datos-personales"];
-      const fullName = [personal?.primerNombre, personal?.primerApellido]
-        .filter(
-          (v): v is string => typeof v === "string" && v.trim().length > 0,
-        )
-        .join(" ")
-        .trim();
-
-      return {
-        ...order,
-        totalAmount: order.total,
-        userEmail: user?.email ?? undefined,
-        userName: fullName || undefined,
-      };
-    });
+    const items = await enrichAdminOrdersWithUsers(rawItems, this.userModel);
 
     return {
       items,

@@ -9,6 +9,8 @@ import {
 import { Model } from "mongoose";
 import { randomBytes } from "node:crypto";
 import { GarageMotorcycleDocument } from "./schemas/garage-motorcycle.schema";
+import type { AlliedWorkshopDocument } from "./schemas/allied-workshop.schema";
+import { ALLIED_WORKSHOPS } from "./garage.constants";
 import {
   MaintenanceLogDocument,
   MaintenanceSource,
@@ -273,4 +275,16 @@ export async function executeRecordAlliedServiceOrder(
     verificationCode,
     log: saved,
   };
+}
+
+export async function executeGetAlliedWorkshops(
+  alliedWorkshopModel: Model<AlliedWorkshopDocument>,
+) {
+  const list = await alliedWorkshopModel
+    .find({ isActive: true })
+    .select("-__v")
+    .limit(100)
+    .lean()
+    .exec();
+  return list.length > 0 ? list : ALLIED_WORKSHOPS;
 }
