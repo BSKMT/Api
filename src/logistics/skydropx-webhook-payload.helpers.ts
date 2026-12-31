@@ -148,11 +148,53 @@ function pickStr(
   return null;
 }
 
+function pickId(
+  obj: Record<string, unknown> | null,
+  ...keys: string[]
+): string | null {
+  if (!obj) return null;
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+    if (typeof val === "number" && Number.isFinite(val)) {
+      return String(val);
+    }
+  }
+  return null;
+}
+
+function extractRelationshipDataId(relValue: unknown): string | null {
+  const relRecord = asRecord(relValue);
+  if (!relRecord) return null;
+  const directData = relRecord.data;
+  if (Array.isArray(directData)) {
+    return pickId(asRecord(directData[0]), "id");
+  }
+  return pickId(asRecord(directData), "id") ?? pickId(relRecord, "id");
+}
+
+function pickRelationshipId(
+  relationships: Record<string, unknown> | null,
+  relationKeys: string[],
+  flatKeys: string[],
+): string | null {
+  if (!relationships) return null;
+  for (const key of relationKeys) {
+    const id = extractRelationshipDataId(relationships[key]);
+    if (id) return id;
+  }
+  return pickId(relationships, ...flatKeys);
+}
+
 export function extractSkydropxWebhookEvent(
   payload: Record<string, unknown>,
 ): ParsedSkydropxWebhookEvent {
   const data = asRecord(payload.data) ?? payload;
   const attrs = asRecord(data.attributes) ?? data;
+  const relationships =
+    asRecord(data.relationships) ?? asRecord(payload.relationships);
   const shipmentNode = asRecord(payload.shipment) ?? asRecord(data.shipment);
   const trackingNode = asRecord(payload.tracking) ?? asRecord(data.tracking);
   const pickupNode = asRecord(payload.pickup) ?? asRecord(data.pickup);
@@ -169,20 +211,38 @@ export function extractSkydropxWebhookEvent(
     dataType === "pickups" ||
     eventType.toLowerCase().includes("pickup");
 
+  const relPickupId = pickRelationshipId(
+    relationships,
+    ["pickup", "pickups"],
+    ["pickup_id"],
+  );
+  const relShipmentId = pickRelationshipId(
+    relationships,
+    ["shipment", "shipments"],
+    ["shipment_id"],
+  );
+  const relOrderId = pickRelationshipId(
+    relationships,
+    ["order", "orders"],
+    ["order_id"],
+  );
+
   const skydropxPickupId =
-    pickStr(pickupNode, "id") ??
-    pickStr(attrs, "pickup_id") ??
-    pickStr(data, "pickup_id") ??
-    (isPickupEvent ? pickStr(data, "id") : null);
+    pickId(pickupNode, "id") ??
+    pickId(attrs, "pickup_id") ??
+    pickId(data, "pickup_id") ??
+    relPickupId ??
+    (isPickupEvent ? pickId(data, "id") : null);
 
   const skydropxShipmentId =
-    pickStr(shipmentNode, "id") ??
-    pickStr(attrs, "shipment_id") ??
-    pickStr(data, "shipment_id") ??
-    (isPickupEvent ? null : pickStr(data, "id"));
+    pickId(shipmentNode, "id") ??
+    pickId(attrs, "shipment_id") ??
+    pickId(data, "shipment_id") ??
+    relShipmentId ??
+    (isPickupEvent ? null : pickId(data, "id"));
 
   const skydropxOrderId =
-    pickStr(attrs, "order_id") ?? pickStr(data, "order_id");
+    pickId(attrs, "order_id") ?? pickId(data, "order_id") ?? relOrderId;
 
   const trackingNumber =
     pickStr(attrs, "master_tracking_number", "tracking_number") ??

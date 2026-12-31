@@ -253,6 +253,50 @@ describe("Skydropx Logistics Security & Domain Suite", () => {
       expect(pickupEvt.skydropxPickupId).toBe("pk_99");
       expect(pickupEvt.skydropxShipmentId).toBeNull();
     });
+
+    it("extracts shipment, order, and pickup IDs from JSON:API relationships in packages and pickups webhooks", () => {
+      const pkgEvt = extractSkydropxWebhookEvent({
+        data: {
+          id: "pkg_777",
+          type: "packages",
+          attributes: {
+            tracking_number: "IR987654321CO",
+            tracking_status: "in_transit",
+            tracking_url_provider:
+              "https://tracking.skydropx.com/IR987654321CO",
+          },
+          relationships: {
+            shipment: { data: { id: "shp_456", type: "shipments" } },
+            order: { data: { id: "ord_789", type: "orders" } },
+          },
+        },
+      });
+      expect(pkgEvt.eventType).toBe("packages");
+      expect(pkgEvt.isPickupEvent).toBe(false);
+      expect(pkgEvt.skydropxShipmentId).toBe("shp_456");
+      expect(pkgEvt.skydropxOrderId).toBe("ord_789");
+      expect(pkgEvt.trackingNumber).toBe("IR987654321CO");
+      expect(pkgEvt.trackingUrl).toBe(
+        "https://tracking.skydropx.com/IR987654321CO",
+      );
+
+      const pickupRelEvt = extractSkydropxWebhookEvent({
+        data: {
+          id: "pk_321",
+          type: "pickups",
+          attributes: { status: "scheduled" },
+          relationships: {
+            shipments: { data: [{ id: "shp_456", type: "shipments" }] },
+            order_id: "ord_789",
+          },
+        },
+      });
+      expect(pickupRelEvt.eventType).toBe("pickups");
+      expect(pickupRelEvt.isPickupEvent).toBe(true);
+      expect(pickupRelEvt.skydropxPickupId).toBe("pk_321");
+      expect(pickupRelEvt.skydropxShipmentId).toBe("shp_456");
+      expect(pickupRelEvt.skydropxOrderId).toBe("ord_789");
+    });
   });
 
   describe("RBAC & CSRF Security Boundaries", () => {
