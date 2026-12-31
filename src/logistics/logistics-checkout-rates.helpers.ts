@@ -7,6 +7,77 @@ import type {
   VerifiedCheckoutRate,
 } from "./logistics-context.types";
 
+function assertQuotePostalCodeMatch(
+  quotePostalCode: string | null | undefined,
+  destinationPostalCode: string | null | undefined,
+  requirePostalMatch: boolean | undefined,
+): void {
+  const cleanDest = destinationPostalCode
+    ? destinationPostalCode.replace(/\D/g, "")
+    : "";
+  if (requirePostalMatch && quotePostalCode && !cleanDest) {
+    throw new BadRequestException(
+      "Debes indicar el código postal de entrega correspondiente a la cotización seleccionada.",
+    );
+  }
+  if (cleanDest && cleanDest !== quotePostalCode) {
+    throw new BadRequestException(
+      "El código postal de entrega no coincide con la cotización seleccionada. Vuelve a cotizar el envío.",
+    );
+  }
+}
+
+function assertQuoteCartIntegrity(
+  quote: {
+    cartFingerprint?: string | null;
+    itemsSubtotal?: number | null;
+  },
+  checkoutContext?: CheckoutRateValidationContext,
+): void {
+  if (
+    !checkoutContext?.items ||
+    checkoutContext.items.length === 0 ||
+    typeof checkoutContext.itemsSubtotal !== "number"
+  ) {
+    return;
+  }
+  const expectedFp = computeCartQuoteFingerprint(
+    checkoutContext.items,
+    checkoutContext.itemsSubtotal,
+  );
+  const subtotalMismatch =
+    typeof quote.itemsSubtotal === "number" &&
+    quote.itemsSubtotal !== Math.round(checkoutContext.itemsSubtotal);
+  if (
+    !quote.cartFingerprint ||
+    quote.cartFingerprint !== expectedFp ||
+    subtotalMismatch
+  ) {
+    throw new BadRequestException(
+      "El carrito cambió respecto a la cotización de envío. Vuelve a cotizar antes de confirmar el pedido.",
+    );
+  }
+}
+
+async function assertRateMatchesPickupPolicy(
+  deps: Partial<Pick<LogisticsDeps, "skydropxConfig">>,
+  rate: { pickup?: boolean; pickupAutomatic?: boolean },
+): Promise<void> {
+  if (typeof deps.skydropxConfig?.getOrCreateConfig !== "function") {
+    return;
+  }
+  const config = await deps.skydropxConfig.getOrCreateConfig();
+  if (
+    config.requirePickupOnly !== false &&
+    !rate.pickup &&
+    !rate.pickupAutomatic
+  ) {
+    throw new BadRequestException(
+      "La tarifa seleccionada no incluye recolección en sede. Vuelve a cotizar el envío para ver las transportadoras disponibles.",
+    );
+  }
+}
+
 /**
  * Server-side tamper-proof checkout verification (NIST PR.DS-02 / OWASP A04).
  * Ensures the quotation belongs to the authenticated buyer, has not expired,
@@ -48,46 +119,12 @@ export async function executeValidateCheckoutRate(
     );
   }
 
-  const cleanDest = destinationPostalCode
-    ? destinationPostalCode.replace(/\D/g, "")
-    : "";
-  if (
-    checkoutContext?.requirePostalMatch &&
-    quote.destinationPostalCode &&
-    !cleanDest
-  ) {
-    throw new BadRequestException(
-      "Debes indicar el código postal de entrega correspondiente a la cotización seleccionada.",
-    );
-  }
-  if (cleanDest && cleanDest !== quote.destinationPostalCode) {
-    throw new BadRequestException(
-      "El código postal de entrega no coincide con la cotización seleccionada. Vuelve a cotizar el envío.",
-    );
-  }
-
-  if (
-    checkoutContext?.items &&
-    checkoutContext.items.length > 0 &&
-    typeof checkoutContext.itemsSubtotal === "number"
-  ) {
-    const expectedFp = computeCartQuoteFingerprint(
-      checkoutContext.items,
-      checkoutContext.itemsSubtotal,
-    );
-    const subtotalMismatch =
-      typeof quote.itemsSubtotal === "number" &&
-      quote.itemsSubtotal !== Math.round(checkoutContext.itemsSubtotal);
-    if (
-      !quote.cartFingerprint ||
-      quote.cartFingerprint !== expectedFp ||
-      subtotalMismatch
-    ) {
-      throw new BadRequestException(
-        "El carrito cambió respecto a la cotización de envío. Vuelve a cotizar antes de confirmar el pedido.",
-      );
-    }
-  }
+  assertQuotePostalCodeMatch(
+    quote.destinationPostalCode,
+    destinationPostalCode,
+    checkoutContext?.requirePostalMatch,
+  );
+  assertQuoteCartIntegrity(quote, checkoutContext);
 
   const rate = quote.rates.find(
     (r) => r.rateId === cleanRateId && r.purchasable,
@@ -98,20 +135,7 @@ export async function executeValidateCheckoutRate(
     );
   }
 
-  const config =
-    typeof deps.skydropxConfig?.getOrCreateConfig === "function"
-      ? await deps.skydropxConfig.getOrCreateConfig()
-      : null;
-  if (
-    config &&
-    config.requirePickupOnly !== false &&
-    !rate.pickup &&
-    !rate.pickupAutomatic
-  ) {
-    throw new BadRequestException(
-      "La tarifa seleccionada no incluye recolección en sede. Vuelve a cotizar el envío para ver las transportadoras disponibles.",
-    );
-  }
+  await assertRateMatchesPickupPolicy(deps, rate);
 
   return {
     quotationId: quote.skydropxQuotationId,

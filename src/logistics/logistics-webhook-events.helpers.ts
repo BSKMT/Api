@@ -55,10 +55,9 @@ function applyPickupWebhookUpdate(
   }
 }
 
-function applyParsedWebhookToShipment(
+function applyWebhookMetadataFields(
   shipment: ShipmentDocument,
   parsed: ParsedSkydropxWebhookEvent,
-  dedupHash: string,
 ): void {
   if (parsed.trackingNumber && !shipment.trackingNumber) {
     shipment.trackingNumber = parsed.trackingNumber;
@@ -68,27 +67,49 @@ function applyParsedWebhookToShipment(
   if (parsed.workflowStatus) {
     shipment.skydropxWorkflowStatus = parsed.workflowStatus;
   }
+}
+
+function applyTrackingWebhookStatusUpdate(
+  shipment: ShipmentDocument,
+  parsed: ParsedSkydropxWebhookEvent,
+): void {
+  if (parsed.trackingStatus) {
+    shipment.skydropxTrackingStatus = parsed.trackingStatus;
+  }
+  if (TERMINAL_SHIPMENT_STATUSES.has(shipment.status)) {
+    return;
+  }
+  shipment.status = mapSkydropxStatusToShipmentStatus(
+    parsed.trackingStatus ?? shipment.skydropxTrackingStatus,
+    parsed.workflowStatus ?? shipment.skydropxWorkflowStatus,
+  );
+}
+
+function applyTerminalWebhookTimestamps(
+  shipment: ShipmentDocument,
+  occurredAt: Date,
+): void {
+  if (shipment.status === ShipmentStatus.DELIVERED && !shipment.deliveredAt) {
+    shipment.deliveredAt = occurredAt;
+  }
+  if (shipment.status === ShipmentStatus.CANCELLED && !shipment.cancelledAt) {
+    shipment.cancelledAt = occurredAt;
+  }
+}
+
+function applyParsedWebhookToShipment(
+  shipment: ShipmentDocument,
+  parsed: ParsedSkydropxWebhookEvent,
+  dedupHash: string,
+): void {
+  applyWebhookMetadataFields(shipment, parsed);
 
   if (parsed.isPickupEvent) {
     applyPickupWebhookUpdate(shipment, parsed);
   } else {
-    if (parsed.trackingStatus) {
-      shipment.skydropxTrackingStatus = parsed.trackingStatus;
-    }
-    const nextStatus = mapSkydropxStatusToShipmentStatus(
-      parsed.trackingStatus ?? shipment.skydropxTrackingStatus,
-      parsed.workflowStatus ?? shipment.skydropxWorkflowStatus,
-    );
-    if (!TERMINAL_SHIPMENT_STATUSES.has(shipment.status)) {
-      shipment.status = nextStatus;
-    }
+    applyTrackingWebhookStatusUpdate(shipment, parsed);
   }
-  if (shipment.status === ShipmentStatus.DELIVERED && !shipment.deliveredAt) {
-    shipment.deliveredAt = parsed.occurredAt;
-  }
-  if (shipment.status === ShipmentStatus.CANCELLED && !shipment.cancelledAt) {
-    shipment.cancelledAt = parsed.occurredAt;
-  }
+  applyTerminalWebhookTimestamps(shipment, parsed.occurredAt);
 
   const fallbackStatusLabel =
     parsed.trackingStatus || parsed.workflowStatus || shipment.status;
