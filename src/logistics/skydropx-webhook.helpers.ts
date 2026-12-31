@@ -67,23 +67,61 @@ function verifyTimestampedSkydropxSig(
   return isConstantTimeEqual(v1.toLowerCase(), expected.toLowerCase());
 }
 
+function isFreshRequestTimestamp(tsHeader: string, nowMs: number): boolean {
+  const tsNum = Number(tsHeader);
+  return (
+    Number.isFinite(tsNum) &&
+    Math.abs(Math.floor(nowMs / 1000) - tsNum) <= MAX_REPLAY_SKEW_SECONDS
+  );
+}
+
+function buildSignedPayloads(rawBody: Buffer, tsHeader: string): Buffer[] {
+  if (!tsHeader) return [rawBody];
+  const rawText = rawBody.toString("utf8");
+  return [
+    rawBody,
+    Buffer.from(`${tsHeader}.${rawText}`, "utf8"),
+    Buffer.from(`${tsHeader}${rawText}`, "utf8"),
+    Buffer.from(`${tsHeader}:${rawText}`, "utf8"),
+    Buffer.from(`${rawText}${tsHeader}`, "utf8"),
+  ];
+}
+
 function verifyDirectSkydropxSig(
   signature: string,
   rawBody: Buffer,
   secret: string,
+  tsHeader: string,
+  nowMs: number,
 ): boolean {
-  const normalized = signature.replace(/^(sha256=|hmac\s+)/i, "").trim();
+  const normalized = signature
+    .replace(/^(sha512=|sha256=|hmac\s+)/i, "")
+    .trim();
   if (!normalized) return false;
-  const expectedHex = createHmac("sha256", secret)
-    .update(rawBody)
-    .digest("hex");
-  const expectedBase64 = createHmac("sha256", secret)
-    .update(rawBody)
-    .digest("base64");
-  return (
-    isConstantTimeEqual(normalized.toLowerCase(), expectedHex) ||
-    isConstantTimeEqual(normalized, expectedBase64)
-  );
+  if (tsHeader && !isFreshRequestTimestamp(tsHeader, nowMs)) return false;
+
+  const isSha512Shape =
+    /^[0-9a-f]{128}$/i.test(normalized) || normalized.length === 88;
+  const algorithms: Array<"sha512" | "sha256"> = isSha512Shape
+    ? ["sha512", "sha256"]
+    : ["sha256", "sha512"];
+  const payloads = buildSignedPayloads(rawBody, tsHeader);
+
+  for (const alg of algorithms) {
+    for (const payload of payloads) {
+      const expectedHex = createHmac(alg, secret).update(payload).digest("hex");
+      const expectedBase64 = createHmac(alg, secret)
+        .update(payload)
+        .digest("base64");
+      if (
+        isConstantTimeEqual(normalized.toLowerCase(), expectedHex) ||
+        isConstantTimeEqual(normalized, expectedBase64)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function verifySkydropxWebhookSignature(
@@ -97,6 +135,7 @@ export function verifySkydropxWebhookSignature(
     return false;
   }
 
+  const tsHeader = pickWebhookHeader(headers, "x-request-timestamp");
   const skydropxSig =
     pickWebhookHeader(headers, "x-skydropx-signature") ||
     pickWebhookHeader(headers, "x-webhook-signature");
@@ -109,12 +148,24 @@ export function verifySkydropxWebhookSignature(
         nowMs,
       );
     }
-    return verifyDirectSkydropxSig(skydropxSig, rawBody, cleanSecret);
+    return verifyDirectSkydropxSig(
+      skydropxSig,
+      rawBody,
+      cleanSecret,
+      tsHeader,
+      nowMs,
+    );
   }
 
   const authHeader = pickWebhookHeader(headers, "authorization");
   if (authHeader.toLowerCase().startsWith("hmac ")) {
-    return verifyDirectSkydropxSig(authHeader.slice(5), rawBody, cleanSecret);
+    return verifyDirectSkydropxSig(
+      authHeader.slice(5),
+      rawBody,
+      cleanSecret,
+      tsHeader,
+      nowMs,
+    );
   }
 
   return false;

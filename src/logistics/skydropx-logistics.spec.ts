@@ -169,6 +169,51 @@ describe("Skydropx Logistics Security & Domain Suite", () => {
       ).toBe(false);
     });
 
+    it("verifies Skydropx HMAC-SHA512 with X-Request-Timestamp and rejects stale replays", () => {
+      const nowMs = 1_798_749_250_000;
+      const ts = String(Math.floor(nowMs / 1000) - 10);
+      const sha512Raw = createHmac("sha512", secret)
+        .update(rawBody)
+        .digest("hex");
+      const sha512TsDot = createHmac("sha512", secret)
+        .update(`${ts}.${bodyText}`, "utf8")
+        .digest("hex");
+
+      expect(
+        verifySkydropxWebhookSignature(
+          rawBody,
+          {
+            "x-skydropx-signature": `HMAC ${sha512Raw}`,
+            "x-request-timestamp": ts,
+          },
+          secret,
+          nowMs,
+        ),
+      ).toBe(true);
+      expect(
+        verifySkydropxWebhookSignature(
+          rawBody,
+          {
+            "x-skydropx-signature": `HMAC ${sha512TsDot}`,
+            "x-request-timestamp": ts,
+          },
+          secret,
+          nowMs,
+        ),
+      ).toBe(true);
+      expect(
+        verifySkydropxWebhookSignature(
+          rawBody,
+          {
+            "x-skydropx-signature": `HMAC ${sha512Raw}`,
+            "x-request-timestamp": String(Math.floor(nowMs / 1000) - 400),
+          },
+          secret,
+          nowMs,
+        ),
+      ).toBe(false);
+    });
+
     it("strips prototype-pollution keys from webhook JSON and maps all Skydropx shipment and pickup statuses", () => {
       const safe = parseSafeWebhookJson(
         '{"__proto__":{"polluted":true},"data":{"id":"shp_1","attributes":{"tracking_status":"out_for_delivery","master_tracking_number":"ENV123"}}}',
