@@ -1,4 +1,5 @@
 import { Controller, Get, Req, UseGuards } from "@nestjs/common";
+import { Throttle } from "@nestjs/throttler";
 import type { Request } from "express";
 import { UsersService } from "../users/users.service";
 import { SessionGuard } from "./session.guard";
@@ -36,6 +37,12 @@ export class AuthController {
   constructor(private readonly usersService: UsersService) {}
 
   @UseGuards(SessionGuard)
+  @Throttle({
+    short: { ttl: 1000, limit: 25 },
+    medium: { ttl: 10000, limit: 100 },
+    default: { ttl: 60000, limit: 240 },
+    long: { ttl: 60000, limit: 300 },
+  })
   @Get("me")
   async me(@Req() req: AuthenticatedRequest) {
     const user = req.user;
